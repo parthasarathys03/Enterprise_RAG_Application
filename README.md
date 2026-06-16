@@ -7,19 +7,24 @@ Multi-retriever document intelligence system for Policy, Financial, Legal, Entit
 ```
 PDF Upload → Docling Parse → Gemma 4 26B Router → BGE Embeddings → Supabase Stores
                                                                    ↓
-             policy     → vector_store (PgVector HNSW, 1024-dim)
-             financial  → table_store  (JSON tables + embeddings)
-             legal      → clause_store (clause boundaries + risk metadata)
+             policy     → vector_store  (PgVector HNSW, 1024-dim)
+             financial  → table_store   (JSON tables + embeddings)
+             legal      → clause_store  (clause boundaries + risk metadata)
              research   → document_store (chunks + citations)
-             entity     → vector_store  (Phase 1) / Neo4j (Phase 2)
+             entity     → vector_store  (Phase 1 fallback) / Neo4j (Phase 3)
+                                                                   ↓
+                          BGE Re-Ranker (bge-reranker-large CrossEncoder)
+                                                                   ↓
+                          Gemma 4 26B Synthesis → Answer + Citations
 ```
 
 ## Tech Stack
 
 | Component | Technology |
 |---|---|
-| LLM Router | Gemma 4 26B (CDAC server) |
+| LLM Router + Synthesis | Gemma 4 26B (CDAC server) |
 | Embeddings | BAAI/bge-large-en-v1.5 (1024-dim, local) |
+| Re-Ranker | BAAI/bge-reranker-large (CrossEncoder, local) |
 | Document Parse | Docling (OCR + table extraction) |
 | Primary DB | Supabase PostgreSQL + pgvector |
 | Schema | `manthan_rag_working` |
@@ -40,7 +45,7 @@ backend/app/db/migrations/001_initial_schema.sql
 
 ```bash
 cp .env.example backend/.env
-# Fill in SUPABASE_PASSWORD, GEMMA4_BASE_URL, etc.
+# Fill in SUPABASE_PASSWORD, GEMMA4_BASE_URL, GEMMA4_API_KEY, etc.
 ```
 
 ### 3. Start with Docker
@@ -57,7 +62,7 @@ docker-compose up
 **Backend:**
 ```bash
 cd backend
-python -m venv .venv 
+python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
 uvicorn app.main:app --reload
@@ -82,7 +87,7 @@ docker run -d -p 6379:6379 redis:7-alpine
 ```bash
 cd backend
 pytest tests/ -v
-# Skip slow embedding tests (require BGE model download):
+# Skip slow embedding/reranker tests (require model download):
 pytest tests/ -v -m "not slow"
 ```
 
@@ -98,18 +103,59 @@ pytest tests/ -v -m "not slow"
 | `ingestion_jobs` | Pipeline stage tracking | All |
 | `document_overview` | View with chunk counts | All |
 
-## Ingestion Pipeline Stages
+## Ingestion Pipeline (Phase 1)
 
 ```
 uploaded → parsing → routing → chunking → embedding → storing → completed
 ```
 
-Poll `GET /api/v1/ingest/status/{job_id}` for live progress (the frontend polls every 2s).
+Poll `GET /api/v1/ingest/status/{job_id}` for live progress (frontend polls every 2s).
 
-## Phase 2 (Retrieval — Coming Next)
+## Query Pipeline (Phase 2)
 
-- Query interface with natural language input
-- BGE Re-Ranker (bge-reranker-large)
-- Per-type retrievers (Vector, Table, Clause, Graph, Multi-Hop)
-- Gemma 4 reasoning + answer synthesis with citations
-- Neo4j Graph Store for entity documents
+```
+POST /api/v1/query
+        ↓
+BGE query embedding  ("Represent this question for searching relevant passages: …")
+        ↓
+HNSW cosine search across all relevant stores (up to 15 candidates per store)
+        ↓
+BGE Re-Ranker  (CrossEncoder logits → sigmoid normalisation → [0, 1] relevance score)
+        ↓
+Top-K chunks passed to Gemma 4 26B  (falls back to direct chunk display if unavailable)
+        ↓
+JSON response: answer + confidence + citations + retrieval stats
+```
+
+### Query API
+
+```
+POST /api/v1/query
+{
+  "query": "What is the data retention policy?",
+  "document_types": ["policy", "legal"],   // optional filter
+  "document_id": "<uuid>",                 // optional single-doc scope
+  "top_k": 5,                              // default 5, max 20
+  "use_reranker": true
+}
+```
+
+Response includes: `answer`, `confidence` (0–1), `citations` (with page, clause type, risk level, relevance score), `retrieval_stats`, `processing_time_seconds`.
+
+### Chat UI
+
+The `/query` page is a full chat interface:
+- Conversation thread with user and assistant bubbles
+- Typing indicator while the pipeline runs
+- Collapsible citations panel per assistant message — shows source file, page, store type, relevance %, and full chunk text
+- Document type filter chips to scope retrieval
+- Suggested starter queries in the empty state
+- Clear conversation button
+
+## Implemented Phases
+
+| Phase | Scope | Status |
+|---|---|---|
+| Phase 1 | Ingestion pipeline — Docling, Gemma 4 router, BGE embeddings, 4 Supabase stores, Celery, upload UI, document list + detail | ✅ Complete |
+| Phase 2 | Query pipeline — HNSW retrieval, BGE Re-Ranker, Gemma 4 synthesis, citations, chat UI | ✅ Complete |
+| Phase 3 | Neo4j Graph Store for entity documents, multi-hop retrieval | Planned |
