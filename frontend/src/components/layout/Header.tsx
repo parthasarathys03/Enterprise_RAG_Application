@@ -1,0 +1,53 @@
+"use client";
+
+import { useQuery } from "@tanstack/react-query";
+import { apiClient } from "@/lib/api-client";
+import { cn } from "@/lib/utils";
+
+export function Header() {
+  const { data: health } = useQuery({
+    queryKey: ["health"],
+    queryFn: apiClient.getHealth,
+    refetchInterval: 30_000,
+    retry: false,
+  });
+
+  const systemOk = health?.status === "ok";
+
+  return (
+    <header className="h-14 bg-white border-b border-gray-200 flex items-center justify-between px-6 flex-shrink-0">
+      <h1 className="text-sm font-semibold text-gray-700">
+        Enterprise Agentic RAG
+      </h1>
+
+      <div className="flex items-center gap-3 text-xs text-gray-500">
+        {health ? (
+          <>
+            <StatusDot label="API" status={health.api} />
+            <StatusDot label="DB" status={health.database} />
+            <StatusDot label="Redis" status={health.redis} />
+            <StatusDot label="Gemma" status={health.gemma_endpoint} />
+          </>
+        ) : (
+          <span className="text-gray-400">Checking system status…</span>
+        )}
+      </div>
+    </header>
+  );
+}
+
+function StatusDot({ label, status }: { label: string; status: string }) {
+  const ok = status === "ok";
+  const notConfigured = status === "not_configured";
+  return (
+    <div className="flex items-center gap-1">
+      <span
+        className={cn(
+          "h-1.5 w-1.5 rounded-full",
+          ok ? "bg-green-500" : notConfigured ? "bg-gray-300" : "bg-red-500"
+        )}
+      />
+      <span>{label}</span>
+    </div>
+  );
+}

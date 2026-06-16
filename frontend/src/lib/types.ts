@@ -1,0 +1,134 @@
+export type DocumentType = "policy" | "financial" | "legal" | "entity" | "research";
+export type DocumentStatus = "uploaded" | "parsing" | "routing" | "chunking" | "embedding" | "storing" | "completed" | "failed";
+export type PipelineStage = "queued" | "parsing" | "routing" | "chunking" | "embedding" | "storing" | "done" | "error";
+
+export interface DocumentSummary {
+  id: string;
+  original_filename: string;
+  document_type: DocumentType | null;
+  document_subtype: string | null;
+  status: DocumentStatus;
+  page_count: number | null;
+  word_count: number | null;
+  router_confidence: number | null;
+  doc_title: string | null;
+  doc_summary: string | null;
+  vector_chunks: number;
+  table_count: number;
+  clause_count: number;
+  research_chunks: number;
+  completed_at: string | null;
+  created_at: string;
+  error_message: string | null;
+}
+
+export interface DocumentDetail extends DocumentSummary {
+  router_reasoning: string | null;
+  doc_author: string | null;
+  doc_date: string | null;
+  has_tables: boolean;
+  has_images: boolean;
+  language_detected: string;
+  doc_metadata: Record<string, unknown>;
+  storage_path: string | null;
+}
+
+export interface DocumentListResponse {
+  items: DocumentSummary[];
+  total: number;
+  page: number;
+  pages: number;
+  limit: number;
+}
+
+export interface JobStatus {
+  job_id: string;
+  document_id: string;
+  current_stage: PipelineStage;
+  stage_progress: number;
+  total_chunks: number | null;
+  processed_chunks: number;
+  stage_timings: Record<string, number>;
+  error_message: string | null;
+  queued_at: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  duration_seconds: number | null;
+}
+
+export interface UploadResponse {
+  document_id: string;
+  job_id: string;
+  filename: string;
+  status: string;
+  message: string;
+}
+
+export interface HealthResponse {
+  status: string;
+  api: string;
+  database: string;
+  redis: string;
+  gemma_endpoint: string;
+  timestamp: string;
+}
+
+export interface UploadItem {
+  file: File;
+  documentId: string | null;
+  jobId: string | null;
+  uploadProgress: number;  // 0-100 for HTTP upload
+  error: string | null;
+}
+
+// Colour mappings for document type badges
+export const DOC_TYPE_COLORS: Record<DocumentType, string> = {
+  policy: "bg-blue-100 text-blue-800 border-blue-200",
+  financial: "bg-green-100 text-green-800 border-green-200",
+  legal: "bg-purple-100 text-purple-800 border-purple-200",
+  entity: "bg-yellow-100 text-yellow-800 border-yellow-200",
+  research: "bg-orange-100 text-orange-800 border-orange-200",
+};
+
+export const PIPELINE_STAGES: PipelineStage[] = [
+  "queued", "parsing", "routing", "chunking", "embedding", "storing", "done",
+];
+
+// ── Phase 2: Query types ──────────────────────────────────────────────────────
+
+export interface QueryRequest {
+  query: string;
+  document_types?: DocumentType[];
+  document_id?: string;
+  top_k?: number;
+  use_reranker?: boolean;
+}
+
+export interface CitationItem {
+  document_id: string;
+  filename: string;
+  chunk_text: string;
+  store_type: "vector" | "clause" | "research" | "table";
+  relevance_score: number;
+  page_number: number | null;
+  section_title: string | null;
+  clause_type: string | null;
+  risk_level: string | null;
+  chunk_type: string | null;
+  source_doi: string | null;
+  table_markdown: string | null;
+}
+
+export interface QueryResponse {
+  answer: string;
+  confidence: number;
+  citations: CitationItem[];
+  retrieval_stats: {
+    total_retrieved: number;
+    after_reranking: number;
+    stores_searched: string[];
+  };
+  query: string;
+  processing_time_seconds: number;
+  notes: string | null;
+}

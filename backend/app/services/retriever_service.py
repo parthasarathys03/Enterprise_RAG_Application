@@ -1,0 +1,233 @@
+import logging
+from dataclasses import dataclass
+from typing import Optional
+
+import numpy as np
+
+from app.db.connection import get_db
+from app.services.embedding_service import embed_query as _embed_query
+
+logger = logging.getLogger(__name__)
+
+RETRIEVAL_TOP_K_PER_STORE = 15
+
+
+@dataclass
+class RetrievedChunk:
+    chunk_id: str
+    document_id: str
+    text: str
+    store_type: str  # 'vector' | 'clause' | 'research' | 'table'
+    distance: float  # cosine distance (lower = more similar)
+    document_filename: str = ""
+    document_type: str = ""
+    relevance_score: float = 0.0  # populated by reranker
+    page_number: Optional[int] = None
+    section_title: Optional[str] = None
+    clause_type: Optional[str] = None
+    risk_level: Optional[str] = None
+    chunk_type: Optional[str] = None
+    source_doi: Optional[str] = None
+    table_markdown: Optional[str] = None
+
+
+def retrieve(
+    query: str,
+    document_types: Optional[list] = None,
+    document_id: Optional[str] = None,
+    top_k_per_store: int = RETRIEVAL_TOP_K_PER_STORE,
+) -> list:
+    """Embed query, retrieve from all relevant stores, return sorted by distance."""
+    try:
+        query_embedding = _embed_query(query)
+    except Exception as e:
+        logger.error("Failed to embed query: %s", e)
+        raise
+
+    # Determine which stores to search
+    search_vector = True
+    search_clause = True
+    search_research = True
+    search_table = True
+
+    if document_types:
+        search_vector = any(dt in document_types for dt in ["policy", "entity", "financial"])
+        search_clause = "legal" in document_types
+        search_research = "research" in document_types
+        search_table = "financial" in document_types
+
+    results: list = []
+    with get_db() as conn:
+        if search_vector:
+            results.extend(_query_vector_store(conn, query_embedding, document_types, document_id, top_k_per_store))
+        if search_clause:
+            results.extend(_query_clause_store(conn, query_embedding, document_types, document_id, top_k_per_store))
+        if search_research:
+            results.extend(_query_document_store(conn, query_embedding, document_types, document_id, top_k_per_store))
+        if search_table:
+            results.extend(_query_table_store(conn, query_embedding, document_types, document_id, top_k_per_store))
+
+    results.sort(key=lambda c: c.distance)
+    return results
+
+
+def _emb_str(embedding: np.ndarray) -> str:
+    return "[" + ",".join(str(x) for x in embedding.tolist()) + "]"
+
+
+def _type_filter(document_types: Optional[list], alias: str = "dr") -> tuple:
+    if not document_types:
+        return "", []
+    placeholders = ", ".join(["%s"] * len(document_types))
+    return f"AND {alias}.document_type IN ({placeholders})", list(document_types)
+
+
+def _doc_filter(document_id: Optional[str], table_alias: str) -> tuple:
+    if not document_id:
+        return "", []
+    return f"AND {table_alias}.document_id = %s", [document_id]
+
+
+def _query_vector_store(conn, embedding: np.ndarray, document_types, document_id, top_k: int) -> list:
+    type_sql, type_params = _type_filter(document_types)
+    doc_sql, doc_params = _doc_filter(document_id, "vs")
+    emb = _emb_str(embedding)
+
+    sql = f"""
+        SELECT
+            vs.id::text, vs.document_id::text, vs.chunk_text,
+            vs.page_number, vs.section_title,
+            (vs.embedding <=> %s::vector) AS distance,
+            dr.original_filename, dr.document_type
+        FROM manthan_rag_working.vector_store vs
+        JOIN manthan_rag_working.document_registry dr ON dr.id = vs.document_id
+        WHERE dr.status = 'completed'
+        {type_sql} {doc_sql}
+        ORDER BY vs.embedding <=> %s::vector
+        LIMIT %s
+    """
+    params = [emb] + type_params + doc_params + [emb, top_k]
+
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+
+    return [
+        RetrievedChunk(
+            chunk_id=r[0], document_id=r[1], text=r[2],
+            page_number=r[3], section_title=r[4],
+            distance=float(r[5]),
+            document_filename=r[6], document_type=r[7],
+            store_type="vector",
+        )
+        for r in rows
+    ]
+
+
+def _query_clause_store(conn, embedding: np.ndarray, document_types, document_id, top_k: int) -> list:
+    type_sql, type_params = _type_filter(document_types)
+    doc_sql, doc_params = _doc_filter(document_id, "cs")
+    emb = _emb_str(embedding)
+
+    sql = f"""
+        SELECT
+            cs.id::text, cs.document_id::text, cs.clause_text,
+            cs.page_number, cs.clause_type, cs.risk_level,
+            (cs.embedding <=> %s::vector) AS distance,
+            dr.original_filename, dr.document_type
+        FROM manthan_rag_working.clause_store cs
+        JOIN manthan_rag_working.document_registry dr ON dr.id = cs.document_id
+        WHERE dr.status = 'completed'
+        {type_sql} {doc_sql}
+        ORDER BY cs.embedding <=> %s::vector
+        LIMIT %s
+    """
+    params = [emb] + type_params + doc_params + [emb, top_k]
+
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+
+    return [
+        RetrievedChunk(
+            chunk_id=r[0], document_id=r[1], text=r[2],
+            page_number=r[3], clause_type=r[4], risk_level=r[5],
+            distance=float(r[6]),
+            document_filename=r[7], document_type=r[8],
+            store_type="clause",
+        )
+        for r in rows
+    ]
+
+
+def _query_document_store(conn, embedding: np.ndarray, document_types, document_id, top_k: int) -> list:
+    type_sql, type_params = _type_filter(document_types)
+    doc_sql, doc_params = _doc_filter(document_id, "ds")
+    emb = _emb_str(embedding)
+
+    sql = f"""
+        SELECT
+            ds.id::text, ds.document_id::text, ds.chunk_text,
+            ds.page_number, ds.chunk_type, ds.section_title, ds.source_doi,
+            (ds.embedding <=> %s::vector) AS distance,
+            dr.original_filename, dr.document_type
+        FROM manthan_rag_working.document_store ds
+        JOIN manthan_rag_working.document_registry dr ON dr.id = ds.document_id
+        WHERE dr.status = 'completed'
+        {type_sql} {doc_sql}
+        ORDER BY ds.embedding <=> %s::vector
+        LIMIT %s
+    """
+    params = [emb] + type_params + doc_params + [emb, top_k]
+
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+
+    return [
+        RetrievedChunk(
+            chunk_id=r[0], document_id=r[1], text=r[2],
+            page_number=r[3], chunk_type=r[4], section_title=r[5], source_doi=r[6],
+            distance=float(r[7]),
+            document_filename=r[8], document_type=r[9],
+            store_type="research",
+        )
+        for r in rows
+    ]
+
+
+def _query_table_store(conn, embedding: np.ndarray, document_types, document_id, top_k: int) -> list:
+    type_sql, type_params = _type_filter(document_types)
+    doc_sql, doc_params = _doc_filter(document_id, "ts")
+    emb = _emb_str(embedding)
+
+    sql = f"""
+        SELECT
+            ts.id::text, ts.document_id::text,
+            COALESCE(ts.table_summary, ts.raw_text, '') AS text,
+            ts.page_number, ts.markdown_text,
+            (ts.embedding <=> %s::vector) AS distance,
+            dr.original_filename, dr.document_type
+        FROM manthan_rag_working.table_store ts
+        JOIN manthan_rag_working.document_registry dr ON dr.id = ts.document_id
+        WHERE dr.status = 'completed' AND ts.embedding IS NOT NULL
+        {type_sql} {doc_sql}
+        ORDER BY ts.embedding <=> %s::vector
+        LIMIT %s
+    """
+    params = [emb] + type_params + doc_params + [emb, top_k]
+
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+
+    return [
+        RetrievedChunk(
+            chunk_id=r[0], document_id=r[1], text=r[2],
+            page_number=r[3], table_markdown=r[4],
+            distance=float(r[5]),
+            document_filename=r[6], document_type=r[7],
+            store_type="table",
+        )
+        for r in rows
+    ]

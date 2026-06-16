@@ -1,0 +1,255 @@
+"""
+Storage service — routes chunks to the correct Supabase store based on document_type.
+
+Routing:
+  policy    → vector_store
+  financial → table_store (tables) + vector_store (text chunks)
+  legal     → clause_store  (with Gemma-enriched metadata)
+  entity    → vector_store  (Phase 1 fallback; Neo4j in Phase 2)
+  research  → document_store
+"""
+import csv
+import io
+import json
+import logging
+
+import numpy as np
+import psycopg2.extras
+
+from app.db.connection import get_db
+from app.models.document import Chunk, LegalClause, ParsedDocument, TableChunk
+
+logger = logging.getLogger(__name__)
+
+
+def store_chunks(
+    document_id: str,
+    document_type: str,
+    chunks: list[Chunk],
+    embeddings: np.ndarray,
+    parsed_doc: ParsedDocument,
+    legal_clauses: list[LegalClause] | None = None,
+    clause_embeddings: np.ndarray | None = None,
+) -> None:
+    """Dispatch to the correct store(s) based on document_type."""
+    if document_type == "legal":
+        if legal_clauses and clause_embeddings is not None:
+            _store_clauses(document_id, legal_clauses, clause_embeddings, parsed_doc)
+        else:
+            # Fallback: store as vector chunks
+            _store_vector_chunks(document_id, chunks, embeddings)
+
+    elif document_type == "financial":
+        # Text chunks → vector_store
+        if chunks and len(embeddings) > 0:
+            _store_vector_chunks(document_id, chunks, embeddings)
+        # Tables → table_store
+        if parsed_doc.tables:
+            _store_tables(document_id, parsed_doc)
+
+    elif document_type == "research":
+        _store_research_chunks(document_id, chunks, embeddings)
+
+    else:
+        # policy / entity → vector_store
+        _store_vector_chunks(document_id, chunks, embeddings)
+
+
+def _store_vector_chunks(
+    document_id: str,
+    chunks: list[Chunk],
+    embeddings: np.ndarray,
+) -> None:
+    if not chunks:
+        return
+
+    rows = []
+    for i, (chunk, emb) in enumerate(zip(chunks, embeddings)):
+        bbox_json = None
+        if chunk.bbox:
+            bbox_json = json.dumps({
+                "x1": chunk.bbox.x1, "y1": chunk.bbox.y1,
+                "x2": chunk.bbox.x2, "y2": chunk.bbox.y2,
+            })
+        rows.append((
+            document_id,
+            chunk.chunk_index,
+            chunk.chunk_text,
+            len(chunk.chunk_text.split()),
+            len(chunk.chunk_text),
+            chunk.page_number,
+            chunk.page_numbers,
+            bbox_json,
+            chunk.section_title,
+            chunk.section_level,
+            chunk.semantic_type,
+            chunk.keywords,
+            emb.tolist(),
+            json.dumps(chunk.chunk_metadata),
+        ))
+
+    with get_db() as conn:
+        psycopg2.extras.execute_values(
+            conn.cursor(),
+            """
+            INSERT INTO manthan_rag_working.vector_store
+                (document_id, chunk_index, chunk_text, chunk_word_count, chunk_char_count,
+                 page_number, page_numbers, bbox, section_title, section_level,
+                 semantic_type, keywords, embedding, chunk_metadata)
+            VALUES %s
+            """,
+            rows,
+            template="""(
+                %s, %s, %s, %s, %s, %s, %s::int[], %s::jsonb, %s, %s, %s, %s::text[], %s::vector, %s::jsonb
+            )""",
+            page_size=500,
+        )
+    logger.info("Stored %d vector chunks for document %s", len(rows), document_id)
+
+
+def _store_tables(document_id: str, parsed_doc: ParsedDocument) -> None:
+    rows = []
+    for table in parsed_doc.tables:
+        json_data = json.dumps({"headers": table.headers, "rows": table.rows})
+        csv_data = _to_csv(table.headers, table.rows)
+        bbox_json = None
+        if table.bbox:
+            bbox_json = json.dumps({
+                "x1": table.bbox.x1, "y1": table.bbox.y1,
+                "x2": table.bbox.x2, "y2": table.bbox.y2,
+            })
+
+        has_currency = any(
+            any(c in cell for c in ["$", "€", "£", "₹", "USD", "EUR", "INR"])
+            for row in table.rows for cell in row
+        )
+        has_percentages = any("%" in cell for row in table.rows for cell in row)
+        has_numeric = any(
+            _is_numeric(cell) for row in table.rows for cell in row
+        )
+
+        rows.append((
+            document_id,
+            table.table_index,
+            table.caption,
+            table.page_number,
+            bbox_json,
+            table.raw_text,
+            table.markdown_text,
+            json_data,
+            csv_data,
+            len(table.rows),
+            len(table.headers),
+            has_numeric,
+            has_currency,
+            has_percentages,
+        ))
+
+    with get_db() as conn:
+        psycopg2.extras.execute_values(
+            conn.cursor(),
+            """
+            INSERT INTO manthan_rag_working.table_store
+                (document_id, table_index, table_title, page_number, bbox,
+                 raw_text, markdown_text, json_data, csv_data,
+                 row_count, col_count, has_numeric_data, has_currency, has_percentages)
+            VALUES %s
+            """,
+            rows,
+            template="(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s)",
+            page_size=200,
+        )
+    logger.info("Stored %d tables for document %s", len(rows), document_id)
+
+
+def _store_clauses(
+    document_id: str,
+    clauses: list[LegalClause],
+    embeddings: np.ndarray,
+    parsed_doc: ParsedDocument,
+) -> None:
+    rows = []
+    for clause, emb in zip(clauses, embeddings):
+        rows.append((
+            document_id,
+            clause.clause_index,
+            clause.clause_number,
+            clause.clause_title,
+            clause.clause_text,
+            len(clause.clause_text.split()),
+            "general",               # clause_type — Gemma enrichment happens in Phase 2
+            clause.page_number,
+            clause.page_numbers,
+            clause.section_path,
+            emb.tolist(),
+            json.dumps(clause.clause_metadata),
+        ))
+
+    with get_db() as conn:
+        psycopg2.extras.execute_values(
+            conn.cursor(),
+            """
+            INSERT INTO manthan_rag_working.clause_store
+                (document_id, clause_index, clause_number, clause_title,
+                 clause_text, clause_word_count, clause_type,
+                 page_number, page_numbers, section_path,
+                 embedding, clause_metadata)
+            VALUES %s
+            """,
+            rows,
+            template="(%s, %s, %s, %s, %s, %s, %s, %s, %s::int[], %s::text[], %s::vector, %s::jsonb)",
+            page_size=500,
+        )
+    logger.info("Stored %d clauses for document %s", len(rows), document_id)
+
+
+def _store_research_chunks(
+    document_id: str,
+    chunks: list[Chunk],
+    embeddings: np.ndarray,
+) -> None:
+    rows = []
+    for chunk, emb in zip(chunks, embeddings):
+        rows.append((
+            document_id,
+            chunk.chunk_index,
+            chunk.chunk_text,
+            "body",
+            chunk.page_number,
+            chunk.section_title,
+            emb.tolist(),
+            json.dumps(chunk.chunk_metadata),
+        ))
+
+    with get_db() as conn:
+        psycopg2.extras.execute_values(
+            conn.cursor(),
+            """
+            INSERT INTO manthan_rag_working.document_store
+                (document_id, chunk_index, chunk_text, chunk_type,
+                 page_number, section_title, embedding, chunk_metadata)
+            VALUES %s
+            """,
+            rows,
+            template="(%s, %s, %s, %s, %s, %s, %s::vector, %s::jsonb)",
+            page_size=500,
+        )
+    logger.info("Stored %d research chunks for document %s", len(rows), document_id)
+
+
+def _to_csv(headers: list[str], rows: list[list[str]]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    if headers:
+        writer.writerow(headers)
+    writer.writerows(rows)
+    return buf.getvalue()
+
+
+def _is_numeric(s: str) -> bool:
+    cleaned = s.replace(",", "").replace("$", "").replace("€", "").replace("%", "").strip()
+    try:
+        float(cleaned)
+        return True
+    except ValueError:
+        return False

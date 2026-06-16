@@ -1,0 +1,238 @@
+import logging
+from typing import Optional
+
+from fastapi import APIRouter, Query, HTTPException, status
+
+from app.core.exceptions import DocumentNotFoundError
+from app.db.connection import get_db
+from app.models.responses import DocumentDetail, DocumentListResponse, DocumentSummary
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+
+@router.get("", response_model=DocumentListResponse)
+def list_documents(
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    doc_status: Optional[str] = Query(None, alias="status"),
+    document_type: Optional[str] = Query(None),
+):
+    offset = (page - 1) * limit
+    conditions = []
+    params: list = []
+
+    if doc_status:
+        conditions.append("status = %s")
+        params.append(doc_status)
+    if document_type:
+        conditions.append("document_type = %s")
+        params.append(document_type)
+
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT COUNT(*) FROM manthan_rag_working.document_overview {where}",
+                params,
+            )
+            total = cur.fetchone()[0]
+
+            cur.execute(
+                f"""
+                SELECT id, original_filename, document_type, document_subtype,
+                       status, page_count, word_count, router_confidence,
+                       doc_title, doc_summary, vector_chunks, table_count,
+                       clause_count, research_chunks, completed_at, created_at, error_message
+                FROM manthan_rag_working.document_overview
+                {where}
+                ORDER BY created_at DESC
+                LIMIT %s OFFSET %s
+                """,
+                params + [limit, offset],
+            )
+            rows = cur.fetchall()
+
+    items = [
+        DocumentSummary(
+            id=str(r[0]),
+            original_filename=r[1],
+            document_type=r[2],
+            document_subtype=r[3],
+            status=r[4],
+            page_count=r[5],
+            word_count=r[6],
+            router_confidence=r[7],
+            doc_title=r[8],
+            doc_summary=r[9],
+            vector_chunks=r[10] or 0,
+            table_count=r[11] or 0,
+            clause_count=r[12] or 0,
+            research_chunks=r[13] or 0,
+            completed_at=r[14],
+            created_at=r[15],
+            error_message=r[16],
+        )
+        for r in rows
+    ]
+
+    return DocumentListResponse(
+        items=items,
+        total=total,
+        page=page,
+        pages=max(1, (total + limit - 1) // limit),
+        limit=limit,
+    )
+
+
+@router.get("/{document_id}", response_model=DocumentDetail)
+def get_document(document_id: str):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT d.id, d.original_filename, d.document_type, d.document_subtype,
+                       d.status, d.page_count, d.word_count, d.router_confidence,
+                       d.doc_title, d.doc_summary, d.router_reasoning,
+                       d.doc_author, d.doc_date, d.has_tables, d.has_images,
+                       d.language_detected, d.doc_metadata, d.storage_path,
+                       d.completed_at, d.created_at, d.error_message,
+                       COALESCE(vs.n, 0), COALESCE(ts.n, 0),
+                       COALESCE(cs.n, 0), COALESCE(ds.n, 0)
+                FROM manthan_rag_working.document_registry d
+                LEFT JOIN (SELECT document_id, COUNT(*) n FROM manthan_rag_working.vector_store  GROUP BY document_id) vs ON vs.document_id = d.id
+                LEFT JOIN (SELECT document_id, COUNT(*) n FROM manthan_rag_working.table_store    GROUP BY document_id) ts ON ts.document_id = d.id
+                LEFT JOIN (SELECT document_id, COUNT(*) n FROM manthan_rag_working.clause_store   GROUP BY document_id) cs ON cs.document_id = d.id
+                LEFT JOIN (SELECT document_id, COUNT(*) n FROM manthan_rag_working.document_store GROUP BY document_id) ds ON ds.document_id = d.id
+                WHERE d.id = %s
+                """,
+                (document_id,),
+            )
+            row = cur.fetchone()
+
+    if not row:
+        raise DocumentNotFoundError(document_id)
+
+    return DocumentDetail(
+        id=str(row[0]),
+        original_filename=row[1],
+        document_type=row[2],
+        document_subtype=row[3],
+        status=row[4],
+        page_count=row[5],
+        word_count=row[6],
+        router_confidence=row[7],
+        doc_title=row[8],
+        doc_summary=row[9],
+        router_reasoning=row[10],
+        doc_author=row[11],
+        doc_date=str(row[12]) if row[12] else None,
+        has_tables=row[13] or False,
+        has_images=row[14] or False,
+        language_detected=row[15] or "en",
+        doc_metadata=row[16] or {},
+        storage_path=row[17],
+        completed_at=row[18],
+        created_at=row[19],
+        error_message=row[20],
+        vector_chunks=row[21] or 0,
+        table_count=row[22] or 0,
+        clause_count=row[23] or 0,
+        research_chunks=row[24] or 0,
+    )
+
+
+@router.delete("/{document_id}", status_code=status.HTTP_200_OK)
+def delete_document(document_id: str):
+    """
+    Cascade deletes all store records (FK ON DELETE CASCADE handles child rows).
+    Also removes the file from Supabase Storage if storage_path is set.
+    """
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, storage_path, storage_bucket FROM manthan_rag_working.document_registry WHERE id = %s",
+                (document_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise DocumentNotFoundError(document_id)
+
+            # Delete from storage if applicable
+            if row[1]:
+                _try_delete_from_storage(row[2] or "rag-documents", row[1])
+
+            cur.execute(
+                "DELETE FROM manthan_rag_working.document_registry WHERE id = %s",
+                (document_id,),
+            )
+
+    return {"deleted": True, "document_id": document_id}
+
+
+def _try_delete_from_storage(bucket: str, path: str) -> None:
+    try:
+        from app.config import settings
+        from supabase import create_client
+        sb = create_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_KEY)
+        sb.storage.from_(bucket).remove([path])
+    except Exception as exc:
+        logger.warning("Could not delete file from storage (%s): %s", path, exc)
+
+
+@router.get("/{document_id}/chunks")
+def get_document_chunks(
+    document_id: str,
+    store: str = Query("vector", regex="^(vector|table|clause|research)$"),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+):
+    """
+    Return paginated chunks from a specific store for a document.
+    store: vector | table | clause | research
+    """
+    offset = (page - 1) * limit
+
+    store_map = {
+        "vector": ("manthan_rag_working.vector_store",
+                   "id, chunk_index, chunk_text, page_number, section_title, semantic_type, keywords, chunk_metadata"),
+        "table": ("manthan_rag_working.table_store",
+                  "id, table_index, table_title, page_number, raw_text, markdown_text, json_data, table_category, row_count, col_count"),
+        "clause": ("manthan_rag_working.clause_store",
+                   "id, clause_index, clause_number, clause_title, clause_text, clause_type, risk_level, page_number, section_path, parties_mentioned"),
+        "research": ("manthan_rag_working.document_store",
+                     "id, chunk_index, chunk_text, chunk_type, page_number, section_title, source_title, source_doi, contains_finding"),
+    }
+
+    table_name, columns = store_map[store]
+
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT COUNT(*) FROM {table_name} WHERE document_id = %s",
+                (document_id,),
+            )
+            total = cur.fetchone()[0]
+
+            cur.execute(
+                f"SELECT {columns} FROM {table_name} WHERE document_id = %s ORDER BY 2 LIMIT %s OFFSET %s",
+                (document_id, limit, offset),
+            )
+            rows = cur.fetchall()
+            col_names = [desc[0] for desc in cur.description]
+
+    items = [dict(zip(col_names, row)) for row in rows]
+    # Convert UUID and non-serialisable types to strings
+    for item in items:
+        for k, v in item.items():
+            if hasattr(v, '__str__') and not isinstance(v, (str, int, float, bool, list, dict, type(None))):
+                item[k] = str(v)
+
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "pages": max(1, (total + limit - 1) // limit),
+        "store": store,
+    }

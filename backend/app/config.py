@@ -1,0 +1,71 @@
+from pydantic_settings import BaseSettings
+from pydantic import field_validator
+import json
+
+
+class Settings(BaseSettings):
+    # ── Supabase ──────────────────────────────────────────────
+    SUPABASE_HOST: str = "aws-1-ap-south-1.pooler.supabase.com"
+    SUPABASE_PORT: int = 6543
+    SUPABASE_DB: str = "postgres"
+    SUPABASE_USER: str = "postgres.uyukrupvxcrvihwntzjp"
+    SUPABASE_PASSWORD: str = ""
+    SUPABASE_SCHEMA: str = "manthan_rag_working"
+    SUPABASE_URL: str = ""
+    SUPABASE_ANON_KEY: str = ""
+    SUPABASE_SERVICE_KEY: str = ""
+    SUPABASE_STORAGE_BUCKET: str = "rag-documents"
+
+    # ── CDAC Gemma 4 ──────────────────────────────────────────
+    GEMMA4_BASE_URL: str = ""
+    GEMMA4_API_KEY: str = ""
+    GEMMA4_MODEL_NAME: str = "gemma-4-27b-it"
+    GEMMA4_TIMEOUT_SECONDS: int = 120
+    GEMMA4_MAX_TOKENS: int = 2048
+
+    # ── BGE Embeddings ────────────────────────────────────────
+    BGE_MODEL_NAME: str = "BAAI/bge-large-en-v1.5"
+    BGE_RERANKER_NAME: str = "BAAI/bge-reranker-large"
+    EMBEDDING_BATCH_SIZE: int = 32
+    EMBEDDING_DEVICE: str = "cpu"
+
+    # ── Redis / Celery ────────────────────────────────────────
+    REDIS_URL: str = "redis://localhost:6379/0"
+    CELERY_BROKER_URL: str = "redis://localhost:6379/0"
+    CELERY_RESULT_BACKEND: str = "redis://localhost:6379/1"
+
+    # ── App ───────────────────────────────────────────────────
+    APP_ENV: str = "development"
+    LOG_LEVEL: str = "INFO"
+    MAX_UPLOAD_SIZE_MB: int = 100
+    CORS_ORIGINS: list[str] = ["http://localhost:3000"]
+
+    # ── Chunking ──────────────────────────────────────────────
+    CHUNK_SIZE_TOKENS: int = 512
+    CHUNK_OVERLAP_TOKENS: int = 64
+    MIN_CHUNK_SIZE_TOKENS: int = 50
+
+    @field_validator("CORS_ORIGINS", mode="before")
+    @classmethod
+    def parse_cors(cls, v):
+        if isinstance(v, str):
+            return json.loads(v)
+        return v
+
+    @property
+    def database_url(self) -> str:
+        return (
+            f"postgresql://{self.SUPABASE_USER}:{self.SUPABASE_PASSWORD}"
+            f"@{self.SUPABASE_HOST}:{self.SUPABASE_PORT}/{self.SUPABASE_DB}"
+        )
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return self.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+    class Config:
+        env_file = ".env"
+        env_file_encoding = "utf-8"
+
+
+settings = Settings()

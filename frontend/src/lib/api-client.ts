@@ -1,0 +1,72 @@
+import type {
+  DocumentDetail,
+  DocumentListResponse,
+  DocumentSummary,
+  HealthResponse,
+  JobStatus,
+  QueryRequest,
+  QueryResponse,
+  UploadResponse,
+} from "./types";
+
+const BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    headers: { "Content-Type": "application/json", ...init?.headers },
+    ...init,
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`API ${res.status}: ${body}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const apiClient = {
+  uploadDocument: async (file: File): Promise<UploadResponse> => {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch(`${BASE}/api/v1/ingest/upload`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Upload failed ${res.status}: ${body}`);
+    }
+    return res.json();
+  },
+
+  getJobStatus: (jobId: string): Promise<JobStatus> =>
+    request<JobStatus>(`/api/v1/ingest/status/${jobId}`),
+
+  listDocuments: (params?: {
+    page?: number;
+    limit?: number;
+    status?: string;
+    document_type?: string;
+  }): Promise<DocumentListResponse> => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.status) qs.set("status", params.status);
+    if (params?.document_type) qs.set("document_type", params.document_type);
+    return request<DocumentListResponse>(`/api/v1/documents?${qs}`);
+  },
+
+  getDocument: (id: string): Promise<DocumentDetail> =>
+    request<DocumentDetail>(`/api/v1/documents/${id}`),
+
+  deleteDocument: (id: string): Promise<{ deleted: boolean }> =>
+    request(`/api/v1/documents/${id}`, { method: "DELETE" }),
+
+  getHealth: (): Promise<HealthResponse> =>
+    request<HealthResponse>("/api/v1/health"),
+
+  submitQuery: (body: QueryRequest): Promise<QueryResponse> =>
+    request<QueryResponse>("/api/v1/query", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+};

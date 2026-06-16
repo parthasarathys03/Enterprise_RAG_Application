@@ -1,0 +1,248 @@
+"""
+Celery ingestion pipeline task.
+
+Stages (in order):
+  1. parsing   — Docling PDF → ParsedDocument
+  2. routing   — Gemma 4 / rule-based → document_type
+  3. chunking  — type-aware chunker → Chunk list
+  4. embedding — BGE bge-large-en-v1.5 → numpy vectors
+  5. storing   — bulk insert into correct Supabase store
+
+Each stage writes progress updates to ingestion_jobs so the frontend
+can poll GET /api/v1/ingest/status/{job_id} for live updates.
+"""
+import json
+import logging
+import time
+import traceback
+from pathlib import Path
+
+from app.core.background_tasks import celery_app
+from app.db.repositories import document_registry as doc_repo
+from app.db.repositories import ingestion_jobs as job_repo
+
+logger = logging.getLogger(__name__)
+
+# Pre-load BGE model at worker startup (avoids 1.3GB reload on each task)
+try:
+    from app.services.embedding_service import warmup
+    warmup()
+except Exception as _warmup_err:
+    logger.warning("Embedding model warmup failed: %s", _warmup_err)
+
+
+@celery_app.task(bind=True, max_retries=2, default_retry_delay=30)
+def ingest_document(self, document_id: str, file_path: str, job_id: str) -> dict:
+    """
+    Full ingestion pipeline for a single document.
+    Returns a summary dict with chunk counts per store.
+    """
+    stage_times: dict[str, float] = {}
+    temp_file = Path(file_path)
+
+    try:
+        # ── Stage 1: PARSING ─────────────────────────────────
+        job_repo.update_job(job_id, "parsing", progress=0)
+        doc_repo.update_status(document_id, "parsing")
+        t0 = time.monotonic()
+
+        from app.services.document_parser import parse_document
+        parsed_doc = parse_document(file_path, document_id)
+
+        stage_times["parsing"] = time.monotonic() - t0
+        job_repo.update_job(
+            job_id, "parsing", progress=100,
+            stage_timing=("parsing", stage_times["parsing"]),
+        )
+        doc_repo.update_status(
+            document_id, "parsed",
+            parsed_at=True,
+            page_count=parsed_doc.page_count,
+            word_count=parsed_doc.word_count,
+            has_tables=parsed_doc.has_tables,
+            has_images=parsed_doc.has_images,
+            doc_title=parsed_doc.metadata.get("title"),
+            doc_author=parsed_doc.metadata.get("author"),
+        )
+        logger.info("[%s] Parsed: %d pages, %d blocks, %d tables",
+                    document_id, parsed_doc.page_count,
+                    len(parsed_doc.text_blocks), len(parsed_doc.tables))
+
+        # ── Stage 2: ROUTING ──────────────────────────────────
+        job_repo.update_job(job_id, "routing", progress=0)
+        t0 = time.monotonic()
+
+        from app.services.router_service import classify_document
+        router_result = classify_document(parsed_doc)
+
+        stage_times["routing"] = time.monotonic() - t0
+        job_repo.update_job(
+            job_id, "routing", progress=100,
+            stage_timing=("routing", stage_times["routing"]),
+        )
+        doc_repo.update_status(
+            document_id, "routed",
+            document_type=router_result.document_type,
+            document_subtype=router_result.document_subtype,
+            router_confidence=router_result.confidence,
+            router_reasoning=router_result.reasoning,
+            doc_summary=router_result.doc_summary,
+            doc_title=router_result.doc_title or parsed_doc.metadata.get("title"),
+            doc_author=router_result.doc_author,
+        )
+        logger.info("[%s] Routed as '%s' (confidence=%.2f, fallback=%s)",
+                    document_id, router_result.document_type,
+                    router_result.confidence, router_result.used_fallback)
+
+        # ── Stage 3: CHUNKING ─────────────────────────────────
+        job_repo.update_job(job_id, "chunking", progress=0)
+        t0 = time.monotonic()
+
+        from app.services.chunker import chunk_document, extract_legal_clauses
+        chunks = chunk_document(parsed_doc, router_result.document_type)
+        legal_clauses = None
+        if router_result.document_type == "legal":
+            legal_clauses = extract_legal_clauses(parsed_doc)
+
+        stage_times["chunking"] = time.monotonic() - t0
+        total_units = len(legal_clauses or chunks)
+        job_repo.update_job(
+            job_id, "chunking", progress=100,
+            total_chunks=total_units,
+            stage_timing=("chunking", stage_times["chunking"]),
+        )
+        doc_repo.update_status(document_id, "chunked", chunked_at=True)
+        logger.info("[%s] Chunked: %d units (type=%s)",
+                    document_id, total_units, router_result.document_type)
+
+        # ── Stage 4: EMBEDDING ────────────────────────────────
+        job_repo.update_job(job_id, "embedding", progress=0)
+        t0 = time.monotonic()
+
+        from app.services.embedding_service import embed_passages
+        import numpy as np
+
+        if router_result.document_type == "legal" and legal_clauses:
+            texts_to_embed = [c.clause_text for c in legal_clauses]
+        else:
+            texts_to_embed = [c.chunk_text for c in chunks]
+
+        embeddings = embed_passages(texts_to_embed) if texts_to_embed else np.empty((0, 1024), dtype="float32")
+
+        # Also embed table summaries for financial docs (placeholder: use raw_text)
+        table_embeddings = np.empty((0, 1024), dtype="float32")
+        if router_result.document_type == "financial" and parsed_doc.tables:
+            table_texts = [
+                t.caption or f"Table {t.table_index}: " + t.raw_text[:200]
+                for t in parsed_doc.tables
+            ]
+            table_embeddings = embed_passages(table_texts)
+
+        stage_times["embedding"] = time.monotonic() - t0
+        job_repo.update_job(
+            job_id, "embedding", progress=100,
+            stage_timing=("embedding", stage_times["embedding"]),
+        )
+        doc_repo.update_status(document_id, "embedded", embedded_at=True)
+        logger.info("[%s] Embedded: %d vectors (dim=1024)", document_id, len(embeddings))
+
+        # ── Stage 5: STORING ──────────────────────────────────
+        job_repo.update_job(job_id, "storing", progress=0)
+        t0 = time.monotonic()
+
+        from app.services.storage_service import store_chunks
+        store_chunks(
+            document_id=document_id,
+            document_type=router_result.document_type,
+            chunks=chunks,
+            embeddings=embeddings,
+            parsed_doc=parsed_doc,
+            legal_clauses=legal_clauses,
+            clause_embeddings=embeddings if legal_clauses else None,
+        )
+
+        # Store table embeddings if financial
+        if router_result.document_type == "financial" and len(table_embeddings) > 0:
+            from app.db.connection import get_db
+            import psycopg2.extras
+            with get_db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id FROM manthan_rag_working.table_store WHERE document_id = %s ORDER BY table_index",
+                        (document_id,),
+                    )
+                    table_ids = [row[0] for row in cur.fetchall()]
+                    for tid, emb in zip(table_ids, table_embeddings):
+                        cur.execute(
+                            "UPDATE manthan_rag_working.table_store SET embedding = %s::vector WHERE id = %s",
+                            (emb.tolist(), tid),
+                        )
+
+        stage_times["storing"] = time.monotonic() - t0
+        job_repo.update_job(
+            job_id, "storing", progress=100,
+            processed_chunks=total_units,
+            stage_timing=("storing", stage_times["storing"]),
+        )
+        doc_repo.update_status(document_id, "storing", stored_at=True)
+
+        # ── DONE ──────────────────────────────────────────────
+        job_repo.update_job(job_id, "done", progress=100)
+        doc_repo.update_status(document_id, "completed", completed_at=True)
+
+        logger.info(
+            "[%s] Pipeline complete. Times: %s",
+            document_id,
+            {k: f"{v:.1f}s" for k, v in stage_times.items()},
+        )
+
+        # Cleanup temp file
+        if temp_file.exists():
+            temp_file.unlink()
+
+        return {
+            "document_id": document_id,
+            "document_type": router_result.document_type,
+            "chunks_stored": total_units,
+            "stage_times": stage_times,
+        }
+
+    except Exception as exc:
+        err_tb = traceback.format_exc()
+        logger.error("[%s] Pipeline failed: %s\n%s", document_id, exc, err_tb)
+
+        current_stage = _get_current_stage(job_id)
+        job_repo.update_job(
+            job_id, "error",
+            error_message=str(exc),
+            error_traceback=err_tb[:2000],
+        )
+        doc_repo.update_status(
+            document_id, "failed",
+            error_stage=current_stage,
+            error_message=str(exc)[:500],
+        )
+
+        if temp_file.exists():
+            temp_file.unlink()
+
+        # Retry on transient errors (DB/network issues)
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=exc)
+
+        raise
+
+
+def _get_current_stage(job_id: str) -> str:
+    try:
+        from app.db.connection import get_db
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT current_stage FROM manthan_rag_working.ingestion_jobs WHERE id = %s",
+                    (job_id,),
+                )
+                row = cur.fetchone()
+                return row[0] if row else "unknown"
+    except Exception:
+        return "unknown"
