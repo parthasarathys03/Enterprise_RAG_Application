@@ -12,7 +12,7 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 -- Create the working schema
 CREATE SCHEMA IF NOT EXISTS manthan_rag_working;
 
-SET search_path TO manthan_rag_working, public;
+SET search_path TO manthan_rag_working, public, extensions;
 
 -- ============================================================
 -- TABLE 1: document_registry
