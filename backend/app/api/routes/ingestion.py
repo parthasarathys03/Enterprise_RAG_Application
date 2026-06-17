@@ -1,6 +1,5 @@
 import logging
 import uuid
-from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, UploadFile, HTTPException, status
@@ -22,7 +21,6 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 ALLOWED_MIME_TYPES = {"application/pdf"}
-UPLOAD_TEMP_DIR = Path("./temp_uploads")
 
 
 # ── Internal helpers ───────────────────────────────────────────────────────
@@ -36,10 +34,20 @@ def _register_and_dispatch(
     Persist a valid PDF, register it (+ ingestion job), dispatch the Celery
     pipeline. Returns (document_id, job_id). Caller validates type/size first.
     """
-    UPLOAD_TEMP_DIR.mkdir(exist_ok=True)
+    # ── Upload to Supabase Storage ────────────────────────────
     safe_name = f"{uuid.uuid4()}.pdf"
-    temp_path = UPLOAD_TEMP_DIR / safe_name
-    temp_path.write_bytes(content)
+    storage_path = f"documents/{safe_name}"
+    bucket = settings.SUPABASE_STORAGE_BUCKET
+
+    try:
+        from app.services.supabase_storage import upload_file
+        upload_file(bucket, storage_path, content, content_type or "application/pdf")
+    except Exception as exc:
+        logger.error("Storage upload failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to upload file to storage",
+        )
 
     document_id = str(uuid.uuid4())
     job_id = str(uuid.uuid4())
@@ -50,10 +58,11 @@ def _register_and_dispatch(
                 """
                 INSERT INTO manthan_rag_working.document_registry
                     (id, filename, original_filename, file_size_bytes, mime_type,
-                     status, pipeline_run_id)
-                VALUES (%s, %s, %s, %s, %s, 'uploaded', %s)
+                     storage_path, storage_bucket, status, pipeline_run_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'uploaded', %s)
                 """,
-                (document_id, safe_name, filename, len(content), content_type, pipeline_run_id),
+                (document_id, safe_name, filename, len(content), content_type,
+                 storage_path, bucket, pipeline_run_id),
             )
             cur.execute(
                 """
@@ -67,7 +76,7 @@ def _register_and_dispatch(
     try:
         from app.services.ingestion_orchestrator import ingest_document
         task = ingest_document.apply_async(
-            args=[document_id, str(temp_path), job_id],
+            args=[document_id, storage_path, job_id],
             task_id=job_id,
         )
         with get_db() as conn:

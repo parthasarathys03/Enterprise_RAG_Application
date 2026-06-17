@@ -35,6 +35,9 @@ backend/models/
 backend/uploads/
 backend/temp/
 
+# Graphify (generated — teammates run: graphify extract backend/app --no-cluster)
+graphify-out/
+
 # OS
 .DS_Store
 Thumbs.db
