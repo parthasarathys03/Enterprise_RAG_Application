@@ -152,6 +152,45 @@ The `/query` page is a full chat interface:
 - Suggested starter queries in the empty state
 - Clear conversation button
 
+## AI Coding Agents
+
+This repository is configured for Claude Code and graphify-assisted development.
+
+### Claude Code (CLAUDE.md)
+
+`CLAUDE.md` at the project root gives Claude Code full context on the architecture, commands, pipeline stages, DB layer, and configuration — Claude can navigate this codebase without being walked through it manually.
+
+### Graphify — Code Knowledge Graph
+
+Graphify builds a graph of cross-file relationships (AST nodes, imports, call edges) so Claude and teammates can answer structural questions instantly (`graphify query`, `graphify path`, `graphify explain`).
+
+`graphify-out/` is gitignored (generated artifact). After cloning, build it locally — no API key or LLM needed:
+
+```bash
+# Install graphify
+uv tool install graphifyy
+
+# Build code graphs (AST-only, ~5 seconds each)
+graphify extract backend/app --no-cluster
+graphify extract frontend/src --no-cluster
+
+# Wire it into Claude Code
+graphify claude install
+```
+
+Query examples:
+```bash
+graphify query "how does ingestion work" --graph backend/app/graphify-out/graph.json
+graphify path "upload_document" "ingest_document" --graph backend/app/graphify-out/graph.json
+graphify explain "retriever_service" --graph backend/app/graphify-out/graph.json
+```
+
+After modifying code, keep the graph current:
+```bash
+graphify update backend/app   # AST-only, no API cost
+graphify update frontend/src
+```
+
 ## Implemented Phases
 
 | Phase | Scope | Status |

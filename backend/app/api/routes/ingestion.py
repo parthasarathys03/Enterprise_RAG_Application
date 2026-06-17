@@ -1,6 +1,5 @@
 import logging
 import uuid
-from pathlib import Path
 
 from fastapi import APIRouter, File, UploadFile, HTTPException, status
 
@@ -13,7 +12,6 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 ALLOWED_MIME_TYPES = {"application/pdf"}
-UPLOAD_TEMP_DIR = Path("./temp_uploads")
 
 
 @router.post("/upload", response_model=UploadResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -33,11 +31,20 @@ async def upload_document(file: UploadFile = File(...)):
         size_mb = file_size / (1024 * 1024)
         raise FileTooLargeError(size_mb, settings.MAX_UPLOAD_SIZE_MB)
 
-    # ── Save temporarily ──────────────────────────────────────
-    UPLOAD_TEMP_DIR.mkdir(exist_ok=True)
+    # ── Upload to Supabase Storage ────────────────────────────
     safe_name = f"{uuid.uuid4()}.pdf"
-    temp_path = UPLOAD_TEMP_DIR / safe_name
-    temp_path.write_bytes(content)
+    storage_path = f"documents/{safe_name}"
+    bucket = settings.SUPABASE_STORAGE_BUCKET
+
+    try:
+        from app.services.supabase_storage import upload_file
+        upload_file(bucket, storage_path, content, file.content_type or "application/pdf")
+    except Exception as exc:
+        logger.error("Storage upload failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to upload file to storage",
+        )
 
     # ── Register document ─────────────────────────────────────
     document_id = str(uuid.uuid4())
@@ -48,10 +55,12 @@ async def upload_document(file: UploadFile = File(...)):
             cur.execute(
                 """
                 INSERT INTO manthan_rag_working.document_registry
-                    (id, filename, original_filename, file_size_bytes, mime_type, status)
-                VALUES (%s, %s, %s, %s, %s, 'uploaded')
+                    (id, filename, original_filename, file_size_bytes, mime_type,
+                     storage_path, storage_bucket, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'uploaded')
                 """,
-                (document_id, safe_name, file.filename, file_size, file.content_type),
+                (document_id, safe_name, file.filename, file_size, file.content_type,
+                 storage_path, bucket),
             )
             cur.execute(
                 """
@@ -66,7 +75,7 @@ async def upload_document(file: UploadFile = File(...)):
     try:
         from app.services.ingestion_orchestrator import ingest_document
         task = ingest_document.apply_async(
-            args=[document_id, str(temp_path), job_id],
+            args=[document_id, storage_path, job_id],
             task_id=job_id,
         )
         # Store Celery task ID back in ingestion_jobs
