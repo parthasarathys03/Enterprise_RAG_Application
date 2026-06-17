@@ -48,7 +48,7 @@ services:
     depends_on:
       redis:
         condition: service_healthy
-    command: celery -A app.core.background_tasks worker --loglevel=info --concurrency=2
+    command: celery -A app.core.background_tasks worker --loglevel=info --concurrency=2 -Q ingestion,celery
     # BGE model is loaded at module level — first start downloads ~1.3GB
 
   frontend:
