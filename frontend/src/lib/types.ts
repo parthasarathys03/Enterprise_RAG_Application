@@ -122,6 +122,34 @@ export interface PipelineRunListResponse {
   limit: number;
 }
 
+export interface PipelineDocumentDetail {
+  document_id: string;
+  job_id: string | null;
+  original_filename: string;
+  file_size_bytes: number;
+  doc_status: DocumentStatus;
+  document_type: DocumentType | null;
+  router_confidence: number | null;
+  doc_title: string | null;
+  page_count: number | null;
+  word_count: number | null;
+  total_chunks: number | null;
+  processed_chunks: number;
+  error_stage: string | null;
+  error_message: string | null;
+  current_stage: PipelineStage | null;
+  stage_progress: number;
+  stage_timings: Record<string, number>;
+  queued_at: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  duration_seconds: number | null;
+}
+
+export interface PipelineDetail extends PipelineRunSummary {
+  documents: PipelineDocumentDetail[];
+}
+
 export interface HealthResponse {
   status: string;
   api: string;
