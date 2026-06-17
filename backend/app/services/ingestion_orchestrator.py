@@ -81,6 +81,23 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                     document_id, parsed_doc.page_count,
                     len(parsed_doc.text_blocks), len(parsed_doc.tables))
 
+        # ── Stage 1b: IMAGE ANALYSIS (vision) ────────────────
+        if parsed_doc.has_images and parsed_doc.image_page_numbers:
+            logger.info("[%s] Detected images on pages %s — running vision analysis",
+                        document_id, parsed_doc.image_page_numbers)
+            job_repo.update_job(job_id, "image_analysis", progress=0)
+            try:
+                from app.services.image_analysis_service import analyze_images
+                image_blocks = analyze_images(file_bytes, parsed_doc.image_page_numbers, document_id)
+                if image_blocks:
+                    parsed_doc.text_blocks.extend(image_blocks)
+                    parsed_doc.raw_text += "\n\n" + "\n\n".join(b.text for b in image_blocks)
+                    logger.info("[%s] Image analysis added %d blocks from %d pages",
+                                document_id, len(image_blocks), len(parsed_doc.image_page_numbers))
+            except Exception as img_exc:
+                logger.warning("[%s] Image analysis failed (non-fatal): %s", document_id, img_exc)
+            job_repo.update_job(job_id, "image_analysis", progress=100)
+
         # ── Stage 2: ROUTING ──────────────────────────────────
         job_repo.update_job(job_id, "routing", progress=0)
         t0 = time.monotonic()
