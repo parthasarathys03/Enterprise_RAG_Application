@@ -6,6 +6,7 @@ import type {
   JobStatus,
   PipelineCreateInput,
   PipelineCreateResponse,
+  PipelineDetail,
   PipelineRunListResponse,
   QueryRequest,
   QueryResponse,
@@ -97,6 +98,18 @@ export const apiClient = {
 
   deleteDocument: (id: string): Promise<{ deleted: boolean }> =>
     request(`/api/v1/documents/${id}`, { method: "DELETE" }),
+
+  deletePipeline: (runId: string): Promise<{ deleted: boolean; run_id: string; documents_deleted: number }> =>
+    request(`/api/v1/ingest/pipelines/${runId}`, { method: "DELETE" }),
+
+  getPipeline: (runId: string): Promise<PipelineDetail> =>
+    request<PipelineDetail>(`/api/v1/ingest/pipelines/${runId}`),
+
+  renamePipeline: (runId: string, name: string): Promise<{ run_id: string; name: string }> =>
+    request(`/api/v1/ingest/pipelines/${runId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    }),
 
   getHealth: (): Promise<HealthResponse> =>
     request<HealthResponse>("/api/v1/health"),

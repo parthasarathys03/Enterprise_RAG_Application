@@ -31,6 +31,118 @@ def create_run(
     return run_id
 
 
+def get_run(run_id: str) -> dict | None:
+    """Return full pipeline detail with all documents and their job status."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            # Pipeline overview
+            cur.execute(
+                """
+                SELECT id, name, description, source, domain, sub_domain, category,
+                       sub_category, started_at, created_at,
+                       files_found, files_processed, files_failed, status
+                FROM manthan_rag_working.pipeline_run_overview
+                WHERE id = %s
+                """,
+                (run_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+
+            run = {
+                "id": str(row[0]), "name": row[1], "description": row[2],
+                "source": row[3], "domain": row[4], "sub_domain": row[5],
+                "category": row[6], "sub_category": row[7],
+                "started_at": row[8], "created_at": row[9],
+                "files_found": row[10] or 0, "files_processed": row[11] or 0,
+                "files_failed": row[12] or 0, "status": row[13],
+            }
+
+            # Documents + job status
+            cur.execute(
+                """
+                SELECT
+                  dr.id, dr.original_filename, dr.file_size_bytes, dr.status,
+                  dr.document_type, dr.router_confidence, dr.doc_title,
+                  dr.page_count, dr.word_count, dr.error_stage, dr.error_message,
+                  ij.id, ij.current_stage, ij.stage_progress, ij.total_chunks,
+                  ij.processed_chunks, ij.stage_timings,
+                  ij.queued_at, ij.started_at, ij.completed_at, ij.duration_seconds
+                FROM manthan_rag_working.document_registry dr
+                LEFT JOIN manthan_rag_working.ingestion_jobs ij ON ij.document_id = dr.id
+                WHERE dr.pipeline_run_id = %s
+                ORDER BY dr.created_at ASC
+                """,
+                (run_id,),
+            )
+            docs = []
+            for r in cur.fetchall():
+                docs.append({
+                    "document_id": str(r[0]), "original_filename": r[1],
+                    "file_size_bytes": r[2] or 0, "doc_status": r[3],
+                    "document_type": r[4], "router_confidence": r[5],
+                    "doc_title": r[6], "page_count": r[7], "word_count": r[8],
+                    "error_stage": r[9], "error_message": r[10],
+                    "job_id": str(r[11]) if r[11] else None,
+                    "current_stage": r[12], "stage_progress": r[13] or 0,
+                    "total_chunks": r[14], "processed_chunks": r[15] or 0,
+                    "stage_timings": r[16] or {}, "queued_at": r[17],
+                    "started_at": r[18], "completed_at": r[19],
+                    "duration_seconds": r[20],
+                })
+
+            run["documents"] = docs
+            return run
+
+
+def rename_run(run_id: str, name: str) -> bool:
+    """Rename a pipeline run. Returns False if the run does not exist."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE manthan_rag_working.pipeline_runs SET name = %s WHERE id = %s",
+                (name.strip(), run_id),
+            )
+            return cur.rowcount > 0
+
+
+def delete_run(run_id: str) -> list[dict] | None:
+    """
+    Return all documents for the run (for storage cleanup), then delete the
+    pipeline_run row. Returns None if the run does not exist.
+    Explicit deletion of document_registry rows ensures cascade to all stores.
+    """
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM manthan_rag_working.pipeline_runs WHERE id = %s",
+                (run_id,),
+            )
+            if not cur.fetchone():
+                return None
+
+            cur.execute(
+                """
+                SELECT id, storage_path, storage_bucket
+                FROM manthan_rag_working.document_registry
+                WHERE pipeline_run_id = %s
+                """,
+                (run_id,),
+            )
+            docs = [{"id": r[0], "storage_path": r[1], "storage_bucket": r[2]} for r in cur.fetchall()]
+
+            cur.execute(
+                "DELETE FROM manthan_rag_working.document_registry WHERE pipeline_run_id = %s",
+                (run_id,),
+            )
+            cur.execute(
+                "DELETE FROM manthan_rag_working.pipeline_runs WHERE id = %s",
+                (run_id,),
+            )
+    return docs
+
+
 def list_runs(limit: int = 20, offset: int = 0) -> tuple[list[dict], int]:
     """Return (rows, total) from pipeline_run_overview, newest first."""
     with get_db() as conn:

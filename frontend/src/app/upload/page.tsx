@@ -15,10 +15,12 @@ import {
   Loader2,
   Clock,
   ChevronDown,
+  Trash2,
 } from "lucide-react";
+import Link from "next/link";
 import { FileDropzone } from "@/components/upload/FileDropzone";
 import { apiClient } from "@/lib/api-client";
-import { usePipelines } from "@/hooks/useDocuments";
+import { usePipelines, useDeletePipeline, useRenamePipeline } from "@/hooks/useDocuments";
 import { cn, formatBytes, formatDate } from "@/lib/utils";
 import { TAXONOMY } from "@/lib/taxonomy";
 import type { PipelineRunSummary, PipelineSource } from "@/lib/types";
@@ -31,6 +33,8 @@ interface StagedFile {
 export default function UploadPage() {
   const qc = useQueryClient();
   const { data: runs, isFetching, refetch } = usePipelines({ limit: 10 });
+  const { mutate: deleteRun } = useDeletePipeline();
+  const { mutate: renameRun } = useRenamePipeline();
 
   const domains = Object.keys(TAXONOMY);
 
@@ -367,11 +371,12 @@ export default function UploadPage() {
                 <th className="px-6 py-3">Failed</th>
                 <th className="px-6 py-3">Status</th>
                 <th className="px-6 py-3">Started</th>
+                <th className="px-6 py-3"></th>
               </tr>
             </thead>
             <tbody>
               {(runs?.items ?? []).map((r) => (
-                <RunRow key={r.id} run={r} />
+                <RunRow key={r.id} run={r} onDelete={deleteRun} onRename={renameRun} />
               ))}
               {runs && runs.items.length === 0 && (
                 <tr>
@@ -499,7 +504,28 @@ const SOURCE_LABELS: Record<PipelineSource, string> = {
   sharepoint: "SharePoint",
 };
 
-function RunRow({ run }: { run: PipelineRunSummary }) {
+function RunRow({
+  run,
+  onDelete,
+  onRename,
+}: {
+  run: PipelineRunSummary;
+  onDelete: (id: string) => void;
+  onRename: (args: { runId: string; name: string }) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(run.name);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (editing) inputRef.current?.select();
+  }, [editing]);
+
+  const commitRename = () => {
+    const name = draft.trim();
+    if (name && name !== run.name) onRename({ runId: run.id, name });
+    setEditing(false);
+  };
   const statusStyle: Record<PipelineRunSummary["status"], string> = {
     completed: "bg-green-50 text-green-700 border-green-200",
     failed: "bg-red-50 text-red-700 border-red-200",
@@ -523,8 +549,39 @@ function RunRow({ run }: { run: PipelineRunSummary }) {
 
   return (
     <tr className="border-b border-gray-50 hover:bg-gray-50">
-      <td className="px-6 py-4 font-semibold text-gray-900 max-w-[220px] truncate">
-        {run.name}
+      <td className="px-6 py-4 max-w-[220px]">
+        {editing ? (
+          <input
+            ref={inputRef}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onBlur={commitRename}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commitRename();
+              if (e.key === "Escape") { setDraft(run.name); setEditing(false); }
+            }}
+            className="w-full rounded border border-blue-400 px-2 py-0.5 text-sm font-semibold text-gray-900 outline-none ring-1 ring-blue-400"
+          />
+        ) : (
+          <div className="flex items-center gap-1 min-w-0">
+            <Link
+              href={`/upload/${run.id}`}
+              className="font-semibold text-gray-900 truncate hover:text-blue-600 hover:underline"
+            >
+              {run.name}
+            </Link>
+            <button
+              type="button"
+              title="Rename"
+              onClick={() => { setDraft(run.name); setEditing(true); }}
+              className="flex-shrink-0 text-gray-300 hover:text-gray-500"
+            >
+              <svg className="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.232 5.232l3.536 3.536M9 13l6.586-6.586a2 2 0 012.828 2.828L11.828 15.828a2 2 0 01-1.414.586H9v-1.414a2 2 0 01.586-1.414z" />
+              </svg>
+            </button>
+          </div>
+        )}
       </td>
       <td className="px-6 py-4">
         <span className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-gray-50 px-2 py-1 text-xs text-gray-600">
@@ -553,6 +610,20 @@ function RunRow({ run }: { run: PipelineRunSummary }) {
       </td>
       <td className="px-6 py-4 text-gray-500">
         {formatDate(run.started_at ?? run.created_at)}
+      </td>
+      <td className="px-6 py-4">
+        <button
+          type="button"
+          onClick={() => {
+            if (confirm(`Delete pipeline "${run.name}" and all its documents?`)) {
+              onDelete(run.id);
+            }
+          }}
+          className="text-gray-400 hover:text-red-600 transition-colors"
+          title="Delete pipeline run"
+        >
+          <Trash2 className="h-4 w-4" />
+        </button>
       </td>
     </tr>
   );
