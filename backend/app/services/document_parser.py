@@ -54,6 +54,7 @@ def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
     raw_parts: list[str] = []
     current_section: Optional[str] = None
     current_level: Optional[int] = None
+    image_pages: set[int] = set()
 
     for item, _ in doc.iterate_items():
         item_type = type(item).__name__
@@ -96,6 +97,12 @@ def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
             ))
             raw_parts.append(item.text)
 
+        elif item_type == "PictureItem":
+            # Track pages that contain embedded images for vision analysis
+            pg = _get_page(item)
+            if pg not in image_pages:
+                image_pages.add(pg)
+
     # ── Tables ────────────────────────────────────────────────
     tables: list[ExtractedTable] = []
     for idx, table in enumerate(doc.tables):
@@ -131,7 +138,8 @@ def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
         page_count=len(doc.pages) if hasattr(doc, "pages") else 1,
         word_count=word_count,
         has_tables=len(tables) > 0,
-        has_images=False,
+        has_images=len(image_pages) > 0,
+        image_page_numbers=sorted(image_pages),
         metadata=metadata,
     )
 

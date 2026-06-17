@@ -46,6 +46,7 @@ class ParsedDocument:
     has_images: bool
     language_detected: str = "en"
     metadata: dict = field(default_factory=dict)
+    image_page_numbers: list[int] = field(default_factory=list)  # pages with embedded images
     # metadata may contain: title, author, creation_date, subject
 
 

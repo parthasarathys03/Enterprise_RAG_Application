@@ -96,9 +96,10 @@ def _call_gemma(query: str, context_blocks: str) -> dict:
         "temperature": 0.1,
     }
 
+    base = settings.GEMMA4_BASE_URL.rstrip("/")
     with httpx.Client(timeout=settings.GEMMA4_TIMEOUT_SECONDS) as client:
         resp = client.post(
-            f"{settings.GEMMA4_BASE_URL}/v1/chat/completions",
+            f"{base}/chat/completions",
             json=payload,
             headers=headers,
         )
