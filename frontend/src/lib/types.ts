@@ -64,6 +64,64 @@ export interface UploadResponse {
   message: string;
 }
 
+// ── Pipeline runs ─────────────────────────────────────────────────────────
+
+export type PipelineSource = "local" | "gdrive" | "sharepoint";
+export type PipelineRunStatus = "empty" | "running" | "completed" | "failed";
+
+export interface PipelineCreateInput {
+  name: string;
+  description?: string;
+  source?: PipelineSource;
+  domain?: string;
+  sub_domain?: string;
+  category?: string;
+  sub_category?: string;
+  files: File[];
+}
+
+export interface PipelineFileResult {
+  document_id: string;
+  job_id: string | null;
+  filename: string;
+  status: "queued" | "failed";
+  error: string | null;
+}
+
+export interface PipelineCreateResponse {
+  pipeline_run_id: string;
+  name: string;
+  files_found: number;
+  files_queued: number;
+  files_failed: number;
+  files: PipelineFileResult[];
+}
+
+export interface PipelineRunSummary {
+  id: string;
+  name: string;
+  description: string | null;
+  source: PipelineSource;
+  domain: string | null;
+  sub_domain: string | null;
+  category: string | null;
+  sub_category: string | null;
+  files_found: number;
+  files_processed: number;
+  files_failed: number;
+  status: PipelineRunStatus;
+  started_at: string | null;
+  created_at: string;
+}
+
+export interface PipelineRunListResponse {
+  items: PipelineRunSummary[];
+  total: number;
+  page: number;
+  pages: number;
+  limit: number;
+}
+
 export interface HealthResponse {
   status: string;
   api: string;

@@ -15,6 +15,13 @@ export function useDocuments(params?: {
   });
 }
 
+export function usePipelines(params?: { page?: number; limit?: number }) {
+  return useQuery({
+    queryKey: ["pipelines", params],
+    queryFn: () => apiClient.listPipelines(params),
+  });
+}
+
 export function useDocument(id: string | null) {
   return useQuery({
     queryKey: ["document", id],

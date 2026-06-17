@@ -65,6 +65,48 @@ class DocumentListResponse(BaseModel):
     limit: int
 
 
+class PipelineFileResult(BaseModel):
+    document_id: str
+    job_id: Optional[str] = None
+    filename: str
+    status: str           # 'queued' | 'failed'
+    error: Optional[str] = None
+
+
+class PipelineCreateResponse(BaseModel):
+    pipeline_run_id: str
+    name: str
+    files_found: int
+    files_queued: int
+    files_failed: int
+    files: list[PipelineFileResult]
+
+
+class PipelineRunSummary(BaseModel):
+    id: str
+    name: str
+    description: Optional[str] = None
+    source: str
+    domain: Optional[str] = None
+    sub_domain: Optional[str] = None
+    category: Optional[str] = None
+    sub_category: Optional[str] = None
+    files_found: int = 0
+    files_processed: int = 0
+    files_failed: int = 0
+    status: str
+    started_at: Optional[datetime] = None
+    created_at: datetime
+
+
+class PipelineRunListResponse(BaseModel):
+    items: list[PipelineRunSummary]
+    total: int
+    page: int
+    pages: int
+    limit: int
+
+
 class HealthResponse(BaseModel):
     status: str
     api: str

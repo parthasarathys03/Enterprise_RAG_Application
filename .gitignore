@@ -8,7 +8,7 @@ __pycache__/
 *.py[cod]
 *.pyo
 .venv/
-venv/
+b/
 env/
 *.egg-info/
 dist/
