@@ -4,6 +4,9 @@ import type {
   DocumentSummary,
   HealthResponse,
   JobStatus,
+  PipelineCreateInput,
+  PipelineCreateResponse,
+  PipelineRunListResponse,
   QueryRequest,
   QueryResponse,
   UploadResponse,
@@ -36,6 +39,40 @@ export const apiClient = {
       throw new Error(`Upload failed ${res.status}: ${body}`);
     }
     return res.json();
+  },
+
+  createPipeline: async (
+    input: PipelineCreateInput
+  ): Promise<PipelineCreateResponse> => {
+    const form = new FormData();
+    form.append("name", input.name);
+    if (input.description) form.append("description", input.description);
+    form.append("source", input.source ?? "local");
+    if (input.domain) form.append("domain", input.domain);
+    if (input.sub_domain) form.append("sub_domain", input.sub_domain);
+    if (input.category) form.append("category", input.category);
+    if (input.sub_category) form.append("sub_category", input.sub_category);
+    for (const file of input.files) form.append("files", file);
+
+    const res = await fetch(`${BASE}/api/v1/ingest/pipeline`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Pipeline failed ${res.status}: ${body}`);
+    }
+    return res.json();
+  },
+
+  listPipelines: (params?: {
+    page?: number;
+    limit?: number;
+  }): Promise<PipelineRunListResponse> => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.limit) qs.set("limit", String(params.limit));
+    return request<PipelineRunListResponse>(`/api/v1/ingest/pipelines?${qs}`);
   },
 
   getJobStatus: (jobId: string): Promise<JobStatus> =>

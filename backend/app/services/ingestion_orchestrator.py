@@ -13,6 +13,7 @@ can poll GET /api/v1/ingest/status/{job_id} for live updates.
 """
 import json
 import logging
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -32,22 +33,34 @@ except Exception as _warmup_err:
 
 
 @celery_app.task(bind=True, max_retries=2, default_retry_delay=30)
-def ingest_document(self, document_id: str, file_path: str, job_id: str) -> dict:
+def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> dict:
     """
     Full ingestion pipeline for a single document.
+    Downloads from Supabase Storage, processes, then removes the local temp copy.
     Returns a summary dict with chunk counts per store.
     """
     stage_times: dict[str, float] = {}
-    temp_file = Path(file_path)
+    temp_file: Path | None = None
 
     try:
+        # ── Download from Supabase Storage ───────────────────
+        from app.config import settings
+        from app.services.supabase_storage import download_file
+        file_bytes = download_file(settings.SUPABASE_STORAGE_BUCKET, storage_path)
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        tmp.write(file_bytes)
+        tmp.close()
+        temp_file = Path(tmp.name)
+        local_path = str(temp_file)
+
         # ── Stage 1: PARSING ─────────────────────────────────
         job_repo.update_job(job_id, "parsing", progress=0)
         doc_repo.update_status(document_id, "parsing")
         t0 = time.monotonic()
 
         from app.services.document_parser import parse_document
-        parsed_doc = parse_document(file_path, document_id)
+        parsed_doc = parse_document(local_path, document_id)
 
         stage_times["parsing"] = time.monotonic() - t0
         job_repo.update_job(
@@ -196,8 +209,8 @@ def ingest_document(self, document_id: str, file_path: str, job_id: str) -> dict
             {k: f"{v:.1f}s" for k, v in stage_times.items()},
         )
 
-        # Cleanup temp file
-        if temp_file.exists():
+        # Remove local temp copy (original stays in Supabase Storage)
+        if temp_file and temp_file.exists():
             temp_file.unlink()
 
         return {
@@ -223,7 +236,7 @@ def ingest_document(self, document_id: str, file_path: str, job_id: str) -> dict
             error_message=str(exc)[:500],
         )
 
-        if temp_file.exists():
+        if temp_file and temp_file.exists():
             temp_file.unlink()
 
         # Retry on transient errors (DB/network issues)

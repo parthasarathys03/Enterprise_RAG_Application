@@ -19,7 +19,12 @@ def get_pool() -> psycopg2.pool.ThreadedConnectionPool:
         _pool = psycopg2.pool.ThreadedConnectionPool(
             minconn=2,
             maxconn=10,
-            dsn=settings.database_url,
+            host=settings.SUPABASE_HOST,
+            port=settings.SUPABASE_PORT,
+            dbname=settings.SUPABASE_DB,
+            user=settings.SUPABASE_USER,
+            password=settings.SUPABASE_PASSWORD,
+            sslmode=settings.DB_SSLMODE,
             options=f"-c search_path={settings.SUPABASE_SCHEMA},public",
         )
         logger.info("Database connection pool created")

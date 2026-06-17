@@ -1,45 +1,54 @@
 import logging
 import uuid
-from pathlib import Path
+from typing import Optional
 
-from fastapi import APIRouter, File, UploadFile, HTTPException, status
+from fastapi import APIRouter, File, Form, UploadFile, HTTPException, status
 
 from app.config import settings
 from app.core.exceptions import FileTooLargeError, InvalidFileTypeError, JobNotFoundError
 from app.db.connection import get_db
-from app.models.responses import UploadResponse, JobStatusResponse
+from app.db.repositories import pipeline_runs
+from app.models.responses import (
+    UploadResponse,
+    JobStatusResponse,
+    PipelineCreateResponse,
+    PipelineFileResult,
+    PipelineRunSummary,
+    PipelineRunListResponse,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 ALLOWED_MIME_TYPES = {"application/pdf"}
-UPLOAD_TEMP_DIR = Path("./temp_uploads")
 
 
-@router.post("/upload", response_model=UploadResponse, status_code=status.HTTP_202_ACCEPTED)
-async def upload_document(file: UploadFile = File(...)):
+# ── Internal helpers ───────────────────────────────────────────────────────
+def _register_and_dispatch(
+    content: bytes,
+    filename: str,
+    content_type: str,
+    pipeline_run_id: Optional[str] = None,
+) -> tuple[str, str]:
     """
-    Accept a PDF file, persist it, register it in document_registry,
-    create an ingestion_jobs row, and dispatch the Celery pipeline task.
+    Persist a valid PDF, register it (+ ingestion job), dispatch the Celery
+    pipeline. Returns (document_id, job_id). Caller validates type/size first.
     """
-    # ── Validate ──────────────────────────────────────────────
-    if file.content_type not in ALLOWED_MIME_TYPES:
-        raise InvalidFileTypeError(file.content_type or "unknown")
-
-    content = await file.read()
-    file_size = len(content)
-
-    if file_size > settings.max_upload_bytes:
-        size_mb = file_size / (1024 * 1024)
-        raise FileTooLargeError(size_mb, settings.MAX_UPLOAD_SIZE_MB)
-
-    # ── Save temporarily ──────────────────────────────────────
-    UPLOAD_TEMP_DIR.mkdir(exist_ok=True)
+    # ── Upload to Supabase Storage ────────────────────────────
     safe_name = f"{uuid.uuid4()}.pdf"
-    temp_path = UPLOAD_TEMP_DIR / safe_name
-    temp_path.write_bytes(content)
+    storage_path = f"documents/{safe_name}"
+    bucket = settings.SUPABASE_STORAGE_BUCKET
 
-    # ── Register document ─────────────────────────────────────
+    try:
+        from app.services.supabase_storage import upload_file
+        upload_file(bucket, storage_path, content, content_type or "application/pdf")
+    except Exception as exc:
+        logger.error("Storage upload failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to upload file to storage",
+        )
+
     document_id = str(uuid.uuid4())
     job_id = str(uuid.uuid4())
 
@@ -48,10 +57,12 @@ async def upload_document(file: UploadFile = File(...)):
             cur.execute(
                 """
                 INSERT INTO manthan_rag_working.document_registry
-                    (id, filename, original_filename, file_size_bytes, mime_type, status)
-                VALUES (%s, %s, %s, %s, %s, 'uploaded')
+                    (id, filename, original_filename, file_size_bytes, mime_type,
+                     storage_path, storage_bucket, status, pipeline_run_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'uploaded', %s)
                 """,
-                (document_id, safe_name, file.filename, file_size, file.content_type),
+                (document_id, safe_name, filename, len(content), content_type,
+                 storage_path, bucket, pipeline_run_id),
             )
             cur.execute(
                 """
@@ -62,14 +73,12 @@ async def upload_document(file: UploadFile = File(...)):
                 (job_id, document_id),
             )
 
-    # ── Dispatch Celery task ──────────────────────────────────
     try:
         from app.services.ingestion_orchestrator import ingest_document
         task = ingest_document.apply_async(
-            args=[document_id, str(temp_path), job_id],
+            args=[document_id, storage_path, job_id],
             task_id=job_id,
         )
-        # Store Celery task ID back in ingestion_jobs
         with get_db() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -86,6 +95,56 @@ async def upload_document(file: UploadFile = File(...)):
                        WHERE id = %s""",
                     (str(exc), document_id),
                 )
+        raise
+
+    return document_id, job_id
+
+
+def _record_failed_file(
+    filename: str,
+    content_type: str,
+    file_size: int,
+    error: str,
+    pipeline_run_id: Optional[str] = None,
+) -> str:
+    """
+    Register a rejected file (wrong type / too large) as a failed document so it
+    still appears in the pipeline run's counts and history. Returns document_id.
+    """
+    document_id = str(uuid.uuid4())
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO manthan_rag_working.document_registry
+                    (id, filename, original_filename, file_size_bytes, mime_type,
+                     status, error_stage, error_message, pipeline_run_id)
+                VALUES (%s, %s, %s, %s, %s, 'failed', 'validation', %s, %s)
+                """,
+                (document_id, filename, filename, file_size,
+                 content_type or "unknown", error, pipeline_run_id),
+            )
+    return document_id
+
+
+# ── Single-file upload (legacy / backward compatible) ──────────────────────
+@router.post("/upload", response_model=UploadResponse, status_code=status.HTTP_202_ACCEPTED)
+async def upload_document(file: UploadFile = File(...)):
+    """Accept a single PDF, register it, and dispatch the Celery pipeline task."""
+    if file.content_type not in ALLOWED_MIME_TYPES:
+        raise InvalidFileTypeError(file.content_type or "unknown")
+
+    content = await file.read()
+    file_size = len(content)
+    if file_size > settings.max_upload_bytes:
+        size_mb = file_size / (1024 * 1024)
+        raise FileTooLargeError(size_mb, settings.MAX_UPLOAD_SIZE_MB)
+
+    try:
+        document_id, job_id = _register_and_dispatch(
+            content, file.filename or "document.pdf", file.content_type
+        )
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to start ingestion pipeline",
@@ -94,7 +153,103 @@ async def upload_document(file: UploadFile = File(...)):
     return UploadResponse(
         document_id=document_id,
         job_id=job_id,
-        filename=file.filename or safe_name,
+        filename=file.filename or "document.pdf",
+    )
+
+
+# ── Pipeline run: batch upload with taxonomy metadata ──────────────────────
+@router.post("/pipeline", response_model=PipelineCreateResponse, status_code=status.HTTP_202_ACCEPTED)
+async def create_pipeline(
+    name: str = Form(...),
+    files: list[UploadFile] = File(...),
+    description: Optional[str] = Form(None),
+    source: str = Form("local"),
+    domain: Optional[str] = Form(None),
+    sub_domain: Optional[str] = Form(None),
+    category: Optional[str] = Form(None),
+    sub_category: Optional[str] = Form(None),
+):
+    """
+    Create a pipeline run and ingest a batch of files under it.
+    Valid PDFs are dispatched to the Celery pipeline; unsupported or oversized
+    files are recorded as failed so they still appear in the run's counts.
+    """
+    if not files:
+        raise HTTPException(status_code=400, detail="No files provided")
+
+    run_id = pipeline_runs.create_run(
+        name=name.strip(),
+        source=source,
+        description=description,
+        domain=domain,
+        sub_domain=sub_domain,
+        category=category,
+        sub_category=sub_category,
+    )
+
+    results: list[PipelineFileResult] = []
+    queued = 0
+    failed = 0
+
+    for file in files:
+        fname = file.filename or "document.pdf"
+        content = await file.read()
+        file_size = len(content)
+
+        # Validate type
+        if file.content_type not in ALLOWED_MIME_TYPES:
+            err = f"Unsupported file type: {file.content_type or 'unknown'} (PDF only)"
+            doc_id = _record_failed_file(fname, file.content_type, file_size, err, run_id)
+            results.append(PipelineFileResult(document_id=doc_id, filename=fname, status="failed", error=err))
+            failed += 1
+            continue
+
+        # Validate size
+        if file_size > settings.max_upload_bytes:
+            err = f"File exceeds {settings.MAX_UPLOAD_SIZE_MB}MB limit"
+            doc_id = _record_failed_file(fname, file.content_type, file_size, err, run_id)
+            results.append(PipelineFileResult(document_id=doc_id, filename=fname, status="failed", error=err))
+            failed += 1
+            continue
+
+        # Dispatch
+        try:
+            doc_id, job_id = _register_and_dispatch(content, fname, file.content_type, run_id)
+            results.append(PipelineFileResult(document_id=doc_id, job_id=job_id, filename=fname, status="queued"))
+            queued += 1
+        except Exception as exc:
+            results.append(PipelineFileResult(
+                document_id="", filename=fname, status="failed",
+                error="Failed to start ingestion pipeline",
+            ))
+            failed += 1
+            logger.error("Pipeline %s: dispatch failed for %s: %s", run_id, fname, exc)
+
+    return PipelineCreateResponse(
+        pipeline_run_id=run_id,
+        name=name.strip(),
+        files_found=len(files),
+        files_queued=queued,
+        files_failed=failed,
+        files=results,
+    )
+
+
+@router.get("/pipelines", response_model=PipelineRunListResponse)
+def list_pipelines(page: int = 1, limit: int = 20):
+    """List pipeline runs (newest first) for the run-history table."""
+    page = max(1, page)
+    limit = min(max(1, limit), 100)
+    offset = (page - 1) * limit
+
+    items, total = pipeline_runs.list_runs(limit=limit, offset=offset)
+
+    return PipelineRunListResponse(
+        items=[PipelineRunSummary(**it) for it in items],
+        total=total,
+        page=page,
+        pages=max(1, (total + limit - 1) // limit),
+        limit=limit,
     )
 
 
