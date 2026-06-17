@@ -76,10 +76,15 @@ def _register_and_dispatch(
             )
 
     try:
-        from app.services.ingestion_orchestrator import ingest_document
-        task = ingest_document.apply_async(
+        # Dispatch by task name via send_task — importing the orchestrator
+        # module would trigger embedding_service.warmup(), loading the 1.3 GB
+        # BGE model into the API process. The worker owns that model.
+        from app.core.background_tasks import celery_app
+        task = celery_app.send_task(
+            "app.services.ingestion_orchestrator.ingest_document",
             args=[document_id, storage_path, job_id],
             task_id=job_id,
+            queue="ingestion",
         )
         with get_db() as conn:
             with conn.cursor() as cur:

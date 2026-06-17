@@ -38,14 +38,24 @@ def parse_document(file_path: str, doc_id: str) -> ParsedDocument:
 
 
 def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
-    from docling.document_converter import DocumentConverter
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+    from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import PdfPipelineOptions
+
+    # Store models locally — bypasses HF hub's symlink-based cache which
+    # requires SeCreateSymbolicLinkPrivilege (WinError 1314 on Windows
+    # without Developer Mode). Local path uses plain file copies instead.
+    artifacts_dir = Path(__file__).resolve().parent.parent.parent / "docling_models"
+    artifacts_dir.mkdir(exist_ok=True)
 
     pipeline_options = PdfPipelineOptions(
         do_ocr=True,
         do_table_structure=True,
+        artifacts_path=artifacts_dir,
     )
-    converter = DocumentConverter()
+    converter = DocumentConverter(
+        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)}
+    )
     result = converter.convert(str(path))
     doc = result.document
 
