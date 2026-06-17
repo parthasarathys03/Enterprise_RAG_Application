@@ -1,94 +1,559 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import {
+  Upload,
+  HardDrive,
+  Globe,
+  Play,
+  X,
+  RefreshCw,
+  FileText,
+  CheckCircle2,
+  XCircle,
+  Loader2,
+  Clock,
+  ChevronDown,
+} from "lucide-react";
 import { FileDropzone } from "@/components/upload/FileDropzone";
-import { UploadProgress } from "@/components/upload/UploadProgress";
 import { apiClient } from "@/lib/api-client";
+import { usePipelines } from "@/hooks/useDocuments";
+import { cn, formatBytes, formatDate } from "@/lib/utils";
+import { TAXONOMY } from "@/lib/taxonomy";
+import type { PipelineRunSummary, PipelineSource } from "@/lib/types";
 
-interface ActiveUpload {
+interface StagedFile {
   id: string;
   file: File;
-  jobId: string | null;
-  error: string | null;
 }
 
 export default function UploadPage() {
-  const [uploads, setUploads] = useState<ActiveUpload[]>([]);
   const qc = useQueryClient();
+  const { data: runs, isFetching, refetch } = usePipelines({ limit: 10 });
 
-  const handleFiles = useCallback(async (files: File[]) => {
-    const newUploads: ActiveUpload[] = files.map((f) => ({
-      id: crypto.randomUUID(),
-      file: f,
-      jobId: null,
-      error: null,
-    }));
-    setUploads((prev) => [...newUploads, ...prev]);
+  const domains = Object.keys(TAXONOMY);
 
-    for (const upload of newUploads) {
-      try {
-        const response = await apiClient.uploadDocument(upload.file);
-        setUploads((prev) =>
-          prev.map((u) =>
-            u.id === upload.id ? { ...u, jobId: response.job_id } : u
-          )
-        );
-      } catch (err) {
-        setUploads((prev) =>
-          prev.map((u) =>
-            u.id === upload.id
-              ? { ...u, error: err instanceof Error ? err.message : "Upload failed" }
-              : u
-          )
-        );
-      }
-    }
+  const [source, setSource] = useState<PipelineSource>("local");
+  const [pipelineName, setPipelineName] = useState("");
+  const [description, setDescription] = useState("");
+  // Tracks whether the user typed their own description. When true, leaf
+  // selection must NOT overwrite it; auto-fill resumes only if they clear it.
+  const [descriptionEdited, setDescriptionEdited] = useState(false);
+
+  // No defaults — user picks one level at a time.
+  const [domain, setDomain] = useState("");
+  const [subDomain, setSubDomain] = useState("");
+  const [category, setCategory] = useState("");
+  const [subCategory, setSubCategory] = useState("");
+
+  const subDomains = domain ? Object.keys(TAXONOMY[domain]) : [];
+  const categories =
+    domain && subDomain ? Object.keys(TAXONOMY[domain][subDomain]) : [];
+  const subCategoryLeaves =
+    domain && subDomain && category
+      ? TAXONOMY[domain][subDomain][category]
+      : [];
+  const subCategoryNames = subCategoryLeaves.map((l) => l.name);
+
+  const [staged, setStaged] = useState<StagedFile[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const onDescriptionChange = (v: string) => {
+    setDescription(v);
+    setDescriptionEdited(v.trim() !== "");
+  };
+  const autoFill = (desc: string) => {
+    if (!descriptionEdited) setDescription(desc);
+  };
+
+  // Each level resets its descendants; auto-description clears until a leaf
+  // is chosen again (unless the user has typed their own).
+  const onDomainChange = (d: string) => {
+    setDomain(d);
+    setSubDomain("");
+    setCategory("");
+    setSubCategory("");
+    autoFill("");
+  };
+  const onSubDomainChange = (sd: string) => {
+    setSubDomain(sd);
+    setCategory("");
+    setSubCategory("");
+    autoFill("");
+  };
+  const onCategoryChange = (c: string) => {
+    setCategory(c);
+    setSubCategory("");
+    autoFill("");
+  };
+  const onSubCategoryChange = (name: string) => {
+    setSubCategory(name);
+    const leaf = subCategoryLeaves.find((l) => l.name === name);
+    if (leaf) autoFill(leaf.description);
+  };
+
+  const addFiles = useCallback((files: File[]) => {
+    setStaged((prev) => [
+      ...files.map((file) => ({ id: crypto.randomUUID(), file })),
+      ...prev,
+    ]);
   }, []);
 
-  const handleComplete = useCallback(() => {
-    qc.invalidateQueries({ queryKey: ["documents"] });
-  }, [qc]);
+  const removeFile = (id: string) =>
+    setStaged((prev) => prev.filter((f) => f.id !== id));
+
+  const canSubmit =
+    source === "local" &&
+    pipelineName.trim().length > 0 &&
+    !!domain &&
+    !!subDomain &&
+    !!category &&
+    staged.length > 0 &&
+    !submitting;
+
+  const handleSubmit = async () => {
+    if (!canSubmit) return;
+    setSubmitting(true);
+    setResult(null);
+    setError(null);
+    try {
+      const res = await apiClient.createPipeline({
+        name: pipelineName.trim(),
+        description: description.trim() || undefined,
+        source,
+        domain,
+        sub_domain: subDomain,
+        category,
+        sub_category: subCategory,
+        files: staged.map((f) => f.file),
+      });
+      setResult(
+        `Pipeline "${res.name}" started — ${res.files_queued} queued, ${res.files_failed} failed.`
+      );
+      setStaged([]);
+      setPipelineName("");
+      setDescription("");
+      setDescriptionEdited(false);
+      setDomain("");
+      setSubDomain("");
+      setCategory("");
+      setSubCategory("");
+      qc.invalidateQueries({ queryKey: ["pipelines"] });
+      qc.invalidateQueries({ queryKey: ["documents"] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Pipeline failed");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const TABS: { key: PipelineSource; label: string; icon: typeof Upload }[] = [
+    { key: "local", label: "Local Upload", icon: Upload },
+    { key: "gdrive", label: "Google Drive", icon: HardDrive },
+    { key: "sharepoint", label: "SharePoint", icon: Globe },
+  ];
 
   return (
-    <div className="max-w-2xl mx-auto space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-gray-900">Upload Documents</h1>
-        <p className="text-sm text-gray-500 mt-1">
-          Upload PDFs for ingestion. The AI router will classify each document and
-          store it in the appropriate knowledge store.
-        </p>
+    <div className="max-w-6xl mx-auto space-y-6">
+      {/* ── Page header ───────────────────────────────────────────── */}
+      <div className="flex items-start justify-between">
+        <div>
+          <h1 className="text-2xl font-bold text-gray-900">
+            Manage RAG Pipelines
+          </h1>
+          <p className="text-sm text-gray-500 mt-1">
+            Load documents into the vector database for AI-powered retrieval
+          </p>
+        </div>
+        <span className="text-sm font-medium text-blue-600">Admin Only</span>
       </div>
 
-      <FileDropzone onFiles={handleFiles} />
-
-      {uploads.length > 0 && (
-        <div className="space-y-3">
-          <h2 className="text-sm font-medium text-gray-700">
-            Processing ({uploads.length} file{uploads.length !== 1 ? "s" : ""})
-          </h2>
-          {uploads.map((u) => (
-            <div key={u.id}>
-              {u.error ? (
-                <div className="bg-red-50 border border-red-200 rounded-xl p-4 text-sm text-red-600">
-                  <span className="font-medium">{u.file.name}</span>: {u.error}
-                </div>
-              ) : u.jobId ? (
-                <UploadProgress
-                  jobId={u.jobId}
-                  filename={u.file.name}
-                  fileSize={u.file.size}
-                  onComplete={handleComplete}
-                />
-              ) : (
-                <div className="bg-gray-50 border border-gray-200 rounded-xl p-4 text-sm text-gray-500">
-                  Uploading {u.file.name}…
-                </div>
-              )}
-            </div>
-          ))}
+      {/* ── Upload Files card ─────────────────────────────────────── */}
+      <div className="bg-white rounded-2xl border border-gray-200 shadow-sm">
+        <div className="px-6 py-4 border-b border-gray-100">
+          <h2 className="text-base font-semibold text-gray-900">Upload Files</h2>
         </div>
+
+        <div className="p-6 space-y-5">
+          {/* Source tabs */}
+          <div className="flex flex-wrap gap-2">
+            {TABS.map(({ key, label, icon: Icon }) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setSource(key)}
+                className={cn(
+                  "flex items-center gap-2 px-4 py-2 rounded-lg border text-sm font-medium transition-colors",
+                  source === key
+                    ? "border-blue-400 bg-blue-50 text-blue-700"
+                    : "border-gray-200 bg-white text-gray-600 hover:bg-gray-50"
+                )}
+              >
+                <Icon className="h-4 w-4" />
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {source !== "local" && (
+            <div className="rounded-lg bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-700">
+              {TABS.find((t) => t.key === source)?.label} integration coming
+              soon. Switch to Local Upload to load files now.
+            </div>
+          )}
+
+          {/* Pipeline name + description */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <Field label="Pipeline Name" required>
+              <input
+                type="text"
+                value={pipelineName}
+                onChange={(e) => setPipelineName(e.target.value)}
+                placeholder="e.g. Sales Docs Q2 2026"
+                className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-900 placeholder-gray-400 focus:border-blue-400 focus:ring-1 focus:ring-blue-400 outline-none"
+              />
+            </Field>
+            <Field label="Description">
+              <input
+                type="text"
+                value={description}
+                onChange={(e) => onDescriptionChange(e.target.value)}
+                placeholder="Optional — describe this batch"
+                className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-900 placeholder-gray-400 focus:border-blue-400 focus:ring-1 focus:ring-blue-400 outline-none"
+              />
+            </Field>
+          </div>
+
+          {/* Taxonomy dropdowns — revealed one level at a time */}
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+            <Field label="Domain" required>
+              <Dropdown
+                value={domain}
+                onChange={onDomainChange}
+                options={domains}
+                placeholder="Select Domain"
+              />
+            </Field>
+            <Field label="Sub-Domain" required>
+              <Dropdown
+                value={subDomain}
+                onChange={onSubDomainChange}
+                options={subDomains}
+                placeholder="Select Sub-Domain"
+                disabled={!domain}
+              />
+            </Field>
+            <Field label="Category" required>
+              <Dropdown
+                value={category}
+                onChange={onCategoryChange}
+                options={categories}
+                placeholder="Select Category"
+                disabled={!subDomain}
+              />
+            </Field>
+            <Field label="Sub-Category">
+              <Dropdown
+                value={subCategory}
+                onChange={onSubCategoryChange}
+                options={subCategoryNames}
+                placeholder="Select Sub-Category"
+                disabled={!category}
+              />
+            </Field>
+          </div>
+
+          {/* Dropzone */}
+          <FileDropzone onFiles={addFiles} disabled={source !== "local"} />
+
+          {/* Staged files */}
+          {staged.length > 0 && (
+            <div className="space-y-2">
+              {staged.map((f) => (
+                <div
+                  key={f.id}
+                  className="flex items-center gap-3 rounded-lg border border-gray-200 px-3 py-2"
+                >
+                  <FileText className="h-4 w-4 text-gray-400 flex-shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-gray-800 truncate">
+                      {f.file.name}
+                    </p>
+                    <p className="text-xs text-gray-400">
+                      {formatBytes(f.file.size)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => removeFile(f.id)}
+                    className="text-gray-400 hover:text-gray-600"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Result / error banners */}
+          {result && (
+            <div className="flex items-start gap-2 rounded-lg bg-green-50 border border-green-200 px-4 py-3 text-sm text-green-700">
+              <CheckCircle2 className="h-4 w-4 mt-0.5 flex-shrink-0" />
+              {result}
+            </div>
+          )}
+          {error && (
+            <div className="flex items-start gap-2 rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-600">
+              <XCircle className="h-4 w-4 mt-0.5 flex-shrink-0" />
+              {error}
+            </div>
+          )}
+
+          {/* Submit */}
+          <button
+            type="button"
+            onClick={handleSubmit}
+            disabled={!canSubmit}
+            className={cn(
+              "w-full flex items-center justify-center gap-2 rounded-lg py-3 text-sm font-semibold text-white transition-colors",
+              canSubmit
+                ? "bg-blue-700 hover:bg-blue-800"
+                : "bg-blue-700/50 cursor-not-allowed"
+            )}
+          >
+            {submitting ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Play className="h-4 w-4" />
+            )}
+            Load into Vector Database
+          </button>
+        </div>
+      </div>
+
+      {/* ── Pipeline Run History ──────────────────────────────────── */}
+      <div className="bg-white rounded-2xl border border-gray-200 shadow-sm">
+        <div className="px-6 py-4 border-b border-gray-100 flex items-center justify-between">
+          <h2 className="text-base font-semibold text-gray-900">
+            Pipeline Run History
+          </h2>
+          <div className="flex items-center gap-3">
+            <span className="text-xs font-medium text-gray-500 bg-gray-100 rounded-full px-2.5 py-1">
+              {runs?.total ?? 0} runs
+            </span>
+            <button
+              type="button"
+              onClick={() => refetch()}
+              className="text-gray-400 hover:text-gray-600"
+            >
+              <RefreshCw
+                className={cn("h-4 w-4", isFetching && "animate-spin")}
+              />
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-left text-xs font-semibold uppercase tracking-wide text-gray-400 border-b border-gray-100">
+                <th className="px-6 py-3">Name</th>
+                <th className="px-6 py-3">Source</th>
+                <th className="px-6 py-3">Found</th>
+                <th className="px-6 py-3">Processed</th>
+                <th className="px-6 py-3">Failed</th>
+                <th className="px-6 py-3">Status</th>
+                <th className="px-6 py-3">Started</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(runs?.items ?? []).map((r) => (
+                <RunRow key={r.id} run={r} />
+              ))}
+              {runs && runs.items.length === 0 && (
+                <tr>
+                  <td
+                    colSpan={7}
+                    className="px-6 py-10 text-center text-sm text-gray-400"
+                  >
+                    No pipeline runs yet. Upload files to get started.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Sub-components ────────────────────────────────────────────────────────
+
+function Field({
+  label,
+  required,
+  children,
+}: {
+  label: string;
+  required?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <label className="block text-sm font-semibold text-gray-700">
+        {label}
+        {required && <span className="text-red-500"> *</span>}
+      </label>
+      {children}
+    </div>
+  );
+}
+
+/**
+ * Custom dropdown: list always opens downward, shows ~5 rows then scrolls,
+ * and uses a placeholder until the user picks (no default selection).
+ */
+function Dropdown({
+  value,
+  onChange,
+  options,
+  placeholder,
+  disabled,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  options: string[];
+  placeholder: string;
+  disabled?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onClick = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onClick);
+    return () => document.removeEventListener("mousedown", onClick);
+  }, []);
+
+  return (
+    <div className="relative" ref={ref}>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => setOpen((o) => !o)}
+        className={cn(
+          "w-full flex items-center justify-between rounded-lg border px-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-400 outline-none",
+          disabled
+            ? "border-gray-200 bg-gray-100 cursor-not-allowed opacity-60"
+            : "border-gray-500 bg-white hover:border-gray-700"
+        )}
+      >
+        <span className={value ? "text-gray-900" : "text-gray-400"}>
+          {value || placeholder}
+        </span>
+        <ChevronDown
+          className={cn(
+            "h-4 w-4 text-gray-400 transition-transform",
+            open && "rotate-180"
+          )}
+        />
+      </button>
+
+      {open && (
+        // max-h ≈ 5 rows (each ~40px) then scrolls.
+        <ul className="absolute z-20 mt-1 w-full max-h-[200px] overflow-y-auto rounded-lg border border-gray-200 bg-white py-1 shadow-lg">
+          {options.map((o) => (
+            <li key={o}>
+              <button
+                type="button"
+                onClick={() => {
+                  onChange(o);
+                  setOpen(false);
+                }}
+                className={cn(
+                  "w-full px-3 py-2 text-left text-sm hover:bg-blue-50",
+                  o === value ? "bg-blue-50 text-blue-700" : "text-gray-700"
+                )}
+              >
+                {o}
+              </button>
+            </li>
+          ))}
+        </ul>
       )}
     </div>
+  );
+}
+
+const SOURCE_LABELS: Record<PipelineSource, string> = {
+  local: "Local",
+  gdrive: "Google Drive",
+  sharepoint: "SharePoint",
+};
+
+function RunRow({ run }: { run: PipelineRunSummary }) {
+  const statusStyle: Record<PipelineRunSummary["status"], string> = {
+    completed: "bg-green-50 text-green-700 border-green-200",
+    failed: "bg-red-50 text-red-700 border-red-200",
+    running: "bg-blue-50 text-blue-700 border-blue-200",
+    empty: "bg-gray-50 text-gray-500 border-gray-200",
+  };
+  const statusLabel: Record<PipelineRunSummary["status"], string> = {
+    completed: "Completed",
+    failed: "Failed",
+    running: "Processing",
+    empty: "Empty",
+  };
+  const StatusIcon =
+    run.status === "running"
+      ? Loader2
+      : run.status === "failed"
+      ? XCircle
+      : run.status === "empty"
+      ? Clock
+      : CheckCircle2;
+
+  return (
+    <tr className="border-b border-gray-50 hover:bg-gray-50">
+      <td className="px-6 py-4 font-semibold text-gray-900 max-w-[220px] truncate">
+        {run.name}
+      </td>
+      <td className="px-6 py-4">
+        <span className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-gray-50 px-2 py-1 text-xs text-gray-600">
+          <Upload className="h-3 w-3" />
+          {SOURCE_LABELS[run.source] ?? run.source}
+        </span>
+      </td>
+      <td className="px-6 py-4 text-orange-600">{run.files_found}</td>
+      <td className="px-6 py-4 text-orange-600">{run.files_processed}</td>
+      <td className="px-6 py-4 text-gray-700">{run.files_failed}</td>
+      <td className="px-6 py-4">
+        <span
+          className={cn(
+            "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium",
+            statusStyle[run.status]
+          )}
+        >
+          <StatusIcon
+            className={cn(
+              "h-3 w-3",
+              run.status === "running" && "animate-spin"
+            )}
+          />
+          {statusLabel[run.status]}
+        </span>
+      </td>
+      <td className="px-6 py-4 text-gray-500">
+        {formatDate(run.started_at ?? run.created_at)}
+      </td>
+    </tr>
   );
 }
