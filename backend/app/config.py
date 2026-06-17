@@ -1,5 +1,6 @@
 from pydantic_settings import BaseSettings
 from pydantic import field_validator
+from urllib.parse import quote_plus
 import json
 
 
@@ -55,7 +56,7 @@ class Settings(BaseSettings):
     @property
     def database_url(self) -> str:
         return (
-            f"postgresql://{self.SUPABASE_USER}:{self.SUPABASE_PASSWORD}"
+            f"postgresql://{self.SUPABASE_USER}:{quote_plus(self.SUPABASE_PASSWORD)}"
             f"@{self.SUPABASE_HOST}:{self.SUPABASE_PORT}/{self.SUPABASE_DB}"
         )
 
@@ -64,8 +65,9 @@ class Settings(BaseSettings):
         return self.MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
     class Config:
-        env_file = ".env"
+        env_file = ("../.env", ".env")  # root .env first, local override second
         env_file_encoding = "utf-8"
+        extra = "ignore"
 
 
 settings = Settings()
