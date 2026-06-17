@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     SUPABASE_ANON_KEY: str = ""
     SUPABASE_SERVICE_KEY: str = ""
     SUPABASE_STORAGE_BUCKET: str = "rag-documents"
+    DB_SSLMODE: str = "require"
 
     # ── CDAC Gemma 4 ──────────────────────────────────────────
     GEMMA4_BASE_URL: str = ""
