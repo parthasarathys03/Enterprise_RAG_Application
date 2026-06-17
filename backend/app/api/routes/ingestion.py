@@ -2,7 +2,7 @@
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, UploadFile, HTTPException, status
+from fastapi import APIRouter, File, Form, UploadFile, HTTPException, status, Body
 
 from app.config import settings
 from app.core.exceptions import FileTooLargeError, InvalidFileTypeError, JobNotFoundError
@@ -15,6 +15,8 @@ from app.models.responses import (
     PipelineFileResult,
     PipelineRunSummary,
     PipelineRunListResponse,
+    PipelineDetail,
+    PipelineDocumentDetail,
 )
 
 logger = logging.getLogger(__name__)
@@ -251,6 +253,49 @@ def list_pipelines(page: int = 1, limit: int = 20):
         pages=max(1, (total + limit - 1) // limit),
         limit=limit,
     )
+
+
+@router.get("/pipelines/{run_id}", response_model=PipelineDetail)
+def get_pipeline(run_id: str):
+    """Full pipeline detail — overview + per-document stage timings."""
+    data = pipeline_runs.get_run(run_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+    docs = [PipelineDocumentDetail(**d) for d in data.pop("documents")]
+    return PipelineDetail(**data, documents=docs)
+
+
+@router.patch("/pipelines/{run_id}", status_code=status.HTTP_200_OK)
+def rename_pipeline(run_id: str, body: dict = Body(...)):
+    """Rename a pipeline run."""
+    name = (body.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name must not be empty")
+    found = pipeline_runs.rename_run(run_id, name)
+    if not found:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+    return {"run_id": run_id, "name": name}
+
+
+@router.delete("/pipelines/{run_id}", status_code=status.HTTP_200_OK)
+def delete_pipeline(run_id: str):
+    """Delete a pipeline run and all its documents (including Supabase Storage files)."""
+    docs = pipeline_runs.delete_run(run_id)
+    if docs is None:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+
+    deleted_files = 0
+    for doc in docs:
+        if doc.get("storage_path") and doc.get("storage_bucket"):
+            try:
+                from supabase import create_client
+                sb = create_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_KEY)
+                sb.storage.from_(doc["storage_bucket"]).remove([doc["storage_path"]])
+                deleted_files += 1
+            except Exception as exc:
+                logger.warning("Could not delete storage file %s: %s", doc["storage_path"], exc)
+
+    return {"deleted": True, "run_id": run_id, "documents_deleted": len(docs), "files_deleted": deleted_files}
 
 
 @router.get("/status/{job_id}", response_model=JobStatusResponse)

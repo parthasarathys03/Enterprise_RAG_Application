@@ -22,6 +22,18 @@ export function usePipelines(params?: { page?: number; limit?: number }) {
   });
 }
 
+export function usePipeline(runId: string | null) {
+  return useQuery({
+    queryKey: ["pipeline", runId],
+    queryFn: () => apiClient.getPipeline(runId!),
+    enabled: !!runId,
+    refetchInterval: (query) => {
+      const status = query.state.data?.status;
+      return status === "running" ? 3000 : false;
+    },
+  });
+}
+
 export function useDocument(id: string | null) {
   return useQuery({
     queryKey: ["document", id],
@@ -36,6 +48,28 @@ export function useDeleteDocument() {
     mutationFn: (id: string) => apiClient.deleteDocument(id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["documents"] });
+    },
+  });
+}
+
+export function useDeletePipeline() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (runId: string) => apiClient.deletePipeline(runId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["pipelines"] });
+      qc.invalidateQueries({ queryKey: ["documents"] });
+    },
+  });
+}
+
+export function useRenamePipeline() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ runId, name }: { runId: string; name: string }) =>
+      apiClient.renamePipeline(runId, name),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["pipelines"] });
     },
   });
 }
