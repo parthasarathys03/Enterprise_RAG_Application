@@ -20,7 +20,7 @@ import {
 import Link from "next/link";
 import { FileDropzone } from "@/components/upload/FileDropzone";
 import { apiClient } from "@/lib/api-client";
-import { usePipelines, useDeletePipeline, useRenamePipeline } from "@/hooks/useDocuments";
+import { usePipelines, useDeletePipeline, useRenamePipeline, useClearAllPipelines } from "@/hooks/useDocuments";
 import { cn, formatBytes, formatDate } from "@/lib/utils";
 import { TAXONOMY } from "@/lib/taxonomy";
 import type { PipelineRunSummary, PipelineSource } from "@/lib/types";
@@ -35,6 +35,7 @@ export default function UploadPage() {
   const { data: runs, isFetching, refetch } = usePipelines({ limit: 10 });
   const { mutate: deleteRun } = useDeletePipeline();
   const { mutate: renameRun } = useRenamePipeline();
+  const { mutate: clearAll, isPending: clearingAll } = useClearAllPipelines();
 
   const domains = Object.keys(TAXONOMY);
 
@@ -348,6 +349,21 @@ export default function UploadPage() {
             <span className="text-xs font-medium text-gray-500 bg-gray-100 rounded-full px-2.5 py-1">
               {runs?.total ?? 0} runs
             </span>
+            {(runs?.total ?? 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (confirm("Clear all pipeline history? Documents and their chunks will be kept.")) {
+                    clearAll();
+                  }
+                }}
+                disabled={clearingAll}
+                className="flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-100 disabled:opacity-50 transition-colors"
+              >
+                {clearingAll ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
+                Clear All
+              </button>
+            )}
             <button
               type="button"
               onClick={() => refetch()}

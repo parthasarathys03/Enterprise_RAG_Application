@@ -86,3 +86,14 @@ export function useRenamePipeline() {
     },
   });
 }
+
+export function useClearAllPipelines() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => apiClient.clearAllPipelines(),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["pipelines"] });
+      qc.invalidateQueries({ queryKey: ["documents"] });
+    },
+  });
+}

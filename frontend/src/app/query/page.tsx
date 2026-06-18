@@ -8,7 +8,6 @@ import {
   Bot,
   User,
   FileText,
-  ChevronDown,
   Trash2,
   MessageSquare,
 } from "lucide-react";
@@ -55,12 +54,6 @@ const STORE_COLORS: Record<string, string> = {
   table: "bg-green-100 text-green-700",
 };
 
-const RISK_COLORS: Record<string, string> = {
-  high: "bg-red-100 text-red-700",
-  medium: "bg-yellow-100 text-yellow-700",
-  low: "bg-green-100 text-green-700",
-};
-
 const SUGGESTED = [
   "What is the data retention policy?",
   "Summarise all NDA termination clauses",
@@ -68,26 +61,34 @@ const SUGGESTED = [
   "What are the most significant research findings?",
 ];
 
+// ── Helper — group citations by filename, collect sorted page numbers ──────────
+
+function groupSources(citations: CitationItem[]): { filename: string; pages: number[] }[] {
+  const map = new Map<string, Set<number>>();
+  citations.forEach((c) => {
+    if (!map.has(c.filename)) map.set(c.filename, new Set());
+    if (c.page_number != null) map.get(c.filename)!.add(c.page_number);
+  });
+  return Array.from(map.entries()).map(([filename, pages]) => ({
+    filename,
+    pages: Array.from(pages).sort((a, b) => a - b),
+  }));
+}
+
 // ── Component ─────────────────────────────────────────────────────────────────
 
 export default function QueryPage() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [selectedTypes, setSelectedTypes] = useState<DocumentType[]>([]);
-  const [expandedCitations, setExpandedCitations] = useState<Set<string>>(
-    new Set()
-  );
-  const [openPanels, setOpenPanels] = useState<Set<number>>(new Set());
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  // Scroll to bottom whenever messages or pending state changes
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  // Auto-resize textarea
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -161,27 +162,7 @@ export default function QueryPage() {
       prev.includes(type) ? prev.filter((t) => t !== type) : [...prev, type]
     );
 
-  const toggleCitationText = (msgIdx: number, citIdx: number) => {
-    const key = `${msgIdx}-${citIdx}`;
-    setExpandedCitations((prev) => {
-      const next = new Set(prev);
-      next.has(key) ? next.delete(key) : next.add(key);
-      return next;
-    });
-  };
-
-  const togglePanel = (msgIdx: number) =>
-    setOpenPanels((prev) => {
-      const next = new Set(prev);
-      next.has(msgIdx) ? next.delete(msgIdx) : next.add(msgIdx);
-      return next;
-    });
-
-  const clearChat = () => {
-    setMessages([]);
-    setExpandedCitations(new Set());
-    setOpenPanels(new Set());
-  };
+  const clearChat = () => setMessages([]);
 
   const turnCount = Math.ceil(messages.length / 2);
 
@@ -202,7 +183,6 @@ export default function QueryPage() {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap justify-end">
-          {/* Type filter chips */}
           <div className="flex items-center gap-1">
             {DOC_TYPES.map(({ value, label }) => (
               <button
@@ -301,9 +281,10 @@ export default function QueryPage() {
                   )}
                 </div>
 
-                {/* Stats + citations toggle */}
+                {/* Stats + sources */}
                 {!msg.isError && (
-                  <div className="px-4 py-2 bg-white border-t border-gray-100 flex items-center justify-between gap-2 text-xs">
+                  <div className="px-4 py-2 bg-white border-t border-gray-100 space-y-1.5 text-xs">
+                    {/* Confidence / time / store pills */}
                     <div className="flex items-center gap-2 flex-wrap">
                       <span
                         className={cn(
@@ -331,103 +312,25 @@ export default function QueryPage() {
                       ))}
                     </div>
 
+                    {/* Source documents — grouped by filename with page numbers */}
                     {msg.citations.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => togglePanel(msgIdx)}
-                        className="flex items-center gap-1 text-gray-500 hover:text-gray-700 flex-shrink-0 transition-colors"
-                      >
-                        <FileText className="h-3 w-3" />
-                        {msg.citations.length} source
-                        {msg.citations.length !== 1 ? "s" : ""}
-                        <ChevronDown
-                          className={cn(
-                            "h-3 w-3 transition-transform",
-                            openPanels.has(msgIdx) && "rotate-180"
-                          )}
-                        />
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {/* Citations panel */}
-                {openPanels.has(msgIdx) && msg.citations.length > 0 && (
-                  <div className="border-t border-gray-100 divide-y divide-gray-100">
-                    {msg.citations.map((c, citIdx) => {
-                      const key = `${msgIdx}-${citIdx}`;
-                      const expanded = expandedCitations.has(key);
-                      return (
-                        <div key={citIdx} className="px-4 py-2.5">
-                          <button
-                            type="button"
-                            className="w-full flex items-start gap-2 text-left"
-                            onClick={() => toggleCitationText(msgIdx, citIdx)}
+                      <div className="flex items-start gap-1.5 flex-wrap">
+                        <FileText className="h-3 w-3 text-gray-400 flex-shrink-0 mt-0.5" />
+                        {groupSources(msg.citations).map(({ filename, pages }) => (
+                          <span
+                            key={filename}
+                            className="bg-gray-100 text-gray-700 rounded px-2 py-0.5 font-medium"
                           >
-                            <span className="flex-shrink-0 w-5 h-5 bg-gray-100 text-gray-500 text-xs font-bold rounded-full flex items-center justify-center mt-0.5">
-                              {citIdx + 1}
-                            </span>
-                            <div className="flex-1 min-w-0">
-                              <div className="flex flex-wrap items-center gap-1 mb-0.5">
-                                <span className="text-xs font-medium text-gray-700 truncate max-w-[140px]">
-                                  {c.filename}
-                                </span>
-                                {c.page_number != null && (
-                                  <span className="text-xs text-gray-400">
-                                    p.{c.page_number}
-                                  </span>
-                                )}
-                                <span
-                                  className={cn(
-                                    "text-xs px-1 py-0.5 rounded font-medium",
-                                    STORE_COLORS[c.store_type] ??
-                                      "bg-gray-100 text-gray-500"
-                                  )}
-                                >
-                                  {c.store_type}
-                                </span>
-                                {c.clause_type && (
-                                  <span className="text-xs px-1 py-0.5 rounded bg-purple-100 text-purple-700">
-                                    {c.clause_type}
-                                  </span>
-                                )}
-                                {c.risk_level && (
-                                  <span
-                                    className={cn(
-                                      "text-xs px-1 py-0.5 rounded font-medium",
-                                      RISK_COLORS[c.risk_level] ??
-                                        "bg-gray-100 text-gray-500"
-                                    )}
-                                  >
-                                    {c.risk_level} risk
-                                  </span>
-                                )}
-                                <span className="ml-auto text-xs text-gray-400 flex-shrink-0">
-                                  {Math.round(c.relevance_score * 100)}%
-                                </span>
-                              </div>
-                              <p className="text-xs text-gray-600 leading-relaxed">
-                                {expanded
-                                  ? c.chunk_text
-                                  : c.chunk_text.slice(0, 180) +
-                                    (c.chunk_text.length > 180 ? "…" : "")}
-                              </p>
-                              {expanded && c.table_markdown && (
-                                <pre className="mt-1.5 text-xs bg-white border border-gray-200 rounded p-2 overflow-x-auto whitespace-pre">
-                                  {c.table_markdown}
-                                </pre>
-                              )}
-                            </div>
-                            <ChevronDown
-                              className={cn(
-                                "h-3.5 w-3.5 text-gray-400 flex-shrink-0 mt-0.5 transition-transform",
-                                expanded && "rotate-180"
-                              )}
-                            />
-                          </button>
-                        </div>
-                      );
-                    })}
+                            {filename}
+                            {pages.length > 0 && (
+                              <span className="text-gray-400 font-normal">
+                                {" · "}p.{pages.join(", ")}
+                              </span>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

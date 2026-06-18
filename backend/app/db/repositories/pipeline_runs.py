@@ -153,6 +153,21 @@ def delete_run(run_id: str) -> int | None:
     return unlinked
 
 
+def delete_all_runs() -> int:
+    """
+    Detach all documents from every pipeline run (pipeline_run_id → NULL), then
+    delete all pipeline_run rows. Documents and their stored chunks are preserved.
+    Returns the total number of pipeline runs deleted.
+    """
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE manthan_rag_working.document_registry SET pipeline_run_id = NULL WHERE pipeline_run_id IS NOT NULL"
+            )
+            cur.execute("DELETE FROM manthan_rag_working.pipeline_runs")
+            return cur.rowcount
+
+
 def list_runs(limit: int = 20, offset: int = 0) -> tuple[list[dict], int]:
     """Return (rows, total) from pipeline_run_overview, newest first."""
     with get_db() as conn:
