@@ -1,10 +1,11 @@
 "use client";
 
 import { useParams } from "next/navigation";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft, CheckCircle2, XCircle, Loader2, Clock,
-  FileText, ChevronRight, AlertTriangle,
+  FileText, ChevronDown, AlertTriangle,
 } from "lucide-react";
 import { usePipeline } from "@/hooks/useDocuments";
 import { cn, formatBytes, formatDate } from "@/lib/utils";
@@ -15,6 +16,18 @@ const STAGE_LABELS: Record<string, string> = {
   queued: "Queued", parsing: "Parsing", routing: "Routing",
   chunking: "Chunking", embedding: "Embedding", storing: "Storing", done: "Done",
 };
+
+// Rough expected durations (seconds) used for estimated-time display and fill %
+const STAGE_ESTIMATES: Record<string, number> = {
+  queued: 2, parsing: 20, routing: 3, chunking: 2, embedding: 8, storing: 2, done: 0,
+};
+
+function fmtTime(seconds: number, live = false): string {
+  if (seconds < 0.05) return "< 0.1s";
+  if (live && seconds < 100) return `${seconds.toFixed(2)}s`;
+  if (seconds < 10) return `${seconds.toFixed(1)}s`;
+  return `${Math.round(seconds)}s`;
+}
 
 export default function PipelineDetailPage() {
   const { run_id } = useParams<{ run_id: string }>();
@@ -104,7 +117,6 @@ export default function PipelineDetailPage() {
 
 function DocumentRow({ doc }: { doc: PipelineDocumentDetail }) {
   const isFailed = doc.doc_status === "failed";
-  const isDone = doc.doc_status === "completed";
 
   return (
     <div className="px-6 py-5 space-y-4">
@@ -127,7 +139,19 @@ function DocumentRow({ doc }: { doc: PipelineDocumentDetail }) {
             <span>{formatBytes(doc.file_size_bytes)}</span>
             {doc.page_count != null && <span>{doc.page_count} pages</span>}
             {doc.word_count != null && <span>{doc.word_count.toLocaleString()} words</span>}
-            {doc.total_chunks != null && <span>{doc.total_chunks} chunks</span>}
+            {doc.doc_status === "completed" ? (
+              <>
+                {doc.vector_chunks > 0 && <span className="text-blue-500">{doc.vector_chunks} vectors</span>}
+                {doc.table_count > 0 && <span className="text-green-600">{doc.table_count} tables</span>}
+                {doc.clause_count > 0 && <span className="text-purple-600">{doc.clause_count} clauses</span>}
+                {doc.research_chunks > 0 && <span className="text-orange-500">{doc.research_chunks} chunks</span>}
+                {doc.vector_chunks === 0 && doc.table_count === 0 && doc.clause_count === 0 && doc.research_chunks === 0 && (
+                  <span>0 chunks</span>
+                )}
+              </>
+            ) : (
+              doc.total_chunks != null && doc.total_chunks > 0 && <span>{doc.total_chunks} chunks</span>
+            )}
             {doc.duration_seconds != null && <span>{doc.duration_seconds.toFixed(1)}s total</span>}
           </div>
         </div>
@@ -156,42 +180,135 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
   const isCompleted = doc.doc_status === "completed";
   const failedStage = doc.error_stage;
 
+  const [elapsed, setElapsed] = useState(0);
+
+  // Anchors set once when the stage first starts — never updated by background polls.
+  // wallStart: performance.now() when we anchored
+  // initialElapsed: seconds already spent before this client attached (estimated from DB data)
+  const wallStartRef = useRef(0);
+  const initialElapsedRef = useRef(0);
+  const prevStageRef = useRef<string | null>(null);
+
+  // Mirror latest props in refs so the interval closure can read them without
+  // being in the effect dependency array (avoids re-anchoring on every poll).
+  const latestTimingsRef = useRef(doc.stage_timings);
+  const latestStartedAtRef = useRef(doc.started_at);
+  latestTimingsRef.current = doc.stage_timings;
+  latestStartedAtRef.current = doc.started_at;
+
+  useEffect(() => {
+    if (!doc.current_stage || isCompleted || isFailed) {
+      setElapsed(0);
+      prevStageRef.current = null;
+      return;
+    }
+
+    // Only re-anchor when the stage actually changes, not on every background poll.
+    if (doc.current_stage !== prevStageRef.current) {
+      prevStageRef.current = doc.current_stage;
+
+      const completedSecs = Object.values(latestTimingsRef.current ?? {}).reduce((s, t) => s + t, 0);
+      const pipelineStart = latestStartedAtRef.current
+        ? new Date(latestStartedAtRef.current).getTime()
+        : Date.now();
+      const stageStartMs = pipelineStart + completedSecs * 1000;
+
+      // How much of this stage had already elapsed before this client opened the page
+      initialElapsedRef.current = Math.max(0, (Date.now() - stageStartMs) / 1000);
+      wallStartRef.current = performance.now();
+    }
+
+    // 50 ms tick → smooth 2-decimal display
+    const id = setInterval(() => {
+      const wallElapsed = (performance.now() - wallStartRef.current) / 1000;
+      setElapsed(initialElapsedRef.current + wallElapsed);
+    }, 50);
+    return () => clearInterval(id);
+  // Only re-run when the stage itself changes, not when poll data refreshes.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc.current_stage, isCompleted, isFailed]);
+
   return (
-    <div className="flex items-center gap-1 flex-wrap">
+    <div className="flex flex-col items-center gap-0 py-2">
       {STAGES.map((stage, idx) => {
         const timing = doc.stage_timings?.[stage];
+        const estimate = STAGE_ESTIMATES[stage] ?? 5;
         const isError = isFailed && stage === failedStage;
         const isDone = (idx < activeIdx || isCompleted) && !isError;
         const isCurrent = stage === doc.current_stage && !isDone && !isFailed;
         const isPending = !isDone && !isCurrent && !isError;
 
+        // Fill percentage for the sweep animation
+        const fillPct = isDone
+          ? 100
+          : isCurrent
+          ? Math.min(99, doc.stage_progress > 0
+              ? doc.stage_progress
+              : estimate > 0 ? (elapsed / estimate) * 100 : 50)
+          : 0;
+
+        // Right-side timing label — always show estimate; replace with actual when done
+        const estimateLabel = estimate > 0 ? `~${estimate}s est.` : null;
+        const timingLabel = isDone && timing != null
+          ? `${fmtTime(timing)} / ${estimateLabel}`
+          : isCurrent
+          ? `${fmtTime(elapsed, true)} / ${estimateLabel}`
+          : estimateLabel;
+
         return (
-          <div key={stage} className="flex items-center gap-1">
+          <div key={stage} className="flex flex-col items-center">
             <div
               className={cn(
-                "flex flex-col items-center rounded-lg px-3 py-1.5 text-xs transition-colors min-w-[72px]",
-                isDone && !isError && "bg-green-50 border border-green-200 text-green-700",
-                isCurrent && !isFailed && "bg-blue-50 border border-blue-300 text-blue-700",
-                isError && "bg-red-50 border border-red-200 text-red-700",
-                isPending && "bg-gray-50 border border-gray-200 text-gray-400",
+                "relative overflow-hidden rounded-xl w-80 shadow-sm border transition-colors",
+                isDone && !isError && "border-green-200 text-green-700",
+                isCurrent && !isFailed && "border-blue-300 text-blue-700",
+                isError && "border-red-200 text-red-700",
+                isPending && "border-gray-200 text-gray-400",
               )}
             >
-              <div className="flex items-center gap-1 font-medium">
-                {isDone && !isError && <CheckCircle2 className="h-3 w-3" />}
-                {isCurrent && !isFailed && <Loader2 className="h-3 w-3 animate-spin" />}
-                {isError && <XCircle className="h-3 w-3" />}
-                {isPending && <Clock className="h-3 w-3" />}
-                {STAGE_LABELS[stage]}
+              {/* Fill sweep */}
+              <div
+                className={cn(
+                  "absolute inset-0 transition-all duration-500 ease-out",
+                  isDone && !isError && "bg-green-100",
+                  isCurrent && !isFailed && "bg-blue-100",
+                  isError && "bg-red-100",
+                  isPending && "bg-gray-50",
+                )}
+                style={{ width: `${fillPct}%` }}
+              />
+              {/* Unfilled background */}
+              <div
+                className={cn(
+                  "absolute inset-0",
+                  isDone && !isError && "bg-green-50",
+                  isCurrent && !isFailed && "bg-blue-50/40",
+                  isError && "bg-red-50",
+                  isPending && "bg-gray-50",
+                )}
+              />
+
+              {/* Content */}
+              <div className="relative z-10 flex items-center gap-3 px-5 py-4">
+                <div className="flex-shrink-0">
+                  {isDone && !isError && <CheckCircle2 className="h-5 w-5" />}
+                  {isCurrent && !isFailed && <Loader2 className="h-5 w-5 animate-spin" />}
+                  {isError && <XCircle className="h-5 w-5" />}
+                  {isPending && <Clock className="h-5 w-5" />}
+                </div>
+                <span className="text-sm font-semibold">{STAGE_LABELS[stage]}</span>
+                {timingLabel && (
+                  <span className="ml-auto text-xs font-normal opacity-70 tabular-nums whitespace-nowrap">
+                    {timingLabel}
+                  </span>
+                )}
               </div>
-              {timing != null && (
-                <span className="text-[10px] opacity-75">{timing.toFixed(1)}s</span>
-              )}
-              {isCurrent && !isFailed && doc.stage_progress > 0 && (
-                <span className="text-[10px] opacity-75">{doc.stage_progress}%</span>
-              )}
             </div>
+
             {idx < STAGES.length - 1 && (
-              <ChevronRight className="h-3 w-3 text-gray-300 flex-shrink-0" />
+              <div className="py-1">
+                <ChevronDown className="h-4 w-4 text-gray-300" />
+              </div>
             )}
           </div>
         );

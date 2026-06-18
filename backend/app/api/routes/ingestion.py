@@ -282,25 +282,72 @@ def rename_pipeline(run_id: str, body: dict = Body(...)):
     return {"run_id": run_id, "name": name}
 
 
+@router.post("/documents/{document_id}/reprocess", status_code=status.HTTP_200_OK)
+def reprocess_document(document_id: str):
+    """Re-dispatch the ingestion pipeline for an existing document inside a new pipeline run."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT storage_path, storage_bucket, original_filename FROM manthan_rag_working.document_registry WHERE id = %s",
+                (document_id,),
+            )
+            row = cur.fetchone()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    storage_path, _bucket, original_filename = row
+
+    # Create a new pipeline run so the user can watch progress on /upload/{run_id}
+    run_id = pipeline_runs.create_run(
+        name=f"Reprocess — {original_filename}",
+        description="Triggered from Documents page",
+    )
+
+    job_id = str(uuid.uuid4())
+
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """UPDATE manthan_rag_working.document_registry
+                   SET status = 'uploaded', pipeline_run_id = %s
+                   WHERE id = %s""",
+                (run_id, document_id),
+            )
+            cur.execute(
+                "INSERT INTO manthan_rag_working.ingestion_jobs (id, document_id, current_stage) VALUES (%s, %s, 'queued')",
+                (job_id, document_id),
+            )
+
+    try:
+        from app.core.background_tasks import celery_app
+        task = celery_app.send_task(
+            "app.services.ingestion_orchestrator.ingest_document",
+            args=[document_id, storage_path, job_id],
+            task_id=job_id,
+            queue="ingestion",
+        )
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE manthan_rag_working.ingestion_jobs SET celery_task_id = %s WHERE id = %s",
+                    (task.id, job_id),
+                )
+    except Exception as exc:
+        logger.error("Failed to dispatch reprocess task for %s: %s", document_id, exc)
+        raise HTTPException(status_code=500, detail="Failed to dispatch ingestion task")
+
+    return {"document_id": document_id, "job_id": job_id, "pipeline_run_id": run_id, "status": "queued"}
+
+
 @router.delete("/pipelines/{run_id}", status_code=status.HTTP_200_OK)
 def delete_pipeline(run_id: str):
-    """Delete a pipeline run and all its documents (including Supabase Storage files)."""
-    docs = pipeline_runs.delete_run(run_id)
-    if docs is None:
+    """Delete a pipeline run. Documents and their Supabase Storage files are preserved."""
+    unlinked = pipeline_runs.delete_run(run_id)
+    if unlinked is None:
         raise HTTPException(status_code=404, detail="Pipeline run not found")
 
-    deleted_files = 0
-    for doc in docs:
-        if doc.get("storage_path") and doc.get("storage_bucket"):
-            try:
-                from supabase import create_client
-                sb = create_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_KEY)
-                sb.storage.from_(doc["storage_bucket"]).remove([doc["storage_path"]])
-                deleted_files += 1
-            except Exception as exc:
-                logger.warning("Could not delete storage file %s: %s", doc["storage_path"], exc)
-
-    return {"deleted": True, "run_id": run_id, "documents_deleted": len(docs), "files_deleted": deleted_files}
+    return {"deleted": True, "run_id": run_id, "documents_unlinked": unlinked}
 
 
 @router.get("/status/{job_id}", response_model=JobStatusResponse)

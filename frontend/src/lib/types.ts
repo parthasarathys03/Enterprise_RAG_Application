@@ -135,6 +135,10 @@ export interface PipelineDocumentDetail {
   word_count: number | null;
   total_chunks: number | null;
   processed_chunks: number;
+  vector_chunks: number;
+  table_count: number;
+  clause_count: number;
+  research_chunks: number;
   error_stage: string | null;
   error_message: string | null;
   current_stage: PipelineStage | null;
