@@ -39,14 +39,14 @@ export default function DocumentsPage() {
     <div className="space-y-5">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-xl font-semibold text-gray-900">Documents</h1>
-          <p className="text-sm text-gray-500 mt-0.5">
+          <h1 className="text-xl font-semibold text-gray-900 dark:text-gray-100">Documents</h1>
+          <p className="text-sm text-gray-500 dark:text-gray-400 mt-0.5">
             {data?.total ?? 0} document{data?.total !== 1 ? "s" : ""} in the knowledge base
           </p>
         </div>
         <button
           onClick={() => refetch()}
-          className="flex items-center gap-1.5 text-sm text-gray-500 hover:text-gray-700 px-3 py-1.5 rounded-md border border-gray-200 hover:bg-gray-50"
+          className="flex items-center gap-1.5 text-sm text-gray-500 dark:text-gray-400 hover:text-gray-700 px-3 py-1.5 rounded-md border border-gray-200 dark:border-gray-800 hover:bg-gray-50"
         >
           <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} />
           Refresh
@@ -58,7 +58,7 @@ export default function DocumentsPage() {
         <select
           value={typeFilter}
           onChange={(e) => { setTypeFilter(e.target.value); setPage(1); }}
-          className="text-sm border border-gray-200 rounded-md px-3 py-1.5 bg-white text-gray-700 focus:outline-none focus:ring-1 focus:ring-blue-400"
+          className="text-sm border border-gray-200 dark:border-gray-800 rounded-md px-3 py-1.5 bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-300 focus:outline-none focus:ring-1 focus:ring-blue-400"
         >
           {TYPE_FILTERS.map((f) => (
             <option key={f.value} value={f.value}>{f.label}</option>
@@ -68,7 +68,7 @@ export default function DocumentsPage() {
         <select
           value={statusFilter}
           onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
-          className="text-sm border border-gray-200 rounded-md px-3 py-1.5 bg-white text-gray-700 focus:outline-none focus:ring-1 focus:ring-blue-400"
+          className="text-sm border border-gray-200 dark:border-gray-800 rounded-md px-3 py-1.5 bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-300 focus:outline-none focus:ring-1 focus:ring-blue-400"
         >
           {STATUS_FILTERS.map((f) => (
             <option key={f.value} value={f.value}>{f.label}</option>
@@ -78,7 +78,7 @@ export default function DocumentsPage() {
 
       {isLoading ? (
         <div className="flex items-center justify-center py-16">
-          <Loader2 className="h-6 w-6 animate-spin text-gray-400" />
+          <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
         </div>
       ) : (
         <>
@@ -86,7 +86,7 @@ export default function DocumentsPage() {
 
           {/* Pagination */}
           {data && data.pages > 1 && (
-            <div className="flex items-center justify-between text-sm text-gray-500">
+            <div className="flex items-center justify-between text-sm text-gray-500 dark:text-gray-400">
               <span>
                 Page {data.page} of {data.pages}
               </span>
@@ -94,14 +94,14 @@ export default function DocumentsPage() {
                 <button
                   disabled={page <= 1}
                   onClick={() => setPage((p) => p - 1)}
-                  className="px-3 py-1 rounded border border-gray-200 hover:bg-gray-50 disabled:opacity-40"
+                  className="px-3 py-1 rounded border border-gray-200 dark:border-gray-800 hover:bg-gray-50 disabled:opacity-40"
                 >
                   Previous
                 </button>
                 <button
                   disabled={page >= data.pages}
                   onClick={() => setPage((p) => p + 1)}
-                  className="px-3 py-1 rounded border border-gray-200 hover:bg-gray-50 disabled:opacity-40"
+                  className="px-3 py-1 rounded border border-gray-200 dark:border-gray-800 hover:bg-gray-50 disabled:opacity-40"
                 >
                   Next
                 </button>

@@ -39,19 +39,19 @@ export function UploadProgress({ jobId, filename, fileSize, onComplete }: Props)
   const isDone = job?.current_stage === "done";
 
   return (
-    <div className="bg-white rounded-xl border border-gray-200 p-5 space-y-4">
+    <div className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 p-5 space-y-4">
       {/* File info */}
       <div className="flex items-start gap-3">
-        <FileText className="h-5 w-5 text-gray-400 mt-0.5 flex-shrink-0" />
+        <FileText className="h-5 w-5 text-gray-400 dark:text-gray-500 mt-0.5 flex-shrink-0" />
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium text-gray-900 truncate">{filename}</p>
-          <p className="text-xs text-gray-500">{formatBytes(fileSize)}</p>
+          <p className="text-sm font-medium text-gray-900 dark:text-gray-100 truncate">{filename}</p>
+          <p className="text-xs text-gray-500 dark:text-gray-400">{formatBytes(fileSize)}</p>
         </div>
         {isDone && job?.document_id && (
-          <span className="text-xs text-green-600 font-medium">Done</span>
+          <span className="text-xs text-green-600 dark:text-green-300 font-medium">Done</span>
         )}
         {isError && (
-          <span className="text-xs text-red-600 font-medium">Failed</span>
+          <span className="text-xs text-red-600 dark:text-red-300 font-medium">Failed</span>
         )}
       </div>
 
@@ -81,10 +81,10 @@ export function UploadProgress({ jobId, filename, fileSize, onComplete }: Props)
                   className={cn(
                     "text-sm",
                     isPast || isDone
-                      ? "text-gray-700"
+                      ? "text-gray-700 dark:text-gray-300"
                       : isCurrent
-                      ? "text-blue-700 font-medium"
-                      : "text-gray-400"
+                      ? "text-blue-700 dark:text-blue-300 font-medium"
+                      : "text-gray-400 dark:text-gray-500"
                   )}
                 >
                   {STAGE_LABELS[stage]}
@@ -100,7 +100,7 @@ export function UploadProgress({ jobId, filename, fileSize, onComplete }: Props)
 
                 {/* Chunk count */}
                 {stage === "chunking" && (isPast || isDone) && job?.total_chunks && (
-                  <span className="ml-auto text-xs text-gray-500">
+                  <span className="ml-auto text-xs text-gray-500 dark:text-gray-400">
                     {job.total_chunks} chunks
                   </span>
                 )}
@@ -112,14 +112,14 @@ export function UploadProgress({ jobId, filename, fileSize, onComplete }: Props)
 
       {/* Error message */}
       {isError && job?.error_message && (
-        <p className="text-xs text-red-600 bg-red-50 rounded p-2">
+        <p className="text-xs text-red-600 dark:text-red-300 bg-red-50 dark:bg-red-950 rounded p-2">
           {job.error_message}
         </p>
       )}
 
       {/* Timing */}
       {isDone && job?.duration_seconds && (
-        <p className="text-xs text-gray-400">
+        <p className="text-xs text-gray-400 dark:text-gray-500">
           Completed in {job.duration_seconds.toFixed(1)}s
         </p>
       )}
