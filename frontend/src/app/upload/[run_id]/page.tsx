@@ -5,11 +5,14 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft, CheckCircle2, XCircle, Loader2, Clock,
-  FileText, ChevronDown, AlertTriangle,
+  FileText, ChevronDown, AlertTriangle, ExternalLink,
 } from "lucide-react";
-import { usePipeline } from "@/hooks/useDocuments";
-import { cn, formatBytes, formatDate } from "@/lib/utils";
-import type { PipelineDocumentDetail, PipelineStage, PipelineRunStatus } from "@/lib/types";
+import { usePipeline, useDocument } from "@/hooks/useDocuments";
+import { cn, formatBytes, formatDate, capitalize } from "@/lib/utils";
+import type {
+  PipelineDocumentDetail, PipelineStage, PipelineRunStatus, DocumentType,
+} from "@/lib/types";
+import { DOC_TYPE_COLORS } from "@/lib/types";
 
 const STAGES: PipelineStage[] = ["queued", "parsing", "routing", "chunking", "embedding", "storing", "done"];
 const STAGE_LABELS: Record<string, string> = {
@@ -116,12 +119,16 @@ export default function PipelineDetailPage() {
 // ── DocumentRow ───────────────────────────────────────────────────────────────
 
 function DocumentRow({ doc }: { doc: PipelineDocumentDetail }) {
+  const [expanded, setExpanded] = useState(false);
   const isFailed = doc.doc_status === "failed";
 
   return (
     <div className="px-6 py-5 space-y-4">
-      {/* File info row */}
-      <div className="flex items-start gap-3">
+      {/* File info row — click to expand/collapse detail panel */}
+      <button
+        className="w-full flex items-start gap-3 text-left group"
+        onClick={() => setExpanded((p) => !p)}
+      >
         <FileText className="h-5 w-5 text-gray-400 dark:text-gray-500 flex-shrink-0 mt-0.5" />
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
@@ -156,16 +163,182 @@ function DocumentRow({ doc }: { doc: PipelineDocumentDetail }) {
           </div>
         </div>
         <DocStatusBadge status={doc.doc_status} />
-      </div>
+        <ChevronDown
+          className={cn(
+            "h-4 w-4 text-gray-400 flex-shrink-0 transition-transform mt-0.5 group-hover:text-gray-600",
+            expanded && "rotate-180"
+          )}
+        />
+      </button>
 
       {/* Stage flow */}
       <StageFlow doc={doc} />
+
+      {/* Expanded detail panel */}
+      {expanded && <DocumentDetailPanel doc={doc} />}
 
       {/* Error message */}
       {isFailed && doc.error_message && (
         <div className="flex items-start gap-2 rounded-lg bg-red-50 dark:bg-red-950 border border-red-200 dark:border-red-900 px-3 py-2 text-xs text-red-700 dark:text-red-300">
           <AlertTriangle className="h-3.5 w-3.5 flex-shrink-0 mt-0.5" />
           <span><span className="font-semibold">{doc.error_stage}:</span> {doc.error_message}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── DocumentDetailPanel ───────────────────────────────────────────────────────
+
+function DocumentDetailPanel({ doc }: { doc: PipelineDocumentDetail }) {
+  const { data: docDetail, isLoading } = useDocument(doc.document_id);
+  const timings = doc.stage_timings ?? {};
+  const completedStageSet = new Set(Object.keys(timings));
+  const isCompleted = doc.doc_status === "completed";
+
+  const hasParsingResult = completedStageSet.has("parsing") || isCompleted;
+  const hasRoutingResult = (completedStageSet.has("routing") || isCompleted) && doc.document_type != null;
+  const hasChunkingResult = (completedStageSet.has("chunking") || isCompleted) && doc.total_chunks != null;
+  const hasEmbeddingResult = completedStageSet.has("embedding") || isCompleted;
+  const hasStoringResult = isCompleted;
+
+  if (!hasParsingResult) {
+    return (
+      <div className="rounded-xl bg-gray-50 border border-gray-100 px-4 py-3 text-xs text-gray-400 text-center">
+        No stage results yet — document is queued.
+      </div>
+    );
+  }
+
+  return (
+    <div className="rounded-xl bg-gray-50 border border-gray-100 overflow-hidden divide-y divide-gray-100">
+
+      {/* ── Parsing ── */}
+      {hasParsingResult && (
+        <div className="px-4 py-3 space-y-2">
+          <SectionHeader label="Parsing" timing={timings.parsing} />
+          <div className="flex flex-wrap gap-2">
+            {doc.page_count != null && <Pill label="Pages" value={String(doc.page_count)} />}
+            {doc.word_count != null && <Pill label="Words" value={doc.word_count.toLocaleString()} />}
+            {isLoading ? (
+              <Pill label="..." value="loading" dimmed />
+            ) : (
+              <>
+                {docDetail?.has_tables != null && (
+                  <Pill
+                    label="Tables"
+                    value={docDetail.has_tables ? "Detected" : "None"}
+                    accent={docDetail.has_tables ? "green" : undefined}
+                  />
+                )}
+                {docDetail?.has_images != null && (
+                  <Pill
+                    label="Images"
+                    value={docDetail.has_images ? "Detected" : "None"}
+                    accent={docDetail.has_images ? "blue" : undefined}
+                  />
+                )}
+                {docDetail?.language_detected && (
+                  <Pill label="Language" value={docDetail.language_detected.toUpperCase()} />
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ── Classification / Routing ── */}
+      {hasRoutingResult && (
+        <div className="px-4 py-3 space-y-2">
+          <SectionHeader label="Classification" timing={timings.routing} />
+          <div className="flex items-center gap-3 flex-wrap">
+            <span
+              className={cn(
+                "inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium border capitalize",
+                DOC_TYPE_COLORS[doc.document_type as DocumentType]
+              )}
+            >
+              {doc.document_type}
+            </span>
+            {doc.router_confidence != null && (
+              <div className="flex items-center gap-2">
+                <div className="w-24 h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-blue-500 rounded-full"
+                    style={{ width: `${doc.router_confidence * 100}%` }}
+                  />
+                </div>
+                <span className="text-xs text-gray-600">
+                  {(doc.router_confidence * 100).toFixed(0)}% confidence
+                </span>
+              </div>
+            )}
+          </div>
+          {!isLoading && docDetail?.router_reasoning && (
+            <p className="text-xs text-gray-500 leading-relaxed line-clamp-3 italic">
+              &ldquo;{docDetail.router_reasoning}&rdquo;
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* ── Chunking ── */}
+      {hasChunkingResult && (
+        <div className="px-4 py-3 space-y-2">
+          <SectionHeader label="Chunking" timing={timings.chunking} />
+          <div className="flex flex-wrap gap-2">
+            <Pill label="Chunks Created" value={String(doc.total_chunks)} />
+          </div>
+        </div>
+      )}
+
+      {/* ── Embedding ── */}
+      {hasEmbeddingResult && (
+        <div className="px-4 py-3 space-y-2">
+          <SectionHeader label="Embedding" timing={timings.embedding} />
+          <div className="flex flex-wrap gap-2">
+            <Pill label="Model" value="BGE-large-en-v1.5" />
+            <Pill label="Dimensions" value="1024" />
+          </div>
+        </div>
+      )}
+
+      {/* ── Knowledge Store ── */}
+      {hasStoringResult && (
+        <div className="px-4 py-3 space-y-2">
+          <div className="flex items-center justify-between">
+            <SectionHeader label="Knowledge Store" timing={timings.storing} />
+            <Link
+              href={`/documents/${doc.document_id}`}
+              className="flex items-center gap-1 text-xs text-blue-600 hover:text-blue-700 font-medium"
+              onClick={(e) => e.stopPropagation()}
+            >
+              View document
+              <ExternalLink className="h-3 w-3" />
+            </Link>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {doc.vector_chunks > 0 && (
+              <Pill label="Vector Chunks" value={String(doc.vector_chunks)} accent="blue" />
+            )}
+            {doc.table_count > 0 && (
+              <Pill label="Tables" value={String(doc.table_count)} accent="green" />
+            )}
+            {doc.clause_count > 0 && (
+              <Pill label="Clauses" value={String(doc.clause_count)} accent="purple" />
+            )}
+            {doc.research_chunks > 0 && (
+              <Pill label="Research Chunks" value={String(doc.research_chunks)} accent="orange" />
+            )}
+            {doc.vector_chunks === 0 && doc.table_count === 0 && doc.clause_count === 0 && doc.research_chunks === 0 && (
+              <span className="text-xs text-gray-400">No chunks stored</span>
+            )}
+          </div>
+          {!isLoading && docDetail?.doc_summary && (
+            <p className="text-xs text-gray-500 leading-relaxed line-clamp-3 mt-1">
+              {docDetail.doc_summary}
+            </p>
+          )}
         </div>
       )}
     </div>
@@ -182,15 +355,10 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
 
   const [elapsed, setElapsed] = useState(0);
 
-  // Anchors set once when the stage first starts — never updated by background polls.
-  // wallStart: performance.now() when we anchored
-  // initialElapsed: seconds already spent before this client attached (estimated from DB data)
   const wallStartRef = useRef(0);
   const initialElapsedRef = useRef(0);
   const prevStageRef = useRef<string | null>(null);
 
-  // Mirror latest props in refs so the interval closure can read them without
-  // being in the effect dependency array (avoids re-anchoring on every poll).
   const latestTimingsRef = useRef(doc.stage_timings);
   const latestStartedAtRef = useRef(doc.started_at);
   latestTimingsRef.current = doc.stage_timings;
@@ -203,7 +371,6 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
       return;
     }
 
-    // Only re-anchor when the stage actually changes, not on every background poll.
     if (doc.current_stage !== prevStageRef.current) {
       prevStageRef.current = doc.current_stage;
 
@@ -213,18 +380,15 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
         : Date.now();
       const stageStartMs = pipelineStart + completedSecs * 1000;
 
-      // How much of this stage had already elapsed before this client opened the page
       initialElapsedRef.current = Math.max(0, (Date.now() - stageStartMs) / 1000);
       wallStartRef.current = performance.now();
     }
 
-    // 50 ms tick → smooth 2-decimal display
     const id = setInterval(() => {
       const wallElapsed = (performance.now() - wallStartRef.current) / 1000;
       setElapsed(initialElapsedRef.current + wallElapsed);
     }, 50);
     return () => clearInterval(id);
-  // Only re-run when the stage itself changes, not when poll data refreshes.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc.current_stage, isCompleted, isFailed]);
 
@@ -238,7 +402,6 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
         const isCurrent = stage === doc.current_stage && !isDone && !isFailed;
         const isPending = !isDone && !isCurrent && !isError;
 
-        // Fill percentage for the sweep animation
         const fillPct = isDone
           ? 100
           : isCurrent
@@ -247,13 +410,25 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
               : estimate > 0 ? (elapsed / estimate) * 100 : 50)
           : 0;
 
-        // Right-side timing label — always show estimate; replace with actual when done
         const estimateLabel = estimate > 0 ? `~${estimate}s est.` : null;
         const timingLabel = isDone && timing != null
           ? `${fmtTime(timing)} / ${estimateLabel}`
           : isCurrent
           ? `${fmtTime(elapsed, true)} / ${estimateLabel}`
           : estimateLabel;
+
+        // Inline result hint shown on completed stage cards
+        const resultHint = isDone
+          ? stage === "parsing" && doc.page_count != null
+            ? `${doc.page_count} page${doc.page_count !== 1 ? "s" : ""}`
+            : stage === "routing" && doc.document_type
+            ? capitalize(doc.document_type)
+            : stage === "chunking" && doc.total_chunks != null
+            ? `${doc.total_chunks} chunks`
+            : stage === "storing" && isCompleted
+            ? `${doc.vector_chunks + doc.table_count + doc.clause_count + doc.research_chunks} stored`
+            : null
+          : null;
 
         return (
           <div key={stage} className="flex flex-col items-center">
@@ -297,6 +472,14 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
                   {isPending && <Clock className="h-5 w-5" />}
                 </div>
                 <span className="text-sm font-semibold">{STAGE_LABELS[stage]}</span>
+
+                {/* Result hint badge */}
+                {resultHint && (
+                  <span className="text-xs font-medium opacity-80 bg-white/60 rounded-md px-1.5 py-0.5 border border-current/20">
+                    {resultHint}
+                  </span>
+                )}
+
                 {timingLabel && (
                   <span className="ml-auto text-xs font-normal opacity-70 tabular-nums whitespace-nowrap">
                     {timingLabel}
@@ -318,6 +501,51 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
 }
 
 // ── Small helpers ─────────────────────────────────────────────────────────────
+
+function SectionHeader({ label, timing }: { label: string; timing?: number }) {
+  return (
+    <div className="flex items-center justify-between">
+      <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide">{label}</p>
+      {timing != null && (
+        <span className="text-xs text-gray-400 tabular-nums">{fmtTime(timing)}</span>
+      )}
+    </div>
+  );
+}
+
+function Pill({
+  label,
+  value,
+  accent,
+  dimmed,
+}: {
+  label: string;
+  value: string;
+  accent?: "blue" | "green" | "purple" | "orange";
+  dimmed?: boolean;
+}) {
+  const accentStyles: Record<string, string> = {
+    blue: "bg-blue-50 text-blue-700 border-blue-200",
+    green: "bg-green-50 text-green-700 border-green-200",
+    purple: "bg-purple-50 text-purple-700 border-purple-200",
+    orange: "bg-orange-50 text-orange-700 border-orange-200",
+  };
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium",
+        accent
+          ? accentStyles[accent]
+          : dimmed
+          ? "bg-gray-100 text-gray-400 border-gray-200"
+          : "bg-white text-gray-700 border-gray-200"
+      )}
+    >
+      <span className="text-gray-400 font-normal">{label}:</span>
+      {value}
+    </span>
+  );
+}
 
 function StatCard({ label, value, color }: { label: string; value: number | string; color: string }) {
   return (
