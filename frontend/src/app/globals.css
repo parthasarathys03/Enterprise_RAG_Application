@@ -56,4 +56,19 @@
   body {
     @apply bg-background text-foreground;
   }
+
+  /* Dark-mode form controls — applies only to inputs without an explicit bg/text class */
+  .dark input,
+  .dark textarea,
+  .dark select {
+    @apply bg-gray-800 text-gray-100 border-gray-700;
+  }
+  .dark input::placeholder,
+  .dark textarea::placeholder {
+    @apply text-gray-500;
+  }
+  /* Native dropdown option list */
+  .dark select option {
+    @apply bg-gray-800 text-gray-100;
+  }
 }

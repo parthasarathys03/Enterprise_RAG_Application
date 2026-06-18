@@ -235,7 +235,7 @@ export default function QueryPage() {
                   key={q}
                   type="button"
                   onClick={() => send(q)}
-                  className="px-3 py-1.5 text-xs text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950 border border-blue-200 dark:border-blue-900 rounded-lg hover:bg-blue-100 transition-colors text-left"
+                  className="px-3 py-1.5 text-xs text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950 border border-blue-200 dark:border-blue-900 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900 transition-colors text-left"
                 >
                   {q}
                 </button>

@@ -37,7 +37,7 @@ export function FileDropzone({ onFiles, disabled, maxSizeMB = 100 }: Props) {
         "border-2 border-dashed rounded-xl px-6 py-10 text-center cursor-pointer transition-colors",
         isDragActive
           ? "border-blue-400 bg-blue-50 dark:bg-blue-950"
-          : "border-gray-300 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/50 hover:border-blue-400 hover:bg-gray-100",
+          : "border-gray-300 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/50 hover:border-blue-400 hover:bg-gray-100 dark:hover:bg-gray-700",
         disabled && "opacity-50 cursor-not-allowed pointer-events-none"
       )}
     >

@@ -46,7 +46,7 @@ export default function DocumentsPage() {
         </div>
         <button
           onClick={() => refetch()}
-          className="flex items-center gap-1.5 text-sm text-gray-500 dark:text-gray-400 hover:text-gray-700 px-3 py-1.5 rounded-md border border-gray-200 dark:border-gray-800 hover:bg-gray-50"
+          className="flex items-center gap-1.5 text-sm text-gray-500 dark:text-gray-400 hover:text-gray-700 px-3 py-1.5 rounded-md border border-gray-200 dark:border-gray-800 hover:bg-gray-50 dark:hover:bg-gray-800"
         >
           <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} />
           Refresh
@@ -94,14 +94,14 @@ export default function DocumentsPage() {
                 <button
                   disabled={page <= 1}
                   onClick={() => setPage((p) => p - 1)}
-                  className="px-3 py-1 rounded border border-gray-200 dark:border-gray-800 hover:bg-gray-50 disabled:opacity-40"
+                  className="px-3 py-1 rounded border border-gray-200 dark:border-gray-800 hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-40"
                 >
                   Previous
                 </button>
                 <button
                   disabled={page >= data.pages}
                   onClick={() => setPage((p) => p + 1)}
-                  className="px-3 py-1 rounded border border-gray-200 dark:border-gray-800 hover:bg-gray-50 disabled:opacity-40"
+                  className="px-3 py-1 rounded border border-gray-200 dark:border-gray-800 hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-40"
                 >
                   Next
                 </button>

@@ -65,7 +65,7 @@ export function DocumentTable({ documents }: Props) {
               doc.vector_chunks + doc.table_count + doc.clause_count + doc.research_chunks;
 
             return (
-              <tr key={doc.id} className="hover:bg-gray-50 transition-colors">
+              <tr key={doc.id} className="hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors">
                 {/* Document name */}
                 <td className="px-4 py-3 max-w-xs">
                   <Link
