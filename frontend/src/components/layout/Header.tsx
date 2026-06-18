@@ -15,12 +15,12 @@ export function Header() {
   const systemOk = health?.status === "ok";
 
   return (
-    <header className="h-14 bg-white border-b border-gray-200 flex items-center justify-between px-6 flex-shrink-0">
-      <h1 className="text-sm font-semibold text-gray-700">
+    <header className="h-14 bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-800 flex items-center justify-between px-6 flex-shrink-0">
+      <h1 className="text-sm font-semibold text-gray-700 dark:text-gray-200">
         Enterprise Agentic RAG
       </h1>
 
-      <div className="flex items-center gap-3 text-xs text-gray-500">
+      <div className="flex items-center gap-3 text-xs text-gray-500 dark:text-gray-400">
         {health ? (
           <>
             <StatusDot label="API" status={health.api} />
@@ -29,7 +29,7 @@ export function Header() {
             <StatusDot label="Gemma" status={health.gemma_endpoint} />
           </>
         ) : (
-          <span className="text-gray-400">Checking system status…</span>
+          <span className="text-gray-400 dark:text-gray-500">Checking system status…</span>
         )}
       </div>
     </header>

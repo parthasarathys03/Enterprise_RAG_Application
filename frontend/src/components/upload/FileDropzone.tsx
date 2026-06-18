@@ -36,20 +36,20 @@ export function FileDropzone({ onFiles, disabled, maxSizeMB = 100 }: Props) {
       className={cn(
         "border-2 border-dashed rounded-xl px-6 py-10 text-center cursor-pointer transition-colors",
         isDragActive
-          ? "border-blue-400 bg-blue-50"
-          : "border-gray-300 bg-gray-50 hover:border-blue-400 hover:bg-gray-100",
+          ? "border-blue-400 bg-blue-50 dark:bg-blue-950"
+          : "border-gray-300 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/50 hover:border-blue-400 hover:bg-gray-100 dark:hover:bg-gray-700",
         disabled && "opacity-50 cursor-not-allowed pointer-events-none"
       )}
     >
       <input {...getInputProps()} />
       <div className="flex flex-col items-center gap-2">
-        <Upload className="h-7 w-7 text-gray-400" />
-        <p className="text-base font-semibold text-gray-700">
+        <Upload className="h-7 w-7 text-gray-400 dark:text-gray-500" />
+        <p className="text-base font-semibold text-gray-700 dark:text-gray-300">
           {isDragActive
             ? "Drop files here"
             : "Drag & drop files, or click to browse"}
         </p>
-        <p className="text-sm text-gray-400">
+        <p className="text-sm text-gray-400 dark:text-gray-500">
           Multiple files supported — all formats accepted
         </p>
       </div>

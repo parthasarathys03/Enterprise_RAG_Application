@@ -18,10 +18,18 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en">
+    <html lang="en" suppressHydrationWarning>
+      <head>
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              "try{var t=localStorage.getItem('theme');if(t==='dark'||(!t&&window.matchMedia('(prefers-color-scheme:dark)').matches)){document.documentElement.classList.add('dark')}}catch(e){}",
+          }}
+        />
+      </head>
       <body className={inter.className}>
         <Providers>
-          <div className="flex h-screen bg-gray-50">
+          <div className="flex h-screen bg-gray-50 dark:bg-gray-950">
             <Sidebar />
             <div className="flex flex-col flex-1 overflow-hidden">
               <Header />
