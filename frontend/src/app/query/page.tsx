@@ -274,8 +274,13 @@ export default function QueryPage() {
                   >
                     {msg.content}
                   </p>
-                  {msg.notes && !msg.isError && (
-                    <p className="mt-2 text-xs text-gray-400 dark:text-gray-500 italic">
+                  {msg.notes && (
+                    <p
+                      className={cn(
+                        "mt-2 text-xs italic",
+                        msg.isError ? "text-red-400" : "text-gray-400"
+                      )}
+                    >
                       {msg.notes}
                     </p>
                   )}
@@ -292,8 +297,8 @@ export default function QueryPage() {
                           msg.confidence >= 0.7
                             ? "bg-green-100 dark:bg-green-950 text-green-700 dark:text-green-300"
                             : msg.confidence >= 0.4
-                            ? "bg-yellow-100 dark:bg-yellow-950 text-yellow-700 dark:text-yellow-300"
-                            : "bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400"
+                              ? "bg-yellow-100 dark:bg-yellow-950 text-yellow-700 dark:text-yellow-300"
+                              : "bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400"
                         )}
                       >
                         {Math.round(msg.confidence * 100)}%

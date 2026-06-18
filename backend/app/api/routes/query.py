@@ -56,12 +56,14 @@ def query_documents(req: QueryRequest):
             raise HTTPException(status_code=400, detail=f"Invalid document_types: {sorted(invalid)}")
 
     try:
+        _t = time.time()
         retrieved = retriever_service.retrieve(
             query=req.query,
             document_types=req.document_types,
             document_id=req.document_id,
             top_k_per_store=15,
         )
+        logger.info("STAGE retrieve: %.2fs (%d chunks)", time.time() - _t, len(retrieved))
     except Exception as e:
         logger.exception("Retrieval failed")
         raise HTTPException(status_code=500, detail=f"Retrieval failed: {e}")
@@ -84,7 +86,9 @@ def query_documents(req: QueryRequest):
     # Re-rank or just score by distance
     if req.use_reranker and len(retrieved) > req.top_k:
         try:
+            _t = time.time()
             final_chunks = reranker_service.rerank(req.query, retrieved, top_k=req.top_k)
+            logger.info("STAGE rerank: %.2fs", time.time() - _t)
         except Exception as e:
             logger.warning("Reranker error, falling back to distance order: %s", e)
             for c in retrieved:
@@ -99,7 +103,9 @@ def query_documents(req: QueryRequest):
 
     # Synthesize answer
     try:
+        _t = time.time()
         synthesis = synthesis_service.synthesize(req.query, final_chunks)
+        logger.info("STAGE synthesize: %.2fs", time.time() - _t)
     except Exception as e:
         logger.exception("Synthesis failed")
         synthesis = {
