@@ -1,3 +1,5 @@
+import sys
+
 from celery import Celery
 from app.config import settings
 
@@ -21,3 +23,11 @@ celery_app.conf.update(
         "app.services.ingestion_orchestrator.ingest_document": {"queue": "ingestion"},
     },
 )
+
+# Windows: the default 'prefork' pool uses billiard multiprocessing with
+# shared-memory semaphores that Windows blocks (PermissionError WinError 5),
+# crashing every worker child so tasks hang forever in the queue. Force the
+# 'solo' pool on Windows so tasks run in the main process. Linux/Docker keep
+# prefork for concurrency.
+if sys.platform == "win32":
+    celery_app.conf.worker_pool = "solo"

@@ -30,6 +30,7 @@ yarn-error.log*
 # ML model cache (large — download on first run)
 backend/.cache/
 backend/models/
+backend/docling_models/
 
 # Uploaded files (use Supabase Storage, not git)
 backend/uploads/

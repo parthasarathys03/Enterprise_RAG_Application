@@ -122,7 +122,7 @@ def _call_gemma(user_prompt: str) -> str:
     }
 
     with httpx.Client(timeout=settings.GEMMA4_TIMEOUT_SECONDS) as client:
-        response = client.post(f"{base_url}/v1/chat/completions", json=payload, headers=headers)
+        response = client.post(f"{base_url}/chat/completions", json=payload, headers=headers)
         response.raise_for_status()
         data = response.json()
 
