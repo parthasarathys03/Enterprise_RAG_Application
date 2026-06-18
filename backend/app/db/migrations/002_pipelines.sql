@@ -7,7 +7,7 @@
 -- Schema: manthan_rag_working
 -- ============================================================
 
-SET search_path TO manthan_rag_working, public;
+SET search_path TO manthan_rag_working, public, extensions;
 
 -- ============================================================
 -- TABLE: pipeline_runs

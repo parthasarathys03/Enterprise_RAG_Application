@@ -51,11 +51,14 @@ export default function UploadPage() {
   const [category, setCategory] = useState("");
   const [subCategory, setSubCategory] = useState("");
 
-  const subDomains = domain ? Object.keys(TAXONOMY[domain]) : [];
+  const subDomains =
+    domain && TAXONOMY[domain] ? Object.keys(TAXONOMY[domain]) : [];
   const categories =
-    domain && subDomain ? Object.keys(TAXONOMY[domain][subDomain]) : [];
+    domain && subDomain && TAXONOMY[domain]?.[subDomain]
+      ? Object.keys(TAXONOMY[domain][subDomain])
+      : [];
   const subCategoryLeaves =
-    domain && subDomain && category
+    domain && subDomain && category && TAXONOMY[domain]?.[subDomain]?.[category]
       ? TAXONOMY[domain][subDomain][category]
       : [];
   const subCategoryNames = subCategoryLeaves.map((l) => l.name);
@@ -77,20 +80,31 @@ export default function UploadPage() {
   // is chosen again (unless the user has typed their own).
   const onDomainChange = (d: string) => {
     setDomain(d);
-    setSubDomain("");
-    setCategory("");
-    setSubCategory("");
+    if (d === "Others") {
+      setSubDomain("Others");
+      setCategory("Others");
+      setSubCategory("Others");
+    } else {
+      setSubDomain("");
+      setCategory("");
+      setSubCategory("");
+    }
     autoFill("");
   };
   const onSubDomainChange = (sd: string) => {
     setSubDomain(sd);
-    setCategory("");
-    setSubCategory("");
+    if (sd === "Others") {
+      setCategory("Others");
+      setSubCategory("Others");
+    } else {
+      setCategory("");
+      setSubCategory("");
+    }
     autoFill("");
   };
   const onCategoryChange = (c: string) => {
     setCategory(c);
-    setSubCategory("");
+    setSubCategory(c === "Others" ? "Others" : "");
     autoFill("");
   };
   const onSubCategoryChange = (name: string) => {
@@ -475,7 +489,7 @@ function Dropdown({
       {open && (
         // max-h ≈ 5 rows (each ~40px) then scrolls.
         <ul className="absolute z-20 mt-1 w-full max-h-[200px] overflow-y-auto rounded-lg border border-gray-200 bg-white py-1 shadow-lg">
-          {options.map((o) => (
+          {[...options, "Others"].map((o) => (
             <li key={o}>
               <button
                 type="button"
