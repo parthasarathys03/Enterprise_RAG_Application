@@ -1,5 +1,13 @@
 import logging
 import math
+import os
+
+# HF's Xet CDN (cas-bridge.xethub.hf.co) is unreliable here and the default
+# 10s read timeout aborts the 2.24 GB reranker download mid-stream. Force the
+# plain HTTP backend and a generous timeout so the first cold download of
+# BAAI/bge-reranker-large completes instead of looping on retries.
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "120")
 
 from app.config import settings
 
