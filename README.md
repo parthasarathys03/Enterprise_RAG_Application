@@ -67,7 +67,7 @@ python -m venv .venv
 pip install -r requirements.txt
 uvicorn app.main:app --reload
 # In a second terminal:
-celery -A app.core.background_tasks worker --loglevel=info
+celery -A app.core.background_tasks worker --loglevel=info -Q ingestion
 ```
 
 **Frontend:**
