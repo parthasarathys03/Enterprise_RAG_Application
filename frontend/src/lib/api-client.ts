@@ -13,7 +13,9 @@ import type {
   UploadResponse,
 } from "./types";
 
-const BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+// Use empty base so requests go through Next.js proxy (/api/* → backend).
+// Direct http://localhost:8000 bypasses the proxy and hits CORS on non-3000 ports.
+const BASE = typeof window !== "undefined" ? "" : (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000");
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
