@@ -41,7 +41,7 @@ export function ChunkViewer({
     queryKey: ["chunks", documentId, activeTab, page],
     queryFn: () =>
       fetch(
-        `${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"}/api/v1/documents/${documentId}/chunks?store=${activeTab}&page=${page}&limit=20`
+        `/api/v1/documents/${documentId}/chunks?store=${activeTab}&page=${page}&limit=20`
       ).then((r) => r.json()),
     enabled: tabs.length > 0,
   });
