@@ -22,6 +22,17 @@ from app.models.document import Chunk, LegalClause, ParsedDocument, TableChunk
 logger = logging.getLogger(__name__)
 
 
+def _clear_existing_chunks(document_id: str) -> None:
+    """Delete all stored data for this document before re-inserting on reprocess."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            for table in ("vector_store", "table_store", "clause_store", "document_store"):
+                cur.execute(
+                    f"DELETE FROM manthan_rag_working.{table} WHERE document_id = %s",
+                    (document_id,),
+                )
+
+
 def store_chunks(
     document_id: str,
     document_type: str,
@@ -32,6 +43,8 @@ def store_chunks(
     clause_embeddings: np.ndarray | None = None,
 ) -> None:
     """Dispatch to the correct store(s) based on document_type."""
+    _clear_existing_chunks(document_id)
+
     if document_type == "legal":
         if legal_clauses and clause_embeddings is not None:
             _store_clauses(document_id, legal_clauses, clause_embeddings, parsed_doc)

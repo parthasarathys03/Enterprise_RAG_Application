@@ -74,7 +74,15 @@ def _build_context(chunks: list) -> str:
         if chunk.source_doi:
             meta_parts.append(f"DOI: {chunk.source_doi}")
 
-        blocks.append(f"[{i}] {label} | {' | '.join(meta_parts)}\n{chunk.text[:1000]}")
+        # For table chunks prefer the compact markdown over potentially-huge raw_text.
+        # For other chunk types use up to 2000 chars so answers near the 1000-char
+        # boundary are not silently cut off.
+        if chunk.store_type == "table" and chunk.table_markdown:
+            content = chunk.table_markdown
+        else:
+            content = chunk.text[:2000]
+
+        blocks.append(f"[{i}] {label} | {' | '.join(meta_parts)}\n{content}")
 
     return "\n\n---\n\n".join(blocks)
 

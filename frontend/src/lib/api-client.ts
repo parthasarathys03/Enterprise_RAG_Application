@@ -116,6 +116,9 @@ export const apiClient = {
       body: JSON.stringify({ name }),
     }),
 
+  clearAllPipelines: (): Promise<{ deleted: number }> =>
+    request("/api/v1/ingest/pipelines", { method: "DELETE" }),
+
   getHealth: (): Promise<HealthResponse> =>
     request<HealthResponse>("/api/v1/health"),
 

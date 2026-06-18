@@ -340,6 +340,13 @@ def reprocess_document(document_id: str):
     return {"document_id": document_id, "job_id": job_id, "pipeline_run_id": run_id, "status": "queued"}
 
 
+@router.delete("/pipelines", status_code=status.HTTP_200_OK)
+def clear_all_pipelines():
+    """Delete all pipeline runs. Documents and their chunks are preserved."""
+    deleted = pipeline_runs.delete_all_runs()
+    return {"deleted": deleted}
+
+
 @router.delete("/pipelines/{run_id}", status_code=status.HTTP_200_OK)
 def delete_pipeline(run_id: str):
     """Delete a pipeline run. Documents and their Supabase Storage files are preserved."""
