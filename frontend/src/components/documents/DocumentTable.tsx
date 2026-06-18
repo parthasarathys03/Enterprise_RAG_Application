@@ -1,11 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { Trash2, ExternalLink, Loader2 } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { Trash2, ExternalLink, Loader2, PlayCircle } from "lucide-react";
 import { cn, formatDate, formatBytes, capitalize } from "@/lib/utils";
 import type { DocumentSummary, DocumentStatus, DocumentType } from "@/lib/types";
 import { DOC_TYPE_COLORS } from "@/lib/types";
-import { useDeleteDocument } from "@/hooks/useDocuments";
+import { useDeleteDocument, useReprocessDocument } from "@/hooks/useDocuments";
 
 interface Props {
   documents: DocumentSummary[];
@@ -27,7 +28,11 @@ const PROCESSING_STATUSES: DocumentStatus[] = [
 ];
 
 export function DocumentTable({ documents }: Props) {
+  const router = useRouter();
   const { mutate: deleteDoc, isPending: isDeleting } = useDeleteDocument();
+  const { mutate: reprocessDoc, isPending: isReprocessing, variables: reprocessingId } = useReprocessDocument({
+    onSuccess: (data) => router.push(`/upload/${data.pipeline_run_id}`),
+  });
 
   if (documents.length === 0) {
     return (
@@ -140,18 +145,30 @@ export function DocumentTable({ documents }: Props) {
 
                 {/* Actions */}
                 <td className="px-4 py-3 text-right">
-                  <button
-                    onClick={() => {
-                      if (confirm(`Delete "${doc.original_filename}"?`)) {
-                        deleteDoc(doc.id);
-                      }
-                    }}
-                    disabled={isDeleting}
-                    className="text-gray-400 hover:text-red-500 transition-colors p-1"
-                    title="Delete document"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                  <div className="flex items-center justify-end gap-1">
+                    <button
+                      onClick={() => reprocessDoc(doc.id)}
+                      disabled={isReprocessing || isProcessing}
+                      className="text-gray-400 hover:text-green-600 transition-colors p-1 disabled:opacity-40"
+                      title="Re-process document"
+                    >
+                      {isReprocessing && reprocessingId === doc.id
+                        ? <Loader2 className="h-4 w-4 animate-spin" />
+                        : <PlayCircle className="h-4 w-4" />}
+                    </button>
+                    <button
+                      onClick={() => {
+                        if (confirm(`Delete "${doc.original_filename}"?`)) {
+                          deleteDoc(doc.id);
+                        }
+                      }}
+                      disabled={isDeleting}
+                      className="text-gray-400 hover:text-red-500 transition-colors p-1"
+                      title="Delete document"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 </td>
               </tr>
             );

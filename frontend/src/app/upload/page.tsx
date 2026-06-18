@@ -629,7 +629,7 @@ function RunRow({
         <button
           type="button"
           onClick={() => {
-            if (confirm(`Delete pipeline "${run.name}" and all its documents?`)) {
+            if (confirm(`Delete history for pipeline "${run.name}"? Documents will be kept.`)) {
               onDelete(run.id);
             }
           }}

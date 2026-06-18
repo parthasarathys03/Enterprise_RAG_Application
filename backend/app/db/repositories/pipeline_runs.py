@@ -68,9 +68,20 @@ def get_run(run_id: str) -> dict | None:
                   dr.page_count, dr.word_count, dr.error_stage, dr.error_message,
                   ij.id, ij.current_stage, ij.stage_progress, ij.total_chunks,
                   ij.processed_chunks, ij.stage_timings,
-                  ij.queued_at, ij.started_at, ij.completed_at, ij.duration_seconds
+                  ij.queued_at, ij.started_at, ij.completed_at, ij.duration_seconds,
+                  COALESCE(vs.n, 0), COALESCE(ts.n, 0),
+                  COALESCE(cs.n, 0), COALESCE(ds.n, 0)
                 FROM manthan_rag_working.document_registry dr
-                LEFT JOIN manthan_rag_working.ingestion_jobs ij ON ij.document_id = dr.id
+                LEFT JOIN LATERAL (
+                    SELECT * FROM manthan_rag_working.ingestion_jobs
+                    WHERE document_id = dr.id
+                    ORDER BY queued_at DESC NULLS LAST
+                    LIMIT 1
+                ) ij ON TRUE
+                LEFT JOIN (SELECT document_id, COUNT(*) n FROM manthan_rag_working.vector_store  GROUP BY document_id) vs ON vs.document_id = dr.id
+                LEFT JOIN (SELECT document_id, COUNT(*) n FROM manthan_rag_working.table_store    GROUP BY document_id) ts ON ts.document_id = dr.id
+                LEFT JOIN (SELECT document_id, COUNT(*) n FROM manthan_rag_working.clause_store   GROUP BY document_id) cs ON cs.document_id = dr.id
+                LEFT JOIN (SELECT document_id, COUNT(*) n FROM manthan_rag_working.document_store GROUP BY document_id) ds ON ds.document_id = dr.id
                 WHERE dr.pipeline_run_id = %s
                 ORDER BY dr.created_at ASC
                 """,
@@ -90,6 +101,8 @@ def get_run(run_id: str) -> dict | None:
                     "stage_timings": r[16] or {}, "queued_at": r[17],
                     "started_at": r[18], "completed_at": r[19],
                     "duration_seconds": r[20],
+                    "vector_chunks": int(r[21]), "table_count": int(r[22]),
+                    "clause_count": int(r[23]), "research_chunks": int(r[24]),
                 })
 
             run["documents"] = docs
@@ -107,11 +120,12 @@ def rename_run(run_id: str, name: str) -> bool:
             return cur.rowcount > 0
 
 
-def delete_run(run_id: str) -> list[dict] | None:
+def delete_run(run_id: str) -> int | None:
     """
-    Return all documents for the run (for storage cleanup), then delete the
-    pipeline_run row. Returns None if the run does not exist.
-    Explicit deletion of document_registry rows ensures cascade to all stores.
+    Detach all documents from this pipeline run (pipeline_run_id → NULL), then
+    delete the pipeline_run row. Documents and their Supabase Storage files are
+    kept intact. Returns None if the run does not exist, otherwise the count of
+    detached documents.
     """
     with get_db() as conn:
         with conn.cursor() as cur:
@@ -124,23 +138,19 @@ def delete_run(run_id: str) -> list[dict] | None:
 
             cur.execute(
                 """
-                SELECT id, storage_path, storage_bucket
-                FROM manthan_rag_working.document_registry
+                UPDATE manthan_rag_working.document_registry
+                SET pipeline_run_id = NULL
                 WHERE pipeline_run_id = %s
                 """,
                 (run_id,),
             )
-            docs = [{"id": r[0], "storage_path": r[1], "storage_bucket": r[2]} for r in cur.fetchall()]
+            unlinked = cur.rowcount
 
-            cur.execute(
-                "DELETE FROM manthan_rag_working.document_registry WHERE pipeline_run_id = %s",
-                (run_id,),
-            )
             cur.execute(
                 "DELETE FROM manthan_rag_working.pipeline_runs WHERE id = %s",
                 (run_id,),
             )
-    return docs
+    return unlinked
 
 
 def list_runs(limit: int = 20, offset: int = 0) -> tuple[list[dict], int]:

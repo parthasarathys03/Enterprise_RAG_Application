@@ -52,6 +52,19 @@ export function useDeleteDocument() {
   });
 }
 
+export function useReprocessDocument(options?: {
+  onSuccess?: (data: { document_id: string; job_id: string; pipeline_run_id: string; status: string }) => void;
+}) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => apiClient.reprocessDocument(id),
+    onSuccess: (data) => {
+      qc.invalidateQueries({ queryKey: ["documents"] });
+      options?.onSuccess?.(data);
+    },
+  });
+}
+
 export function useDeletePipeline() {
   const qc = useQueryClient();
   return useMutation({

@@ -99,6 +99,9 @@ export const apiClient = {
   deleteDocument: (id: string): Promise<{ deleted: boolean }> =>
     request(`/api/v1/documents/${id}`, { method: "DELETE" }),
 
+  reprocessDocument: (id: string): Promise<{ document_id: string; job_id: string; pipeline_run_id: string; status: string }> =>
+    request(`/api/v1/ingest/documents/${id}/reprocess`, { method: "POST" }),
+
   deletePipeline: (runId: string): Promise<{ deleted: boolean; run_id: string; documents_deleted: number }> =>
     request(`/api/v1/ingest/pipelines/${runId}`, { method: "DELETE" }),
 
