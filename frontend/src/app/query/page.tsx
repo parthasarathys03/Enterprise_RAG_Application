@@ -274,8 +274,13 @@ export default function QueryPage() {
                   >
                     {msg.content}
                   </p>
-                  {msg.notes && !msg.isError && (
-                    <p className="mt-2 text-xs text-gray-400 italic">
+                  {msg.notes && (
+                    <p
+                      className={cn(
+                        "mt-2 text-xs italic",
+                        msg.isError ? "text-red-400" : "text-gray-400"
+                      )}
+                    >
                       {msg.notes}
                     </p>
                   )}
