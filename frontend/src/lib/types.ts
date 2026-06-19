@@ -218,7 +218,7 @@ export interface CitationItem {
   document_id: string;
   filename: string;
   chunk_text: string;
-  store_type: "vector" | "clause" | "research" | "table";
+  store_type: "vector" | "clause" | "research" | "table" | "image";
   relevance_score: number;
   page_number: number | null;
   section_title: string | null;
@@ -227,6 +227,11 @@ export interface CitationItem {
   chunk_type: string | null;
   source_doi: string | null;
   table_markdown: string | null;
+  image_url: string | null;
+  caption: string | null;
+  ocr_text: string | null;
+  pdf_url: string | null;
+  bbox: { x1: number; y1: number; x2: number; y2: number } | null;
 }
 
 export interface QueryResponse {
