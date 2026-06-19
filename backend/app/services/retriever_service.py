@@ -51,6 +51,9 @@ class RetrievedChunk:
     image_storage_path: Optional[str] = None
     caption: Optional[str] = None
     ocr_text: Optional[str] = None
+    bbox: Optional[dict] = None          # {x1,y1,x2,y2} region in the source PDF
+    pdf_storage_path: Optional[str] = None  # original PDF path in the bucket
+    pdf_bucket: Optional[str] = None
 
 
 def retrieve(
@@ -156,7 +159,8 @@ def _query_vector_store(conn, embedding: np.ndarray, document_types, document_id
             vs.id::text, vs.document_id::text, vs.chunk_text,
             vs.page_number, vs.section_title,
             (vs.embedding <=> %s::vector) AS distance,
-            dr.original_filename, dr.document_type
+            dr.original_filename, dr.document_type,
+            dr.storage_path, dr.storage_bucket, vs.bbox
         FROM manthan_rag_working.vector_store vs
         JOIN manthan_rag_working.document_registry dr ON dr.id = vs.document_id
         WHERE dr.status = 'completed'
@@ -176,6 +180,7 @@ def _query_vector_store(conn, embedding: np.ndarray, document_types, document_id
             page_number=r[3], section_title=r[4],
             distance=float(r[5]),
             document_filename=r[6], document_type=r[7],
+            pdf_storage_path=r[8], pdf_bucket=r[9], bbox=r[10],
             store_type="vector",
         )
         for r in rows
@@ -192,7 +197,8 @@ def _query_clause_store(conn, embedding: np.ndarray, document_types, document_id
             cs.id::text, cs.document_id::text, cs.clause_text,
             cs.page_number, cs.clause_type, cs.risk_level,
             (cs.embedding <=> %s::vector) AS distance,
-            dr.original_filename, dr.document_type
+            dr.original_filename, dr.document_type,
+            dr.storage_path, dr.storage_bucket
         FROM manthan_rag_working.clause_store cs
         JOIN manthan_rag_working.document_registry dr ON dr.id = cs.document_id
         WHERE dr.status = 'completed'
@@ -212,6 +218,7 @@ def _query_clause_store(conn, embedding: np.ndarray, document_types, document_id
             page_number=r[3], clause_type=r[4], risk_level=r[5],
             distance=float(r[6]),
             document_filename=r[7], document_type=r[8],
+            pdf_storage_path=r[9], pdf_bucket=r[10],
             store_type="clause",
         )
         for r in rows
@@ -228,7 +235,8 @@ def _query_document_store(conn, embedding: np.ndarray, document_types, document_
             ds.id::text, ds.document_id::text, ds.chunk_text,
             ds.page_number, ds.chunk_type, ds.section_title, ds.source_doi,
             (ds.embedding <=> %s::vector) AS distance,
-            dr.original_filename, dr.document_type
+            dr.original_filename, dr.document_type,
+            dr.storage_path, dr.storage_bucket
         FROM manthan_rag_working.document_store ds
         JOIN manthan_rag_working.document_registry dr ON dr.id = ds.document_id
         WHERE dr.status = 'completed'
@@ -248,6 +256,7 @@ def _query_document_store(conn, embedding: np.ndarray, document_types, document_
             page_number=r[3], chunk_type=r[4], section_title=r[5], source_doi=r[6],
             distance=float(r[7]),
             document_filename=r[8], document_type=r[9],
+            pdf_storage_path=r[10], pdf_bucket=r[11],
             store_type="research",
         )
         for r in rows
@@ -265,7 +274,8 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
             COALESCE(ts.table_summary, ts.raw_text, '') AS text,
             ts.page_number, ts.markdown_text,
             (ts.embedding <=> %s::vector) AS distance,
-            dr.original_filename, dr.document_type
+            dr.original_filename, dr.document_type,
+            dr.storage_path, dr.storage_bucket, ts.bbox
         FROM manthan_rag_working.table_store ts
         JOIN manthan_rag_working.document_registry dr ON dr.id = ts.document_id
         WHERE dr.status = 'completed' AND ts.embedding IS NOT NULL
@@ -285,6 +295,7 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
             page_number=r[3], table_markdown=r[4],
             distance=float(r[5]),
             document_filename=r[6], document_type=r[7],
+            pdf_storage_path=r[8], pdf_bucket=r[9], bbox=r[10],
             store_type="table",
         )
         for r in rows
@@ -303,6 +314,7 @@ def _rows_to_image_chunks(rows: list) -> list:
             page_number=r[4], image_storage_path=r[5],
             distance=float(r[6]),
             document_filename=r[7], document_type=r[8],
+            pdf_storage_path=r[9], pdf_bucket=r[10], bbox=r[11],
             store_type="image",
         ))
     return out
@@ -317,7 +329,8 @@ def _query_image_store(conn, embedding: np.ndarray, document_types, document_id,
             img.id::text, img.document_id::text, img.caption, img.ocr_text,
             img.page_number, img.storage_path,
             (img.embedding <=> %s::vector) AS distance,
-            dr.original_filename, dr.document_type
+            dr.original_filename, dr.document_type,
+            dr.storage_path, dr.storage_bucket, img.bbox
         FROM manthan_rag_working.image_store img
         JOIN manthan_rag_working.document_registry dr ON dr.id = img.document_id
         WHERE dr.status = 'completed' AND img.embedding IS NOT NULL
