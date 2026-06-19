@@ -78,6 +78,40 @@ def retrieve(
     return results
 
 
+def balanced_pool(results: list, per_store_cap: int = 8) -> list:
+    """Take the closest `per_store_cap` chunks from EACH store_type so no store
+    is starved by another store's (incomparable) raw cosine distances. Dedups
+    by chunk_id; returns the union sorted by distance ascending."""
+    by_store: dict[str, list] = {}
+    for c in results:
+        by_store.setdefault(c.store_type, []).append(c)
+
+    pool: list = []
+    seen: set = set()
+    for chunks in by_store.values():
+        for c in sorted(chunks, key=lambda x: x.distance)[:per_store_cap]:
+            if c.chunk_id in seen:
+                continue
+            seen.add(c.chunk_id)
+            pool.append(c)
+    pool.sort(key=lambda c: c.distance)
+    return pool
+
+
+def rrf_merge(results: list, k: int = 60) -> list:
+    """Reciprocal Rank Fusion across stores: rank each store's chunks by distance,
+    score = 1/(k+rank). Makes cross-store ordering fair by RANK, not raw distance.
+    Sets relevance_score and returns sorted by it (descending)."""
+    by_store: dict[str, list] = {}
+    for c in results:
+        by_store.setdefault(c.store_type, []).append(c)
+
+    for chunks in by_store.values():
+        for rank, c in enumerate(sorted(chunks, key=lambda x: x.distance), start=1):
+            c.relevance_score = 1.0 / (k + rank)
+    return sorted(results, key=lambda c: c.relevance_score, reverse=True)
+
+
 def _emb_str(embedding: np.ndarray) -> str:
     return "[" + ",".join(str(x) for x in embedding.tolist()) + "]"
 
