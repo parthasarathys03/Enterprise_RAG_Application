@@ -26,7 +26,7 @@ def _clear_existing_chunks(document_id: str) -> None:
     """Delete all stored data for this document before re-inserting on reprocess."""
     with get_db() as conn:
         with conn.cursor() as cur:
-            for table in ("vector_store", "table_store", "clause_store", "document_store"):
+            for table in ("vector_store", "table_store", "clause_store", "document_store", "image_store"):
                 cur.execute(
                     f"DELETE FROM manthan_rag_working.{table} WHERE document_id = %s",
                     (document_id,),
@@ -248,6 +248,36 @@ def _store_research_chunks(
             page_size=500,
         )
     logger.info("Stored %d research chunks for document %s", len(rows), document_id)
+
+
+def _image_rows(document_id: str, records: list[dict], embeddings) -> list[tuple]:
+    rows = []
+    for rec, emb in zip(records, embeddings):
+        bbox_json = json.dumps(rec["bbox"]) if rec.get("bbox") else None
+        rows.append((
+            document_id,
+            rec["image_index"],
+            rec.get("page_number"),
+            bbox_json,
+            rec["storage_path"],
+            rec["storage_bucket"],
+            rec.get("mime_type", "image/png"),
+            rec.get("width"),
+            rec.get("height"),
+            rec.get("caption"),
+            rec.get("ocr_text"),
+            emb.tolist(),
+            json.dumps(rec.get("image_metadata", {})),
+        ))
+    return rows
+
+
+def store_images(document_id: str, records: list[dict], embeddings) -> None:
+    if not records:
+        return
+    from app.db.repositories.image_store import insert_images
+    n = insert_images(_image_rows(document_id, records, embeddings))
+    logger.info("Stored %d images for document %s", n, document_id)
 
 
 def _to_csv(headers: list[str], rows: list[list[str]]) -> str:
