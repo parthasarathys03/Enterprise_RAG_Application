@@ -21,6 +21,7 @@ from pathlib import Path
 from app.core.background_tasks import celery_app
 from app.db.repositories import document_registry as doc_repo
 from app.db.repositories import ingestion_jobs as job_repo
+from app.services.supabase_storage import upload_file
 
 logger = logging.getLogger(__name__)
 
@@ -81,22 +82,27 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                     document_id, parsed_doc.page_count,
                     len(parsed_doc.text_blocks), len(parsed_doc.tables))
 
-        # ── Stage 1b: IMAGE ANALYSIS (vision) ────────────────
-        if parsed_doc.has_images and parsed_doc.image_page_numbers:
-            logger.info("[%s] Detected images on pages %s — running vision analysis",
-                        document_id, parsed_doc.image_page_numbers)
-            job_repo.update_job(job_id, "image_analysis", progress=0)
+        # ── Stage 1b: IMAGES (extract → caption → upload → embed → store) ──
+        if parsed_doc.images:
+            job_repo.update_job(job_id, "images", progress=0)
+            t0 = time.monotonic()
             try:
-                from app.services.image_analysis_service import analyze_images
-                image_blocks = analyze_images(file_bytes, parsed_doc.image_page_numbers, document_id)
-                if image_blocks:
-                    parsed_doc.text_blocks.extend(image_blocks)
-                    parsed_doc.raw_text += "\n\n" + "\n\n".join(b.text for b in image_blocks)
-                    logger.info("[%s] Image analysis added %d blocks from %d pages",
-                                document_id, len(image_blocks), len(parsed_doc.image_page_numbers))
+                from app.config import settings as _settings
+                from app.services.embedding_service import embed_passages as _embed
+                from app.services.storage_service import store_images
+
+                bucket = _settings.SUPABASE_STORAGE_BUCKET
+                records, embed_texts = _build_image_records(parsed_doc, document_id, bucket)
+                if records:
+                    img_embs = _embed(embed_texts)
+                    store_images(document_id, records, img_embs)
+                logger.info("[%s] Stored %d images", document_id, len(records))
             except Exception as img_exc:
-                logger.warning("[%s] Image analysis failed (non-fatal): %s", document_id, img_exc)
-            job_repo.update_job(job_id, "image_analysis", progress=100)
+                logger.warning("[%s] Image stage failed (non-fatal): %s", document_id, img_exc)
+            job_repo.update_job(
+                job_id, "images", progress=100,
+                stage_timing=("images", time.monotonic() - t0),
+            )
 
         # ── Stage 2: ROUTING ──────────────────────────────────
         job_repo.update_job(job_id, "routing", progress=0)
@@ -261,6 +267,40 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
             raise self.retry(exc=exc)
 
         raise
+
+
+def _build_image_records(parsed_doc, document_id: str, bucket: str) -> tuple[list, list]:
+    """Caption + upload each extracted image. Returns (records, embed_texts).
+    Failures for an individual image are skipped (non-fatal)."""
+    from app.services.image_analysis_service import describe_image
+
+    records: list = []
+    embed_texts: list = []
+    for img in parsed_doc.images:
+        try:
+            desc = describe_image(img.png_bytes)
+        except Exception as exc:
+            logger.warning("[%s] describe_image failed (img %d): %s", document_id, img.image_index, exc)
+            desc = {"caption": "", "ocr_text": ""}
+        path = f"images/{document_id}/{img.image_index}.png"
+        try:
+            upload_file(bucket, path, img.png_bytes, "image/png")
+        except Exception as exc:
+            logger.warning("[%s] image upload failed (img %d): %s", document_id, img.image_index, exc)
+            continue
+        bbox = None
+        if img.bbox:
+            bbox = {"x1": img.bbox.x1, "y1": img.bbox.y1, "x2": img.bbox.x2, "y2": img.bbox.y2}
+        caption = desc.get("caption", "") or ""
+        ocr = desc.get("ocr_text", "") or ""
+        records.append({
+            "image_index": img.image_index, "page_number": img.page_number, "bbox": bbox,
+            "storage_path": path, "storage_bucket": bucket, "mime_type": "image/png",
+            "width": img.width, "height": img.height, "caption": caption, "ocr_text": ocr,
+            "image_metadata": {},
+        })
+        embed_texts.append((caption + ("\n" + ocr if ocr else "")).strip() or f"image page {img.page_number}")
+    return records, embed_texts
 
 
 def _get_current_stage(job_id: str) -> str:
