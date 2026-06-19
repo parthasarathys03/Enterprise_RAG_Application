@@ -1,0 +1,36 @@
+from unittest.mock import patch
+import app.services.intent_service as intent
+
+
+def test_rule_based_legal_query():
+    out = intent._rule_based_intent("what is the termination clause and indemnification liability")
+    assert "clause" in out["stores"]
+    assert out["doc_types"] == ["legal"]
+    assert out["confidence"] >= 0.6
+
+
+def test_rule_based_visual_query_includes_image_and_table():
+    out = intent._rule_based_intent("show me the revenue chart and the figures")
+    assert "image" in out["stores"]
+    assert "table" in out["stores"]
+
+
+def test_rule_based_research_query():
+    out = intent._rule_based_intent("summarize the study methodology and hypothesis")
+    assert "research" in out["stores"]
+    assert out["doc_types"] == ["research"]
+
+
+def test_rule_based_ambiguous_searches_all_stores():
+    out = intent._rule_based_intent("tell me something")
+    assert set(out["stores"]) == {"vector", "clause", "research", "table", "image"}
+    assert out["doc_types"] is None
+    assert out["confidence"] < 0.6
+
+
+def test_classify_intent_falls_back_when_no_endpoint():
+    with patch("app.config.settings") as s:
+        s.GEMMA4_BASE_URL = ""
+        out = intent.classify_intent("what is the termination clause")
+    assert out["used_fallback"] is True
+    assert "clause" in out["stores"]

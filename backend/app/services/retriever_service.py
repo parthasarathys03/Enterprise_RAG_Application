@@ -11,6 +11,25 @@ logger = logging.getLogger(__name__)
 
 RETRIEVAL_TOP_K_PER_STORE = 15
 
+ALL_STORE_KEYS = ["vector", "clause", "research", "table", "image"]
+
+
+def _select_stores(document_types, use_intent: bool, intent: dict | None) -> dict:
+    """Decide which stores to search. Explicit document_types win; otherwise an
+    intent dict ({"stores": [...]}) narrows; otherwise search all (recall-safe)."""
+    if document_types:
+        return {
+            "vector": any(dt in document_types for dt in ["policy", "entity", "financial"]),
+            "clause": "legal" in document_types,
+            "research": "research" in document_types,
+            "table": "financial" in document_types,
+            "image": any(dt in document_types for dt in ["policy", "financial", "research"]),
+        }
+    if use_intent and intent:
+        stores = set(intent.get("stores") or ALL_STORE_KEYS)
+        return {s: (s in stores) for s in ALL_STORE_KEYS}
+    return {s: True for s in ALL_STORE_KEYS}
+
 
 @dataclass
 class RetrievedChunk:
@@ -39,43 +58,75 @@ def retrieve(
     document_types: Optional[list] = None,
     document_id: Optional[str] = None,
     top_k_per_store: int = RETRIEVAL_TOP_K_PER_STORE,
+    use_intent: bool = True,
+    intent: Optional[dict] = None,
 ) -> list:
-    """Embed query, retrieve from all relevant stores, return sorted by distance."""
+    """Embed query, retrieve from the relevant stores, return sorted by distance.
+    Store selection: explicit document_types > query intent > all (recall-safe)."""
     try:
         query_embedding = _embed_query(query)
     except Exception as e:
         logger.error("Failed to embed query: %s", e)
         raise
 
-    # Determine which stores to search
-    search_vector = True
-    search_clause = True
-    search_research = True
-    search_table = True
-    search_image = True
+    if not document_types and use_intent and intent is None:
+        try:
+            from app.services.intent_service import classify_intent
+            intent = classify_intent(query)
+        except Exception as e:
+            logger.warning("Intent classification failed (%s) — searching all stores", e)
 
-    if document_types:
-        search_vector = any(dt in document_types for dt in ["policy", "entity", "financial"])
-        search_clause = "legal" in document_types
-        search_research = "research" in document_types
-        search_table = "financial" in document_types
-        search_image = any(dt in document_types for dt in ["policy", "financial", "research"])
+    flags = _select_stores(document_types, use_intent, intent)
 
     results: list = []
     with get_db() as conn:
-        if search_vector:
+        if flags["vector"]:
             results.extend(_query_vector_store(conn, query_embedding, document_types, document_id, top_k_per_store))
-        if search_clause:
+        if flags["clause"]:
             results.extend(_query_clause_store(conn, query_embedding, document_types, document_id, top_k_per_store))
-        if search_research:
+        if flags["research"]:
             results.extend(_query_document_store(conn, query_embedding, document_types, document_id, top_k_per_store))
-        if search_table:
+        if flags["table"]:
             results.extend(_query_table_store(conn, query_embedding, document_types, document_id, top_k_per_store))
-        if search_image:
+        if flags["image"]:
             results.extend(_query_image_store(conn, query_embedding, document_types, document_id, top_k_per_store))
 
     results.sort(key=lambda c: c.distance)
     return results
+
+
+def balanced_pool(results: list, per_store_cap: int = 8) -> list:
+    """Take the closest `per_store_cap` chunks from EACH store_type so no store
+    is starved by another store's (incomparable) raw cosine distances. Dedups
+    by chunk_id; returns the union sorted by distance ascending."""
+    by_store: dict[str, list] = {}
+    for c in results:
+        by_store.setdefault(c.store_type, []).append(c)
+
+    pool: list = []
+    seen: set = set()
+    for chunks in by_store.values():
+        for c in sorted(chunks, key=lambda x: x.distance)[:per_store_cap]:
+            if c.chunk_id in seen:
+                continue
+            seen.add(c.chunk_id)
+            pool.append(c)
+    pool.sort(key=lambda c: c.distance)
+    return pool
+
+
+def rrf_merge(results: list, k: int = 60) -> list:
+    """Reciprocal Rank Fusion across stores: rank each store's chunks by distance,
+    score = 1/(k+rank). Makes cross-store ordering fair by RANK, not raw distance.
+    Sets relevance_score and returns sorted by it (descending)."""
+    by_store: dict[str, list] = {}
+    for c in results:
+        by_store.setdefault(c.store_type, []).append(c)
+
+    for chunks in by_store.values():
+        for rank, c in enumerate(sorted(chunks, key=lambda x: x.distance), start=1):
+            c.relevance_score = 1.0 / (k + rank)
+    return sorted(results, key=lambda c: c.relevance_score, reverse=True)
 
 
 def _emb_str(embedding: np.ndarray) -> str:

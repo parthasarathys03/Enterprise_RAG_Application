@@ -13,13 +13,15 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-# bge-reranker-large on CPU costs ~1.5s per (query, chunk) pair at full 512-token
-# length. Two levers keep query latency low without hurting result quality:
-#   MAX_RERANK_CANDIDATES — only re-rank the closest N by vector distance; the
-#     tail is already low-similarity, so reranking it wastes CPU.
+# The cross-encoder produces ABSOLUTE, cross-store-comparable relevance scores,
+# so it is the fair fusion step: it must see a balanced pool from every store,
+# not just the globally-closest-by-distance chunks. MiniLM scores ~40 pairs in
+# well under a second on CPU, so the cap is generous.
+#   MAX_RERANK_CANDIDATES — size of the pool to score (callers pass a balanced
+#     per-store pool of this size or smaller).
 #   RERANK_MAX_LENGTH — truncate each pair to this many tokens. 256 keeps enough
 #     signal for relevance scoring while roughly halving inference time.
-MAX_RERANK_CANDIDATES = 12
+MAX_RERANK_CANDIDATES = 40
 RERANK_MAX_LENGTH = 256
 
 _reranker = None
