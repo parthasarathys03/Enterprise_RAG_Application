@@ -2,6 +2,7 @@
 Docling-based document parser.
 Converts a PDF file into a ParsedDocument containing text blocks and tables.
 """
+import io
 import logging
 import re
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Optional
 from app.core.exceptions import ParsingError
 from app.models.document import (
     BoundingBox,
+    ExtractedImage,
     ExtractedTable,
     ParsedDocument,
     TextBlock,
@@ -20,6 +22,14 @@ logger = logging.getLogger(__name__)
 
 def _simple_token_count(text: str) -> int:
     return max(1, len(text.split()))
+
+
+def _pil_to_png_bytes(pil_image) -> tuple[bytes, int, int]:
+    """Encode a PIL image to PNG bytes; return (bytes, width, height)."""
+    buf = io.BytesIO()
+    rgb = pil_image.convert("RGB") if pil_image.mode not in ("RGB", "RGBA") else pil_image
+    rgb.save(buf, format="PNG")
+    return buf.getvalue(), pil_image.width, pil_image.height
 
 
 def parse_document(file_path: str, doc_id: str) -> ParsedDocument:
@@ -52,6 +62,9 @@ def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
         do_ocr=True,
         do_table_structure=True,
         artifacts_path=artifacts_dir,
+        generate_picture_images=True,
+        generate_table_images=True,
+        images_scale=2.0,
     )
     converter = DocumentConverter(
         format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)}
@@ -65,6 +78,7 @@ def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
     current_section: Optional[str] = None
     current_level: Optional[int] = None
     image_pages: set[int] = set()
+    images: list[ExtractedImage] = []
 
     for item, _ in doc.iterate_items():
         item_type = type(item).__name__
@@ -108,15 +122,36 @@ def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
             raw_parts.append(item.text)
 
         elif item_type == "PictureItem":
-            # Track pages that contain embedded images for vision analysis
+            # Track pages that contain embedded images, and extract the cropped image.
             pg = _get_page(item)
             if pg not in image_pages:
                 image_pages.add(pg)
+            try:
+                pil = item.get_image(doc)
+                if pil is not None:
+                    png, w, h = _pil_to_png_bytes(pil)
+                    images.append(ExtractedImage(
+                        image_index=len(images),
+                        page_number=pg,
+                        bbox=_get_bbox(item),
+                        png_bytes=png,
+                        width=w,
+                        height=h,
+                    ))
+            except Exception as img_exc:
+                logger.warning("Picture extraction failed on page %s: %s", pg, img_exc)
 
     # ── Tables ────────────────────────────────────────────────
     tables: list[ExtractedTable] = []
     for idx, table in enumerate(doc.tables):
         headers, rows = _parse_table_data(table)
+        table_png = None
+        try:
+            tpil = table.get_image(doc)
+            if tpil is not None:
+                table_png, _, _ = _pil_to_png_bytes(tpil)
+        except Exception:
+            table_png = None
         tables.append(ExtractedTable(
             table_index=idx,
             page_number=_get_table_page(table),
@@ -126,6 +161,7 @@ def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
             bbox=_get_table_bbox(table),
             raw_text=_table_to_text(headers, rows),
             markdown_text=_table_to_markdown(headers, rows),
+            image_png_bytes=table_png,
         ))
 
     raw_text = "\n\n".join(raw_parts)
@@ -150,6 +186,7 @@ def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
         has_tables=len(tables) > 0,
         has_images=len(image_pages) > 0,
         image_page_numbers=sorted(image_pages),
+        images=images,
         metadata=metadata,
     )
 
