@@ -186,7 +186,20 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         job_repo.update_job(job_id, "storing", progress=0)
         t0 = time.monotonic()
 
-        from app.services.storage_service import store_chunks
+        from app.config import settings as _settings
+        from app.services.storage_service import store_chunks, _table_image_path
+
+        # Upload cropped table images to the bucket (best-effort), collect paths
+        table_image_paths: dict = {}
+        for t in parsed_doc.tables:
+            if getattr(t, "image_png_bytes", None):
+                p = _table_image_path(document_id, t.table_index)
+                try:
+                    upload_file(_settings.SUPABASE_STORAGE_BUCKET, p, t.image_png_bytes, "image/png")
+                    table_image_paths[t.table_index] = p
+                except Exception as exc:
+                    logger.warning("[%s] table crop upload failed (%d): %s", document_id, t.table_index, exc)
+
         store_chunks(
             document_id=document_id,
             document_type=router_result.document_type,
@@ -195,6 +208,7 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
             parsed_doc=parsed_doc,
             legal_clauses=legal_clauses,
             clause_embeddings=embeddings if legal_clauses else None,
+            table_image_paths=table_image_paths,
         )
 
         # Store table embeddings if financial
