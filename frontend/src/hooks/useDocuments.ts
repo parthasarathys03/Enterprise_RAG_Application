@@ -42,6 +42,14 @@ export function useDocument(id: string | null) {
   });
 }
 
+export function usePageStats(id: string | null) {
+  return useQuery({
+    queryKey: ["page-stats", id],
+    queryFn: () => apiClient.getPageStats(id!),
+    enabled: !!id,
+  });
+}
+
 export function useDeleteDocument() {
   const qc = useQueryClient();
   return useMutation({

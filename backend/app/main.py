@@ -1,5 +1,4 @@
 import logging
-import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -13,22 +12,13 @@ setup_logging()
 logger = logging.getLogger(__name__)
 
 
-def _warm_query_models() -> None:
-    """Pre-load the embedding + reranker models used by the query pipeline so the
-    first user query doesn't pay a ~7s cold-load (which made the browser request
-    time out). Runs in a background thread so server startup isn't blocked."""
-    try:
-        from app.services import embedding_service, reranker_service
-        embedding_service.warmup()
-        reranker_service.warmup()
-        logger.info("Query models warmed up — first query will be fast.")
-    except Exception as exc:
-        logger.warning("Model warmup failed (will load lazily on first query): %s", exc)
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    threading.Thread(target=_warm_query_models, daemon=True).start()
+    # BGE embedding + reranker models load lazily on first query in the API
+    # process. Do NOT pre-warm them here — PyTorch model loading holds the
+    # Python GIL, which starves the asyncio event loop and causes ECONNRESET
+    # for all concurrent requests during the 30-60s load time.
+    # (Models are pre-warmed at startup inside the Celery worker instead.)
     yield
 
 

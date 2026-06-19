@@ -143,6 +143,76 @@ def get_document(document_id: str):
     )
 
 
+@router.get("/{document_id}/page-stats")
+def get_page_stats(document_id: str):
+    """Aggregate per-page stats from all chunk stores for a document."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT page_count, word_count, has_tables, has_images, language_detected
+                   FROM manthan_rag_working.document_registry WHERE id = %s""",
+                (document_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise DocumentNotFoundError(document_id)
+
+            page_count, word_count, has_tables, has_images, language = row
+
+            if not page_count:
+                return {"total_pages": 0, "word_count": word_count or 0,
+                        "has_tables": False, "has_images": False, "language": language or "en", "pages": []}
+
+            cur.execute(
+                """SELECT page_number, COUNT(*) FROM manthan_rag_working.vector_store
+                   WHERE document_id = %s AND page_number IS NOT NULL GROUP BY page_number""",
+                (document_id,),
+            )
+            text_by_page = {r[0]: r[1] for r in cur.fetchall()}
+
+            cur.execute(
+                """SELECT page_number, COUNT(*) FROM manthan_rag_working.table_store
+                   WHERE document_id = %s AND page_number IS NOT NULL GROUP BY page_number""",
+                (document_id,),
+            )
+            tables_by_page = {r[0]: r[1] for r in cur.fetchall()}
+
+            cur.execute(
+                """SELECT page_number, COUNT(*) FROM manthan_rag_working.clause_store
+                   WHERE document_id = %s AND page_number IS NOT NULL GROUP BY page_number""",
+                (document_id,),
+            )
+            clauses_by_page = {r[0]: r[1] for r in cur.fetchall()}
+
+            cur.execute(
+                """SELECT page_number, COUNT(*) FROM manthan_rag_working.document_store
+                   WHERE document_id = %s AND page_number IS NOT NULL GROUP BY page_number""",
+                (document_id,),
+            )
+            research_by_page = {r[0]: r[1] for r in cur.fetchall()}
+
+    avg_words = (word_count or 0) // page_count if page_count else 0
+    pages = [
+        {
+            "page": p,
+            "chunks": text_by_page.get(p, 0) + research_by_page.get(p, 0),
+            "tables": tables_by_page.get(p, 0),
+            "clauses": clauses_by_page.get(p, 0),
+            "est_words": avg_words,
+        }
+        for p in range(1, page_count + 1)
+    ]
+
+    return {
+        "total_pages": page_count,
+        "word_count": word_count or 0,
+        "has_tables": has_tables or False,
+        "has_images": has_images or False,
+        "language": language or "en",
+        "pages": pages,
+    }
+
+
 @router.delete("/{document_id}", status_code=status.HTTP_200_OK)
 def delete_document(document_id: str):
     """
