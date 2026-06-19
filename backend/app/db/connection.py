@@ -1,4 +1,5 @@
 import logging
+import threading
 from contextlib import contextmanager
 from typing import Generator
 
@@ -11,14 +12,19 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 _pool: psycopg2.pool.ThreadedConnectionPool | None = None
+# Semaphore mirrors maxconn so getconn() never blocks forever.
+# Callers wait at most POOL_TIMEOUT seconds before receiving a 503.
+_pool_sem: threading.Semaphore | None = None
+POOL_MAXCONN = 20
+POOL_TIMEOUT = 8  # seconds
 
 
 def get_pool() -> psycopg2.pool.ThreadedConnectionPool:
-    global _pool
+    global _pool, _pool_sem
     if _pool is None:
         _pool = psycopg2.pool.ThreadedConnectionPool(
             minconn=2,
-            maxconn=10,
+            maxconn=POOL_MAXCONN,
             host=settings.SUPABASE_HOST,
             port=settings.SUPABASE_PORT,
             dbname=settings.SUPABASE_DB,
@@ -31,7 +37,8 @@ def get_pool() -> psycopg2.pool.ThreadedConnectionPool:
             keepalives_interval=10,
             keepalives_count=5,
         )
-        logger.info("Database connection pool created")
+        _pool_sem = threading.Semaphore(POOL_MAXCONN)
+        logger.info("Database connection pool created (maxconn=%d)", POOL_MAXCONN)
     return _pool
 
 
@@ -41,7 +48,8 @@ def _get_valid_conn(pool: psycopg2.pool.ThreadedConnectionPool):
         pool.putconn(conn, close=True)
         conn = pool.getconn()
     try:
-        conn.cursor().execute("SELECT 1")
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
     except psycopg2.OperationalError:
         pool.putconn(conn, close=True)
         conn = pool.getconn()
@@ -51,16 +59,27 @@ def _get_valid_conn(pool: psycopg2.pool.ThreadedConnectionPool):
 @contextmanager
 def get_db() -> Generator[psycopg2.extensions.connection, None, None]:
     pool = get_pool()
-    conn = _get_valid_conn(pool)
+    sem = _pool_sem
+    if sem is not None and not sem.acquire(timeout=POOL_TIMEOUT):
+        raise RuntimeError(
+            f"DB connection pool exhausted — all {POOL_MAXCONN} connections busy. "
+            "Try again in a moment."
+        )
+    conn = None
     try:
+        conn = _get_valid_conn(pool)
         register_vector(conn)
         yield conn
         conn.commit()
     except Exception:
-        conn.rollback()
+        if conn is not None:
+            conn.rollback()
         raise
     finally:
-        pool.putconn(conn)
+        if conn is not None:
+            pool.putconn(conn)
+        if sem is not None:
+            sem.release()
 
 
 def check_db_health() -> bool:

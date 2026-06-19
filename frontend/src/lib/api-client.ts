@@ -4,6 +4,7 @@ import type {
   DocumentSummary,
   HealthResponse,
   JobStatus,
+  PageStats,
   PipelineCreateInput,
   PipelineCreateResponse,
   PipelineDetail,
@@ -97,6 +98,9 @@ export const apiClient = {
 
   getDocument: (id: string): Promise<DocumentDetail> =>
     request<DocumentDetail>(`/api/v1/documents/${id}`),
+
+  getPageStats: (id: string): Promise<PageStats> =>
+    request<PageStats>(`/api/v1/documents/${id}/page-stats`),
 
   deleteDocument: (id: string): Promise<{ deleted: boolean }> =>
     request(`/api/v1/documents/${id}`, { method: "DELETE" }),

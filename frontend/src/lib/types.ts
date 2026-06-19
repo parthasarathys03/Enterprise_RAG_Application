@@ -189,6 +189,21 @@ export const PIPELINE_STAGES: PipelineStage[] = [
   "queued", "parsing", "routing", "chunking", "embedding", "storing", "done",
 ];
 
+export interface PageStats {
+  total_pages: number;
+  word_count: number;
+  has_tables: boolean;
+  has_images: boolean;
+  language: string;
+  pages: {
+    page: number;
+    chunks: number;
+    tables: number;
+    clauses: number;
+    est_words: number;
+  }[];
+}
+
 // ── Phase 2: Query types ──────────────────────────────────────────────────────
 
 export interface QueryRequest {
