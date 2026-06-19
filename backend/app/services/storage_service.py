@@ -26,7 +26,7 @@ def _clear_existing_chunks(document_id: str) -> None:
     """Delete all stored data for this document before re-inserting on reprocess."""
     with get_db() as conn:
         with conn.cursor() as cur:
-            for table in ("vector_store", "table_store", "clause_store", "document_store"):
+            for table in ("vector_store", "table_store", "clause_store", "document_store", "image_store"):
                 cur.execute(
                     f"DELETE FROM manthan_rag_working.{table} WHERE document_id = %s",
                     (document_id,),
@@ -41,6 +41,7 @@ def store_chunks(
     parsed_doc: ParsedDocument,
     legal_clauses: list[LegalClause] | None = None,
     clause_embeddings: np.ndarray | None = None,
+    table_image_paths: dict | None = None,
 ) -> None:
     """Dispatch to the correct store(s) based on document_type."""
     _clear_existing_chunks(document_id)
@@ -58,7 +59,7 @@ def store_chunks(
             _store_vector_chunks(document_id, chunks, embeddings)
         # Tables → table_store
         if parsed_doc.tables:
-            _store_tables(document_id, parsed_doc)
+            _store_tables(document_id, parsed_doc, table_image_paths)
 
     elif document_type == "research":
         _store_research_chunks(document_id, chunks, embeddings)
@@ -120,7 +121,8 @@ def _store_vector_chunks(
     logger.info("Stored %d vector chunks for document %s", len(rows), document_id)
 
 
-def _store_tables(document_id: str, parsed_doc: ParsedDocument) -> None:
+def _store_tables(document_id: str, parsed_doc: ParsedDocument, image_paths: dict | None = None) -> None:
+    image_paths = image_paths or {}
     rows = []
     for table in parsed_doc.tables:
         json_data = json.dumps({"headers": table.headers, "rows": table.rows})
@@ -156,6 +158,7 @@ def _store_tables(document_id: str, parsed_doc: ParsedDocument) -> None:
             has_numeric,
             has_currency,
             has_percentages,
+            image_paths.get(table.table_index),
         ))
 
     with get_db() as conn:
@@ -165,11 +168,12 @@ def _store_tables(document_id: str, parsed_doc: ParsedDocument) -> None:
             INSERT INTO manthan_rag_working.table_store
                 (document_id, table_index, table_title, page_number, bbox,
                  raw_text, markdown_text, json_data, csv_data,
-                 row_count, col_count, has_numeric_data, has_currency, has_percentages)
+                 row_count, col_count, has_numeric_data, has_currency, has_percentages,
+                 image_storage_path)
             VALUES %s
             """,
             rows,
-            template="(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s)",
+            template="(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s)",
             page_size=200,
         )
     logger.info("Stored %d tables for document %s", len(rows), document_id)
@@ -248,6 +252,40 @@ def _store_research_chunks(
             page_size=500,
         )
     logger.info("Stored %d research chunks for document %s", len(rows), document_id)
+
+
+def _table_image_path(document_id: str, table_index: int) -> str:
+    return f"tables/{document_id}/{table_index}.png"
+
+
+def _image_rows(document_id: str, records: list[dict], embeddings) -> list[tuple]:
+    rows = []
+    for rec, emb in zip(records, embeddings):
+        bbox_json = json.dumps(rec["bbox"]) if rec.get("bbox") else None
+        rows.append((
+            document_id,
+            rec["image_index"],
+            rec.get("page_number"),
+            bbox_json,
+            rec["storage_path"],
+            rec["storage_bucket"],
+            rec.get("mime_type", "image/png"),
+            rec.get("width"),
+            rec.get("height"),
+            rec.get("caption"),
+            rec.get("ocr_text"),
+            emb.tolist(),
+            json.dumps(rec.get("image_metadata", {})),
+        ))
+    return rows
+
+
+def store_images(document_id: str, records: list[dict], embeddings) -> None:
+    if not records:
+        return
+    from app.db.repositories.image_store import insert_images
+    n = insert_images(_image_rows(document_id, records, embeddings))
+    logger.info("Stored %d images for document %s", n, document_id)
 
 
 def _to_csv(headers: list[str], rows: list[list[str]]) -> str:

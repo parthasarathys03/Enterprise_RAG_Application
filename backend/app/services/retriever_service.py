@@ -29,6 +29,9 @@ class RetrievedChunk:
     chunk_type: Optional[str] = None
     source_doi: Optional[str] = None
     table_markdown: Optional[str] = None
+    image_storage_path: Optional[str] = None
+    caption: Optional[str] = None
+    ocr_text: Optional[str] = None
 
 
 def retrieve(
@@ -49,12 +52,14 @@ def retrieve(
     search_clause = True
     search_research = True
     search_table = True
+    search_image = True
 
     if document_types:
         search_vector = any(dt in document_types for dt in ["policy", "entity", "financial"])
         search_clause = "legal" in document_types
         search_research = "research" in document_types
         search_table = "financial" in document_types
+        search_image = any(dt in document_types for dt in ["policy", "financial", "research"])
 
     results: list = []
     with get_db() as conn:
@@ -66,6 +71,8 @@ def retrieve(
             results.extend(_query_document_store(conn, query_embedding, document_types, document_id, top_k_per_store))
         if search_table:
             results.extend(_query_table_store(conn, query_embedding, document_types, document_id, top_k_per_store))
+        if search_image:
+            results.extend(_query_image_store(conn, query_embedding, document_types, document_id, top_k_per_store))
 
     results.sort(key=lambda c: c.distance)
     return results
@@ -231,3 +238,44 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
         )
         for r in rows
     ]
+
+
+def _rows_to_image_chunks(rows: list) -> list:
+    out = []
+    for r in rows:
+        caption = r[2] or ""
+        ocr = r[3] or ""
+        out.append(RetrievedChunk(
+            chunk_id=r[0], document_id=r[1],
+            text=(caption + ("\n" + ocr if ocr else "")).strip() or "(image)",
+            caption=caption or None, ocr_text=ocr or None,
+            page_number=r[4], image_storage_path=r[5],
+            distance=float(r[6]),
+            document_filename=r[7], document_type=r[8],
+            store_type="image",
+        ))
+    return out
+
+
+def _query_image_store(conn, embedding: np.ndarray, document_types, document_id, top_k: int) -> list:
+    type_sql, type_params = _type_filter(document_types)
+    doc_sql, doc_params = _doc_filter(document_id, "img")
+    emb = _emb_str(embedding)
+    sql = f"""
+        SELECT
+            img.id::text, img.document_id::text, img.caption, img.ocr_text,
+            img.page_number, img.storage_path,
+            (img.embedding <=> %s::vector) AS distance,
+            dr.original_filename, dr.document_type
+        FROM manthan_rag_working.image_store img
+        JOIN manthan_rag_working.document_registry dr ON dr.id = img.document_id
+        WHERE dr.status = 'completed' AND img.embedding IS NOT NULL
+        {type_sql} {doc_sql}
+        ORDER BY img.embedding <=> %s::vector
+        LIMIT %s
+    """
+    params = [emb] + type_params + doc_params + [emb, top_k]
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+    return _rows_to_image_chunks(rows)

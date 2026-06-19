@@ -5,7 +5,9 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from app.config import settings
 from app.services import retriever_service, reranker_service, synthesis_service
+from app.services.supabase_storage import create_signed_url
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -34,6 +36,35 @@ class CitationItem(BaseModel):
     chunk_type: Optional[str] = None
     source_doi: Optional[str] = None
     table_markdown: Optional[str] = None
+    image_url: Optional[str] = None
+    caption: Optional[str] = None
+    ocr_text: Optional[str] = None
+
+
+def _citation_from_chunk(c, bucket: str) -> "CitationItem":
+    image_url = None
+    if getattr(c, "image_storage_path", None):
+        try:
+            image_url = create_signed_url(bucket, c.image_storage_path)
+        except Exception as exc:
+            logger.warning("Signed URL mint failed for %s: %s", c.image_storage_path, exc)
+    return CitationItem(
+        document_id=c.document_id,
+        filename=c.document_filename,
+        chunk_text=c.text,
+        store_type=c.store_type,
+        relevance_score=round(c.relevance_score, 4),
+        page_number=c.page_number,
+        section_title=c.section_title,
+        clause_type=c.clause_type,
+        risk_level=c.risk_level,
+        chunk_type=c.chunk_type,
+        source_doi=c.source_doi,
+        table_markdown=c.table_markdown,
+        image_url=image_url,
+        caption=getattr(c, "caption", None),
+        ocr_text=getattr(c, "ocr_text", None),
+    )
 
 
 class QueryResponse(BaseModel):
@@ -115,23 +146,8 @@ def query_documents(req: QueryRequest):
             "notes": str(e),
         }
 
-    citations = [
-        CitationItem(
-            document_id=c.document_id,
-            filename=c.document_filename,
-            chunk_text=c.text,
-            store_type=c.store_type,
-            relevance_score=round(c.relevance_score, 4),
-            page_number=c.page_number,
-            section_title=c.section_title,
-            clause_type=c.clause_type,
-            risk_level=c.risk_level,
-            chunk_type=c.chunk_type,
-            source_doi=c.source_doi,
-            table_markdown=c.table_markdown,
-        )
-        for c in final_chunks
-    ]
+    bucket = settings.SUPABASE_STORAGE_BUCKET
+    citations = [_citation_from_chunk(c, bucket) for c in final_chunks]
 
     return QueryResponse(
         answer=synthesis["answer"],

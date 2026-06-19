@@ -25,3 +25,13 @@ def download_file(bucket: str, path: str) -> bytes:
     data = _client().storage.from_(bucket).download(path)
     logger.info("Downloaded from storage: %s/%s (%d bytes)", bucket, path, len(data))
     return data
+
+
+def create_signed_url(bucket: str, path: str, expires_in: int = 3600) -> str:
+    """Mint a time-limited signed URL for a private-bucket object."""
+    resp = _client().storage.from_(bucket).create_signed_url(path, expires_in)
+    if isinstance(resp, dict):
+        for key in ("signedURL", "signedUrl", "signed_url", "url"):
+            if resp.get(key):
+                return resp[key]
+    raise RuntimeError(f"Unexpected signed-url response for {bucket}/{path}: {resp!r}")
