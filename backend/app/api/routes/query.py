@@ -39,6 +39,8 @@ class CitationItem(BaseModel):
     image_url: Optional[str] = None
     caption: Optional[str] = None
     ocr_text: Optional[str] = None
+    pdf_url: Optional[str] = None
+    bbox: Optional[dict] = None
 
 
 RERANK_PER_STORE_CAP = 8
@@ -64,6 +66,18 @@ def _citation_from_chunk(c, bucket: str) -> "CitationItem":
             image_url = create_signed_url(bucket, c.image_storage_path)
         except Exception as exc:
             logger.warning("Signed URL mint failed for %s: %s", c.image_storage_path, exc)
+
+    pdf_url = None
+    pdf_path = getattr(c, "pdf_storage_path", None)
+    if pdf_path:
+        pdf_bucket = getattr(c, "pdf_bucket", None) or bucket
+        try:
+            pdf_url = create_signed_url(pdf_bucket, pdf_path)
+            if c.page_number:
+                pdf_url = f"{pdf_url}#page={c.page_number}"
+        except Exception as exc:
+            logger.warning("PDF signed URL mint failed for %s: %s", pdf_path, exc)
+
     return CitationItem(
         document_id=c.document_id,
         filename=c.document_filename,
@@ -80,6 +94,8 @@ def _citation_from_chunk(c, bucket: str) -> "CitationItem":
         image_url=image_url,
         caption=getattr(c, "caption", None),
         ocr_text=getattr(c, "ocr_text", None),
+        pdf_url=pdf_url,
+        bbox=getattr(c, "bbox", None),
     )
 
 

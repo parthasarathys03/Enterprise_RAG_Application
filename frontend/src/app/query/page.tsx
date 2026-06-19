@@ -63,15 +63,21 @@ const SUGGESTED = [
 
 // ── Helper — group citations by filename, collect sorted page numbers ──────────
 
-function groupSources(citations: CitationItem[]): { filename: string; pages: number[] }[] {
-  const map = new Map<string, Set<number>>();
+function groupSources(
+  citations: CitationItem[]
+): { filename: string; pages: number[]; pdfUrl: string | null }[] {
+  const pages = new Map<string, Set<number>>();
+  const urls = new Map<string, string>();
   citations.forEach((c) => {
-    if (!map.has(c.filename)) map.set(c.filename, new Set());
-    if (c.page_number != null) map.get(c.filename)!.add(c.page_number);
+    if (!pages.has(c.filename)) pages.set(c.filename, new Set());
+    if (c.page_number != null) pages.get(c.filename)!.add(c.page_number);
+    // first citation with a signed PDF url wins (page anchor already baked in)
+    if (c.pdf_url && !urls.has(c.filename)) urls.set(c.filename, c.pdf_url);
   });
-  return Array.from(map.entries()).map(([filename, pages]) => ({
+  return Array.from(pages.entries()).map(([filename, pageSet]) => ({
     filename,
-    pages: Array.from(pages).sort((a, b) => a - b),
+    pages: Array.from(pageSet).sort((a, b) => a - b),
+    pdfUrl: urls.get(filename) ?? null,
   }));
 }
 
@@ -321,19 +327,37 @@ export default function QueryPage() {
                     {msg.citations.length > 0 && (
                       <div className="flex items-start gap-1.5 flex-wrap">
                         <FileText className="h-3 w-3 text-gray-400 dark:text-gray-500 flex-shrink-0 mt-0.5" />
-                        {groupSources(msg.citations).map(({ filename, pages }) => (
-                          <span
-                            key={filename}
-                            className="bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 rounded px-2 py-0.5 font-medium"
-                          >
-                            {filename}
-                            {pages.length > 0 && (
-                              <span className="text-gray-400 dark:text-gray-500 font-normal">
-                                {" · "}p.{pages.join(", ")}
-                              </span>
-                            )}
-                          </span>
-                        ))}
+                        {groupSources(msg.citations).map(({ filename, pages, pdfUrl }) => {
+                          const label = (
+                            <>
+                              {filename}
+                              {pages.length > 0 && (
+                                <span className="text-gray-400 dark:text-gray-500 font-normal">
+                                  {" · "}p.{pages.join(", ")}
+                                </span>
+                              )}
+                            </>
+                          );
+                          return pdfUrl ? (
+                            <a
+                              key={filename}
+                              href={pdfUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title="Open source PDF at the cited page"
+                              className="bg-gray-100 dark:bg-gray-800 text-blue-700 dark:text-blue-400 hover:underline rounded px-2 py-0.5 font-medium"
+                            >
+                              {label} ↗
+                            </a>
+                          ) : (
+                            <span
+                              key={filename}
+                              className="bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 rounded px-2 py-0.5 font-medium"
+                            >
+                              {label}
+                            </span>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
