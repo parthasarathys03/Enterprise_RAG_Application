@@ -11,6 +11,16 @@ class BoundingBox:
 
 
 @dataclass
+class ExtractedImage:
+    image_index: int
+    page_number: int
+    bbox: Optional[BoundingBox]
+    png_bytes: bytes
+    width: int = 0
+    height: int = 0
+
+
+@dataclass
 class TextBlock:
     text: str
     page_number: int
@@ -31,6 +41,7 @@ class ExtractedTable:
     bbox: Optional[BoundingBox] = None
     raw_text: str = ""
     markdown_text: str = ""
+    image_png_bytes: Optional[bytes] = None
 
 
 @dataclass
@@ -47,6 +58,7 @@ class ParsedDocument:
     language_detected: str = "en"
     metadata: dict = field(default_factory=dict)
     image_page_numbers: list[int] = field(default_factory=list)  # pages with embedded images
+    images: list["ExtractedImage"] = field(default_factory=list)
     # metadata may contain: title, author, creation_date, subject
 
 
