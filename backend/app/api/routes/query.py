@@ -41,6 +41,22 @@ class CitationItem(BaseModel):
     ocr_text: Optional[str] = None
 
 
+RERANK_PER_STORE_CAP = 8
+
+
+def _rank_chunks(query: str, retrieved: list, top_k: int, use_reranker: bool):
+    """Build a balanced per-store pool, then rank it. Cross-encoder reranks the
+    whole pool (fair cross-store fusion); RRF is used when the reranker is off or
+    errors. Returns (final_chunks, pool_size)."""
+    pool = retriever_service.balanced_pool(retrieved, per_store_cap=RERANK_PER_STORE_CAP)
+    if use_reranker:
+        try:
+            return reranker_service.rerank(query, pool, top_k=top_k), len(pool)
+        except Exception as e:
+            logger.warning("Reranker error, falling back to RRF: %s", e)
+    return retriever_service.rrf_merge(pool)[:top_k], len(pool)
+
+
 def _citation_from_chunk(c, bucket: str) -> "CitationItem":
     image_url = None
     if getattr(c, "image_storage_path", None):
@@ -114,21 +130,10 @@ def query_documents(req: QueryRequest):
             processing_time_seconds=round(time.time() - start, 2),
         )
 
-    # Re-rank or just score by distance
-    if req.use_reranker and len(retrieved) > req.top_k:
-        try:
-            _t = time.time()
-            final_chunks = reranker_service.rerank(req.query, retrieved, top_k=req.top_k)
-            logger.info("STAGE rerank: %.2fs", time.time() - _t)
-        except Exception as e:
-            logger.warning("Reranker error, falling back to distance order: %s", e)
-            for c in retrieved:
-                c.relevance_score = max(0.0, 1.0 - c.distance)
-            final_chunks = retrieved[: req.top_k]
-    else:
-        for c in retrieved:
-            c.relevance_score = max(0.0, 1.0 - c.distance)
-        final_chunks = retrieved[: req.top_k]
+    # Balanced per-store pool → cross-encoder rerank (or RRF fallback)
+    _t = time.time()
+    final_chunks, pool_size = _rank_chunks(req.query, retrieved, req.top_k, req.use_reranker)
+    logger.info("STAGE rank: %.2fs (pool=%d)", time.time() - _t, pool_size)
 
     stores_searched = list({c.store_type for c in retrieved})
 
@@ -155,6 +160,7 @@ def query_documents(req: QueryRequest):
         citations=citations,
         retrieval_stats={
             "total_retrieved": total_retrieved,
+            "pool_size": pool_size,
             "after_reranking": len(final_chunks),
             "stores_searched": stores_searched,
         },
