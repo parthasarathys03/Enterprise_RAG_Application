@@ -198,7 +198,14 @@ def _store_clauses(
             clause.clause_title,
             clause.clause_text,
             len(clause.clause_text.split()),
-            "general",               # clause_type — Gemma enrichment happens in Phase 2
+            clause.clause_type,
+            clause.risk_level,
+            clause.risk_rationale,
+            clause.obligor,
+            clause.obligee,
+            clause.parties_mentioned or [],
+            json.dumps(clause.key_dates) if clause.key_dates else None,
+            json.dumps(clause.monetary_values) if clause.monetary_values else None,
             clause.page_number,
             clause.page_numbers,
             clause.section_path,
@@ -213,13 +220,23 @@ def _store_clauses(
             INSERT INTO manthan_rag_working.clause_store
                 (document_id, clause_index, clause_number, clause_title,
                  clause_text, clause_word_count, clause_type,
+                 risk_level, risk_rationale,
+                 obligor, obligee, parties_mentioned,
+                 key_dates, monetary_values,
                  page_number, page_numbers, section_path,
                  embedding, clause_metadata)
             VALUES %s
             """,
             rows,
-            template="(%s, %s, %s, %s, %s, %s, %s, %s, %s::int[], %s::text[], %s::vector, %s::jsonb)",
-            page_size=500,
+            template=(
+                "(%s, %s, %s, %s, %s, %s, %s,"
+                " %s, %s,"
+                " %s, %s, %s::text[],"
+                " %s::jsonb, %s::jsonb,"
+                " %s, %s::int[], %s::text[],"
+                " %s::vector, %s::jsonb)"
+            ),
+            page_size=200,
         )
     logger.info("Stored %d clauses for document %s", len(rows), document_id)
 

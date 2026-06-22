@@ -134,11 +134,32 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         job_repo.update_job(job_id, "chunking", progress=0)
         t0 = time.monotonic()
 
-        from app.services.chunker import chunk_document, extract_legal_clauses
+        from app.services.chunker import chunk_document
         chunks = chunk_document(parsed_doc, router_result.document_type)
         legal_clauses = None
         if router_result.document_type == "legal":
-            legal_clauses = extract_legal_clauses(parsed_doc)
+            # Gemma-first: extracts clause boundaries AND all metadata in one pass.
+            # Falls back to regex internally when Gemma is unavailable or too many
+            # segments fail. Regex fallback produces structural-only clauses →
+            # we run enrich_clauses_batch() after to fill the metadata columns.
+            from app.services.gemma_clause_extractor import extract_clauses_gemma
+            job_repo.update_job(job_id, "chunking", progress=30)
+            legal_clauses, _extraction_meta = extract_clauses_gemma(parsed_doc)
+            logger.info(
+                "[%s] Clause extraction: %d clauses, source=%s%s",
+                document_id, len(legal_clauses), _extraction_meta.source,
+                f" (fallback: {_extraction_meta.fallback_reason})"
+                if _extraction_meta.fallback_reason else "",
+            )
+            if _extraction_meta.source == "regex" and legal_clauses:
+                # Regex gave us boundaries only — enrich metadata separately.
+                try:
+                    from app.services.clause_enrichment_service import enrich_clauses_batch
+                    job_repo.update_job(job_id, "chunking", progress=70)
+                    legal_clauses = enrich_clauses_batch(legal_clauses)
+                    logger.info("[%s] Enriched %d regex clauses", document_id, len(legal_clauses))
+                except Exception as _enr_exc:
+                    logger.warning("[%s] Clause enrichment failed (non-fatal): %s", document_id, _enr_exc)
 
         stage_times["chunking"] = time.monotonic() - t0
         total_units = len(legal_clauses or chunks)

@@ -106,3 +106,12 @@ class LegalClause:
     page_numbers: list[int]
     section_path: list[str]
     clause_metadata: dict = field(default_factory=dict)
+    # Phase 2 enrichment — populated by clause_enrichment_service after extraction
+    clause_type: str = "general"
+    risk_level: Optional[str] = None
+    risk_rationale: Optional[str] = None
+    obligor: Optional[str] = None
+    obligee: Optional[str] = None
+    parties_mentioned: list = field(default_factory=list)
+    key_dates: dict = field(default_factory=dict)
+    monetary_values: list = field(default_factory=list)
