@@ -23,10 +23,14 @@ logger = logging.getLogger(__name__)
 
 
 def _clear_existing_chunks(document_id: str) -> None:
-    """Delete all stored data for this document before re-inserting on reprocess."""
+    """Delete all stored text/table data for this document before re-inserting on
+    reprocess. image_store is intentionally excluded: images are written in a
+    separate, earlier pipeline stage (1b) and own their own idempotency via
+    store_images(); clearing image_store here would wipe the images that stage
+    already inserted for this same document during this run."""
     with get_db() as conn:
         with conn.cursor() as cur:
-            for table in ("vector_store", "table_store", "clause_store", "document_store", "image_store"):
+            for table in ("vector_store", "table_store", "clause_store", "document_store"):
                 cur.execute(
                     f"DELETE FROM manthan_rag_working.{table} WHERE document_id = %s",
                     (document_id,),
@@ -280,10 +284,21 @@ def _image_rows(document_id: str, records: list[dict], embeddings) -> list[tuple
     return rows
 
 
+def _clear_existing_images(document_id: str) -> None:
+    """Delete prior image_store rows for this document so re-ingest stays idempotent."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM manthan_rag_working.image_store WHERE document_id = %s",
+                (document_id,),
+            )
+
+
 def store_images(document_id: str, records: list[dict], embeddings) -> None:
     if not records:
         return
     from app.db.repositories.image_store import insert_images
+    _clear_existing_images(document_id)
     n = insert_images(_image_rows(document_id, records, embeddings))
     logger.info("Stored %d images for document %s", n, document_id)
 
