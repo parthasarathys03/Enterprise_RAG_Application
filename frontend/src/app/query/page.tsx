@@ -91,6 +91,17 @@ export default function QueryPage() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
+  // On mount the browser may restore a previously-typed value into the
+  // textarea (form restoration on reload/back-nav) WITHOUT firing onChange,
+  // leaving React state empty — which disables the send button even though
+  // text is visible. Adopt any restored value into state so the UI matches.
+  useEffect(() => {
+    const restored = textareaRef.current?.value;
+    if (restored && !input) setInput(restored);
+    // run once on mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
@@ -151,15 +162,19 @@ export default function QueryPage() {
     mutate(q);
   };
 
+  // Prefer the live textarea value over state — covers the case where the
+  // browser restored text that state hasn't adopted yet.
+  const currentText = () => textareaRef.current?.value || input;
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    send(input);
+    send(currentText());
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      send(input);
+      send(currentText());
     }
   };
 
