@@ -5,14 +5,13 @@ import { apiClient } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
 
 export function Header() {
-  const { data: health } = useQuery({
+  const { data: health, isError } = useQuery({
     queryKey: ["health"],
     queryFn: apiClient.getHealth,
     refetchInterval: 30_000,
-    retry: false,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 8000),
   });
-
-  const systemOk = health?.status === "ok";
 
   return (
     <header className="h-14 bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-800 flex items-center justify-between px-6 flex-shrink-0">
@@ -28,6 +27,8 @@ export function Header() {
             <StatusDot label="Redis" status={health.redis} />
             <StatusDot label="Gemma" status={health.gemma_endpoint} />
           </>
+        ) : isError ? (
+          <span className="text-red-500">System offline</span>
         ) : (
           <span className="text-gray-400 dark:text-gray-500">Checking system status…</span>
         )}
