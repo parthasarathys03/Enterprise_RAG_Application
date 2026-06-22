@@ -39,6 +39,14 @@ class Settings(BaseSettings):
     CELERY_BROKER_URL: str = "redis://localhost:6379/0"
     CELERY_RESULT_BACKEND: str = "redis://localhost:6379/1"
 
+    # ── Neo4j (multi-PDF graph) ───────────────────────────────
+    # Disabled by default — graph features no-op until opted in, so nothing
+    # breaks when Neo4j isn't running.
+    NEO4J_ENABLED: bool = False
+    NEO4J_URI: str = "bolt://localhost:7687"
+    NEO4J_USER: str = "neo4j"
+    NEO4J_PASSWORD: str = ""
+
     # ── App ───────────────────────────────────────────────────
     APP_ENV: str = "development"
     LOG_LEVEL: str = "INFO"

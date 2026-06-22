@@ -236,6 +236,36 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         )
         doc_repo.update_status(document_id, "storing", stored_at=True)
 
+        # ── Stage 6: GRAPH (multi-PDF connections, best-effort) ──
+        # Extract entities and link this doc into the Neo4j graph. Entirely
+        # non-fatal: a down/disabled Neo4j logs and continues — chunks are
+        # already stored, so retrieval still works exactly as Phase 3.
+        job_repo.update_job(job_id, "graph", progress=0)
+        t0 = time.monotonic()
+        try:
+            from pathlib import Path as _Path
+            from app.services import graph_service
+            if graph_service.is_available():
+                graph_filename = (
+                    router_result.doc_title
+                    or parsed_doc.metadata.get("title")
+                    or _Path(storage_path).name
+                )
+                doc_meta, entities = _build_graph_inputs(
+                    parsed_doc, document_id, graph_filename, router_result.document_type,
+                )
+                graph_service.upsert_document(**doc_meta)
+                graph_service.upsert_entities(document_id, entities)
+                logger.info("[%s] Graph: linked %d entities", document_id, len(entities))
+            else:
+                logger.info("[%s] Graph stage skipped (neo4j unavailable)", document_id)
+        except Exception as graph_exc:
+            logger.warning("[%s] Graph stage failed (non-fatal): %s", document_id, graph_exc)
+        job_repo.update_job(
+            job_id, "graph", progress=100,
+            stage_timing=("graph", time.monotonic() - t0),
+        )
+
         # ── DONE ──────────────────────────────────────────────
         job_repo.update_job(job_id, "done", progress=100)
         doc_repo.update_status(document_id, "completed", completed_at=True)
@@ -281,6 +311,18 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
             raise self.retry(exc=exc)
 
         raise
+
+
+def _build_graph_inputs(parsed_doc, document_id: str, filename: str, doc_type: str) -> tuple[dict, list]:
+    """Pure helper: assemble the Document metadata + extracted entities for the
+    multi-PDF graph. Entities come from the document's raw text (capped) via
+    entity_service. Does not touch Neo4j — returns inputs for graph_service."""
+    from app.services import entity_service
+
+    doc_meta = {"doc_id": document_id, "filename": filename or "", "doc_type": doc_type or ""}
+    raw_text = (getattr(parsed_doc, "raw_text", "") or "")[:20000]
+    entities = entity_service.extract_entities(raw_text) if raw_text.strip() else []
+    return doc_meta, entities
 
 
 def _build_image_records(parsed_doc, document_id: str, bucket: str) -> tuple[list, list]:

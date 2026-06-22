@@ -23,6 +23,19 @@ def _check_redis() -> str:
         return "unreachable"
 
 
+def _check_neo4j() -> str:
+    """'disabled' when graph opted out, 'ok' when reachable, else 'unreachable'.
+    Never raises — the graph is best-effort and must not break health."""
+    if not settings.NEO4J_ENABLED:
+        return "disabled"
+    try:
+        from app.services import graph_service
+        return "ok" if graph_service.is_available() else "unreachable"
+    except Exception as exc:
+        logger.warning("Neo4j health check failed: %s", exc)
+        return "unreachable"
+
+
 def _check_gemma() -> str:
     if not settings.GEMMA4_BASE_URL:
         return "not_configured"
@@ -42,7 +55,9 @@ def health_check():
     db_status = "ok" if check_db_health() else "unreachable"
     redis_status = _check_redis()
     gemma_status = _check_gemma()
+    neo4j_status = _check_neo4j()
 
+    # neo4j is best-effort (degradation-safe) so it never drags overall health down.
     overall = (
         "ok"
         if db_status == "ok" and redis_status == "ok"
@@ -55,5 +70,6 @@ def health_check():
         database=db_status,
         redis=redis_status,
         gemma_endpoint=gemma_status,
+        neo4j=neo4j_status,
         timestamp=datetime.now(timezone.utc),
     )

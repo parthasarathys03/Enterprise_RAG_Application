@@ -155,4 +155,5 @@ class HealthResponse(BaseModel):
     database: str
     redis: str
     gemma_endpoint: str
+    neo4j: str = "disabled"
     timestamp: datetime

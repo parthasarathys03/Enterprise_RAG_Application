@@ -131,6 +131,22 @@ def query_documents(req: QueryRequest):
         logger.exception("Retrieval failed")
         raise HTTPException(status_code=500, detail=f"Retrieval failed: {e}")
 
+    # Multi-PDF graph expansion (best-effort, no-op when Neo4j down). Skip when the
+    # caller pinned a single document — expanding to other docs would be wrong then.
+    graph_expanded = 0
+    if retrieved and not req.document_id:
+        try:
+            _t = time.time()
+            extra = retriever_service.graph_expanded_chunks(
+                req.query, retrieved, document_types=req.document_types,
+            )
+            if extra:
+                retrieved.extend(extra)
+                graph_expanded = len(extra)
+                logger.info("STAGE graph-expand: %.2fs (+%d chunks)", time.time() - _t, graph_expanded)
+        except Exception as e:
+            logger.warning("Graph expansion skipped: %s", e)
+
     total_retrieved = len(retrieved)
 
     if not retrieved:
@@ -179,6 +195,7 @@ def query_documents(req: QueryRequest):
             "pool_size": pool_size,
             "after_reranking": len(final_chunks),
             "stores_searched": stores_searched,
+            "graph_expanded": graph_expanded,
         },
         query=req.query,
         processing_time_seconds=round(time.time() - start, 2),

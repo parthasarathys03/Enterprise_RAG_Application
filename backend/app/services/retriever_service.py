@@ -132,6 +132,63 @@ def rrf_merge(results: list, k: int = 60) -> list:
     return sorted(results, key=lambda c: c.relevance_score, reverse=True)
 
 
+def graph_expanded_chunks(
+    query: str,
+    primary_results: list,
+    document_types: Optional[list] = None,
+    max_related_docs: int = 5,
+    per_doc_top_k: int = 5,
+) -> list:
+    """Expand retrieval to documents CONNECTED via the multi-PDF entity graph.
+
+    Extract the query's entities → ask the graph for documents that mention them →
+    pull those documents' top chunks (that aren't already in `primary_results`).
+    Returns the extra chunks for merging into the rerank pool.
+
+    Degradation-safe: returns [] when Neo4j is disabled/unreachable, the query has
+    no entities, or anything errors — the caller then behaves exactly as Phase 3.
+    """
+    from app.services import graph_service
+
+    if not graph_service.is_available():
+        return []
+    try:
+        from app.services.entity_service import extract_entities
+
+        entity_names = [e["name"] for e in extract_entities(query, max_entities=10)]
+        if not entity_names:
+            return []
+
+        present_docs = {c.document_id for c in primary_results}
+        related = [
+            d for d in graph_service.related_documents(entity_names, limit=max_related_docs)
+            if d not in present_docs
+        ]
+        if not related:
+            return []
+
+        seen_chunk_ids = {c.chunk_id for c in primary_results}
+        extra: list = []
+        for doc_id in related:
+            # use_intent=False: we already know which doc to pull from.
+            doc_chunks = retrieve(
+                query,
+                document_types=document_types,
+                document_id=doc_id,
+                top_k_per_store=per_doc_top_k,
+                use_intent=False,
+            )
+            for c in doc_chunks:
+                if c.chunk_id not in seen_chunk_ids:
+                    seen_chunk_ids.add(c.chunk_id)
+                    extra.append(c)
+        logger.info("graph expansion: %d related docs → %d extra chunks", len(related), len(extra))
+        return extra
+    except Exception as exc:
+        logger.warning("graph expansion failed (non-fatal): %s", exc)
+        return []
+
+
 def _emb_str(embedding: np.ndarray) -> str:
     return "[" + ",".join(str(x) for x in embedding.tolist()) + "]"
 
