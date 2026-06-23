@@ -37,6 +37,12 @@ backend/docling_models/
 backend/uploads/
 backend/temp/
 
+# Local run logs (from run.bat / dev startup)
+*.log
+api.log
+worker.log
+frontend.log
+
 # Graphify (generated — teammates run: graphify extract backend/app --no-cluster)
 graphify-out/
 
