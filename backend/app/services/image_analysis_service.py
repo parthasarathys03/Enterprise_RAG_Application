@@ -5,10 +5,27 @@ via the Gemma 4 vision API. Used by the ingestion images stage.
 import base64
 import json
 import logging
+import re
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_first_json_object(text: str) -> dict:
+    """Parse the first JSON object out of an LLM reply, tolerating markdown
+    fences and any prose/extra data after the closing brace. Gemma frequently
+    appends a second line of commentary which makes a plain json.loads() raise
+    'Extra data: line 2 column 1' — raw_decode() reads just the first value."""
+    cleaned = re.sub(r"```(?:json)?", "", text or "").strip().strip("`").strip()
+    start = cleaned.find("{")
+    if start == -1:
+        return {}
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(cleaned[start:])
+        return obj if isinstance(obj, dict) else {}
+    except json.JSONDecodeError:
+        return {}
 
 
 def describe_image(png_bytes: bytes) -> dict:
@@ -52,10 +69,14 @@ def describe_image(png_bytes: bytes) -> dict:
             resp = client.post(f"{base}/chat/completions", json=payload, headers=headers)
             resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"].strip()
-        if content.startswith("```"):
-            content = content.split("```")[1].lstrip("json").strip()
-        data = json.loads(content)
-        return {"caption": str(data.get("caption", "")), "ocr_text": str(data.get("ocr_text", ""))}
+        data = _extract_first_json_object(content)
+        caption = str(data.get("caption", "")).strip()
+        ocr_text = str(data.get("ocr_text", "")).strip()
+        if not caption and not ocr_text:
+            # JSON missing/unparseable but we still got text back — keep it as the
+            # caption rather than dropping the vision result entirely.
+            caption = content[:1000]
+        return {"caption": caption, "ocr_text": ocr_text}
     except Exception as exc:
         logger.warning("describe_image failed: %s", exc)
         return empty

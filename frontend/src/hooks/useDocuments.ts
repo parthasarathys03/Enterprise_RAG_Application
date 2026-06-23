@@ -2,6 +2,7 @@
 
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiClient } from "@/lib/api-client";
+import type { ChunkStore } from "@/lib/types";
 
 export function useDocuments(params?: {
   page?: number;
@@ -47,6 +48,26 @@ export function usePageStats(id: string | null) {
     queryKey: ["page-stats", id],
     queryFn: () => apiClient.getPageStats(id!),
     enabled: !!id,
+  });
+}
+
+export function useDocumentImages(id: string | null) {
+  return useQuery({
+    queryKey: ["document-images", id],
+    queryFn: () => apiClient.getDocumentImages(id!),
+    enabled: !!id,
+  });
+}
+
+export function useDocumentChunks(
+  id: string | null,
+  store: ChunkStore = "vector",
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: ["document-chunks", id, store],
+    queryFn: () => apiClient.getDocumentChunks(id!, store),
+    enabled: !!id && enabled,
   });
 }
 

@@ -20,6 +20,12 @@ celery_app.conf.update(
     task_acks_late=True,
     worker_prefetch_multiplier=1,
     broker_connection_retry_on_startup=True,
+    # Route the ingestion task to a dedicated queue AND make that queue the
+    # worker default. Without task_default_queue the bare `celery ... worker`
+    # command (per CLAUDE.md) listens only on "celery" while tasks land in
+    # "ingestion" — so every upload hangs in Queued forever. Setting the
+    # default here means `celery ... worker` (no -Q flag) consumes ingestion.
+    task_default_queue="ingestion",
     task_routes={
         "app.services.ingestion_orchestrator.ingest_document": {"queue": "ingestion"},
     },

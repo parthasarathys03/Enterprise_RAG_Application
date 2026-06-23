@@ -1,6 +1,6 @@
 export type DocumentType = "policy" | "financial" | "legal" | "entity" | "research";
 export type DocumentStatus = "uploaded" | "parsing" | "routing" | "chunking" | "embedding" | "storing" | "completed" | "failed";
-export type PipelineStage = "queued" | "parsing" | "routing" | "chunking" | "embedding" | "storing" | "done" | "error";
+export type PipelineStage = "queued" | "parsing" | "images" | "routing" | "chunking" | "embedding" | "storing" | "graph" | "done" | "error";
 
 export interface DocumentSummary {
   id: string;
@@ -49,6 +49,7 @@ export interface JobStatus {
   total_chunks: number | null;
   processed_chunks: number;
   stage_timings: Record<string, number>;
+  stage_detail: StageDetail;
   error_message: string | null;
   queued_at: string | null;
   started_at: string | null;
@@ -144,6 +145,7 @@ export interface PipelineDocumentDetail {
   current_stage: PipelineStage | null;
   stage_progress: number;
   stage_timings: Record<string, number>;
+  stage_detail: StageDetail;
   queued_at: string | null;
   started_at: string | null;
   completed_at: string | null;
@@ -152,6 +154,52 @@ export interface PipelineDocumentDetail {
 
 export interface PipelineDetail extends PipelineRunSummary {
   documents: PipelineDocumentDetail[];
+}
+
+// Granular per-stage detail (live). parsing.pages is the per-page workload map.
+export interface StageDetailPage {
+  page: number;
+  images: number;
+  blocks?: number;
+  tables?: number;
+  chars?: number;
+  est_words?: number;
+  done?: boolean;
+  failed?: boolean;
+}
+export interface StageDetail {
+  parsing?: {
+    pages: StageDetailPage[];
+    total_pages: number;
+    pages_done?: number;
+    phase?: "prescan" | "parsing" | "done";
+  };
+  [key: string]: unknown;
+}
+
+// ── Per-document drill-in: images + store chunks ────────────────────────────
+export interface DocumentImage {
+  image_index: number;
+  page_number: number | null;
+  bbox: { x1: number; y1: number; x2: number; y2: number } | null;
+  width: number | null;
+  height: number | null;
+  caption: string;
+  ocr_text: string;
+  image_url: string | null;
+}
+export interface DocumentImagesResponse {
+  items: DocumentImage[];
+  total: number;
+}
+
+export type ChunkStore = "vector" | "table" | "clause" | "research";
+export interface ChunksResponse {
+  items: Record<string, unknown>[];
+  total: number;
+  page: number;
+  pages: number;
+  store: ChunkStore;
 }
 
 export interface HealthResponse {
@@ -186,7 +234,7 @@ export const DOC_TYPE_COLORS: Record<DocumentType, string> = {
 };
 
 export const PIPELINE_STAGES: PipelineStage[] = [
-  "queued", "parsing", "routing", "chunking", "embedding", "storing", "done",
+  "queued", "parsing", "images", "routing", "chunking", "embedding", "storing", "graph", "done",
 ];
 
 export interface PageStats {
@@ -200,6 +248,7 @@ export interface PageStats {
     chunks: number;
     tables: number;
     clauses: number;
+    images: number;
     est_words: number;
   }[];
 }

@@ -366,7 +366,8 @@ def get_job_status(job_id: str):
                 """
                 SELECT id, document_id, current_stage, stage_progress,
                        total_chunks, processed_chunks, stage_timings,
-                       error_message, queued_at, started_at, completed_at, duration_seconds
+                       error_message, queued_at, started_at, completed_at, duration_seconds,
+                       stage_detail
                 FROM manthan_rag_working.ingestion_jobs
                 WHERE id = %s
                 """,
@@ -390,4 +391,5 @@ def get_job_status(job_id: str):
         started_at=row[9],
         completed_at=row[10],
         duration_seconds=row[11],
+        stage_detail=row[12] or {},
     )

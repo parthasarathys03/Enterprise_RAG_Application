@@ -29,6 +29,12 @@ def update_job(job_id: str, stage: str, progress: int = 0, **kwargs) -> None:
         )
         params.append(json.dumps({stage_name: round(duration, 3)}))
 
+    if "stage_detail" in kwargs:
+        # Merge granular per-stage detail (e.g. parsing per-page workload map)
+        # under a top-level key so the frontend can show live, accurate detail.
+        sets.append("stage_detail = COALESCE(stage_detail, '{}'::jsonb) || %s::jsonb")
+        params.append(json.dumps(kwargs["stage_detail"]))
+
     if stage == "done":
         sets.append("completed_at = NOW()")
         sets.append(

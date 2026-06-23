@@ -1,0 +1,218 @@
+"use client";
+
+import { useState } from "react";
+import {
+  Image,
+  ImageOff,
+  ScanText,
+  ChevronDown,
+  Loader2,
+} from "lucide-react";
+import { cn } from "@/lib/utils";
+import { useDocumentImages } from "@/hooks/useDocuments";
+import type { PipelineDocumentDetail } from "@/lib/types";
+import type { DocumentImage } from "@/lib/types";
+
+// ── ImageThumb ──────────────────────────────────────────────────────────────
+
+interface ImageThumbProps {
+  src: string | null;
+  alt: string;
+}
+
+function ImageThumb({ src, alt }: ImageThumbProps) {
+  const [errored, setErrored] = useState(false);
+
+  if (!src || errored) {
+    return (
+      <div className="w-full h-40 flex flex-col items-center justify-center gap-1 bg-gray-50 dark:bg-gray-800 rounded-t-lg">
+        <ImageOff className="h-6 w-6 text-gray-300 dark:text-gray-600" />
+        <span className="text-[10px] text-gray-400 dark:text-gray-500">
+          preview unavailable
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading="lazy"
+      onError={() => setErrored(true)}
+      className="w-full h-40 object-contain bg-gray-50 dark:bg-gray-800 rounded-t-lg"
+    />
+  );
+}
+
+// ── CaptionBlock ────────────────────────────────────────────────────────────
+
+interface CaptionBlockProps {
+  caption: string;
+}
+
+function CaptionBlock({ caption }: CaptionBlockProps) {
+  const [expanded, setExpanded] = useState(false);
+  const isLong = caption.length > 160;
+
+  return (
+    <div>
+      <p
+        className={cn(
+          "text-xs text-gray-600 dark:text-gray-300 leading-relaxed",
+          !expanded && isLong && "line-clamp-3"
+        )}
+      >
+        {caption}
+      </p>
+      {isLong && (
+        <button
+          onClick={() => setExpanded((v) => !v)}
+          className="mt-0.5 text-[10px] text-blue-500 hover:text-blue-600 dark:text-blue-400"
+        >
+          {expanded ? "Show less" : "Show more"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+// ── OcrBlock ────────────────────────────────────────────────────────────────
+
+interface OcrBlockProps {
+  text: string;
+}
+
+function OcrBlock({ text }: OcrBlockProps) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div className="mt-2">
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className="flex items-center gap-1 text-[10px] text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200"
+      >
+        <ScanText className="h-3 w-3" />
+        OCR text
+        <ChevronDown
+          className={cn("h-3 w-3 transition-transform", open && "rotate-180")}
+        />
+      </button>
+      {open && (
+        <pre className="mt-1 text-[11px] text-gray-500 dark:text-gray-400 bg-gray-50 dark:bg-gray-800/60 rounded p-2 max-h-40 overflow-y-auto whitespace-pre-wrap break-words">
+          {text}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+// ── ImageCard ───────────────────────────────────────────────────────────────
+
+interface ImageCardProps {
+  item: DocumentImage;
+}
+
+function ImageCard({ item }: ImageCardProps) {
+  const { image_index, page_number, width, height, caption, ocr_text, image_url } = item;
+
+  return (
+    <div className="rounded-lg border border-gray-100 dark:border-gray-800 bg-white dark:bg-gray-900 overflow-hidden">
+      <ImageThumb src={image_url} alt={caption || `Image ${image_index}`} />
+
+      <div className="p-2 space-y-1.5">
+        {/* Meta row */}
+        <div className="flex flex-wrap items-center gap-1">
+          <span
+            className={cn(
+              "text-[10px] rounded px-1 border",
+              "bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-300 border-blue-100 dark:border-blue-900"
+            )}
+          >
+            {page_number != null ? `Page ${page_number}` : "Page —"}
+          </span>
+          {width != null && height != null && (
+            <span className="text-[10px] rounded px-1 border border-gray-100 dark:border-gray-800 text-gray-500 dark:text-gray-400">
+              {width}×{height}
+            </span>
+          )}
+          <span className="text-[10px] rounded px-1 border border-gray-100 dark:border-gray-800 text-gray-500 dark:text-gray-400">
+            #{image_index}
+          </span>
+        </div>
+
+        {/* Caption */}
+        {caption ? (
+          <CaptionBlock caption={caption} />
+        ) : (
+          <p className="text-xs text-gray-400 dark:text-gray-600 italic">No caption</p>
+        )}
+
+        {/* OCR disclosure */}
+        {ocr_text ? <OcrBlock text={ocr_text} /> : null}
+      </div>
+    </div>
+  );
+}
+
+// ── ImagesDetail (main export) ──────────────────────────────────────────────
+
+interface Props {
+  doc: PipelineDocumentDetail;
+}
+
+export function ImagesDetail({ doc }: Props) {
+  const { data, isLoading } = useDocumentImages(doc.document_id);
+
+  return (
+    <div>
+      {/* Header */}
+      <div className="flex items-center justify-between px-4 py-3 border-b border-gray-100 dark:border-gray-800 bg-gray-50 dark:bg-gray-800/60">
+        <div className="flex items-center gap-2">
+          <Image className="h-3.5 w-3.5 text-gray-500 dark:text-gray-400" />
+          <span className="text-xs font-semibold text-gray-600 dark:text-gray-300 uppercase tracking-wider">
+            Image Analysis
+          </span>
+        </div>
+        {data != null && (
+          <span className="text-[10px] rounded px-1.5 border border-gray-200 dark:border-gray-700 text-gray-500 dark:text-gray-400">
+            {data.total} {data.total === 1 ? "image" : "images"}
+          </span>
+        )}
+      </div>
+
+      {/* Body */}
+      <div className="px-4 py-3 space-y-3">
+        <p className="text-[11px] text-gray-500 dark:text-gray-400">
+          Each figure was cropped, described by Gemma-4 vision, OCR&apos;d, embedded
+          (BGE-1024) and saved to image_store.
+        </p>
+
+        {isLoading && (
+          <div className="flex items-center justify-center gap-2 py-10 text-sm text-gray-500 dark:text-gray-400">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            Loading images…
+          </div>
+        )}
+
+        {!isLoading && data && data.total === 0 && (
+          <p className="py-6 text-center text-sm text-gray-400 dark:text-gray-500">
+            No images were extracted from this document.
+          </p>
+        )}
+
+        {!isLoading && data && data.total > 0 && (
+          <div className="overflow-y-auto" style={{ maxHeight: "460px" }}>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {data.items.map((item) => (
+                <ImageCard key={item.image_index} item={item} />
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default ImagesDetail;

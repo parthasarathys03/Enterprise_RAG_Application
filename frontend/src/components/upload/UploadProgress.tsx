@@ -9,10 +9,12 @@ import { DOC_TYPE_COLORS, PIPELINE_STAGES } from "@/lib/types";
 const STAGE_LABELS: Record<PipelineStage, string> = {
   queued: "Queued",
   parsing: "Parsing PDF",
+  images: "Analysing images",
   routing: "Classifying document",
   chunking: "Chunking text",
   embedding: "Generating embeddings",
   storing: "Storing to database",
+  graph: "Linking knowledge graph",
   done: "Complete",
   error: "Failed",
 };

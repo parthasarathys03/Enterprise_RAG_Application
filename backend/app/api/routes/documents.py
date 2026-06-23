@@ -191,6 +191,13 @@ def get_page_stats(document_id: str):
             )
             research_by_page = {r[0]: r[1] for r in cur.fetchall()}
 
+            cur.execute(
+                """SELECT page_number, COUNT(*) FROM manthan_rag_working.image_store
+                   WHERE document_id = %s AND page_number IS NOT NULL GROUP BY page_number""",
+                (document_id,),
+            )
+            images_by_page = {r[0]: r[1] for r in cur.fetchall()}
+
     avg_words = (word_count or 0) // page_count if page_count else 0
     pages = [
         {
@@ -198,6 +205,7 @@ def get_page_stats(document_id: str):
             "chunks": text_by_page.get(p, 0) + research_by_page.get(p, 0),
             "tables": tables_by_page.get(p, 0),
             "clauses": clauses_by_page.get(p, 0),
+            "images": images_by_page.get(p, 0),
             "est_words": avg_words,
         }
         for p in range(1, page_count + 1)
@@ -211,6 +219,38 @@ def get_page_stats(document_id: str):
         "language": language or "en",
         "pages": pages,
     }
+
+
+@router.get("/{document_id}/images")
+def get_document_images(document_id: str):
+    """All extracted images for a document with signed URLs + caption/OCR.
+    Powers the Images stage detail panel (thumbnails the user can inspect)."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT image_index, page_number, bbox, storage_path, storage_bucket,
+                          width, height, caption, ocr_text
+                   FROM manthan_rag_working.image_store
+                   WHERE document_id = %s ORDER BY image_index""",
+                (document_id,),
+            )
+            rows = cur.fetchall()
+
+    from app.services.supabase_storage import create_signed_url
+    items = []
+    for r in rows:
+        image_url = None
+        if r[3]:
+            try:
+                image_url = create_signed_url(r[4] or "rag-documents", r[3], expires_in=3600)
+            except Exception as exc:
+                logger.warning("signed url failed for image %s: %s", r[3], exc)
+        items.append({
+            "image_index": r[0], "page_number": r[1], "bbox": r[2],
+            "width": r[5], "height": r[6], "caption": r[7] or "",
+            "ocr_text": r[8] or "", "image_url": image_url,
+        })
+    return {"items": items, "total": len(items)}
 
 
 @router.delete("/{document_id}", status_code=status.HTTP_200_OK)

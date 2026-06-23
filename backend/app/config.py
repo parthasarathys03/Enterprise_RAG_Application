@@ -58,6 +58,15 @@ class Settings(BaseSettings):
     CHUNK_OVERLAP_TOKENS: int = 64
     MIN_CHUNK_SIZE_TOKENS: int = 50
 
+    # ── Docling parsing ───────────────────────────────────────
+    # OCR is the dominant parsing cost (~180s for a 5-page image/table-heavy
+    # PDF on CPU). Keep it on for scanned docs; set DOCLING_DO_OCR=false to
+    # parse text-layer PDFs in seconds. images_scale trades crop quality for
+    # render speed (2.0 = sharp but slow, 1.0 = fast).
+    DOCLING_DO_OCR: bool = True
+    DOCLING_DO_TABLE_STRUCTURE: bool = True
+    DOCLING_IMAGES_SCALE: float = 2.0
+
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def parse_cors(cls, v):

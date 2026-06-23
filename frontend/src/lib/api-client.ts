@@ -1,5 +1,8 @@
 import type {
+  ChunksResponse,
+  ChunkStore,
   DocumentDetail,
+  DocumentImagesResponse,
   DocumentListResponse,
   DocumentSummary,
   HealthResponse,
@@ -101,6 +104,19 @@ export const apiClient = {
 
   getPageStats: (id: string): Promise<PageStats> =>
     request<PageStats>(`/api/v1/documents/${id}/page-stats`),
+
+  getDocumentImages: (id: string): Promise<DocumentImagesResponse> =>
+    request<DocumentImagesResponse>(`/api/v1/documents/${id}/images`),
+
+  getDocumentChunks: (
+    id: string,
+    store: ChunkStore = "vector",
+    page = 1,
+    limit = 50,
+  ): Promise<ChunksResponse> =>
+    request<ChunksResponse>(
+      `/api/v1/documents/${id}/chunks?store=${store}&page=${page}&limit=${limit}`,
+    ),
 
   deleteDocument: (id: string): Promise<{ deleted: boolean }> =>
     request(`/api/v1/documents/${id}`, { method: "DELETE" }),

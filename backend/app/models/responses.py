@@ -19,6 +19,7 @@ class JobStatusResponse(BaseModel):
     total_chunks: Optional[int] = None
     processed_chunks: int = 0
     stage_timings: dict = {}
+    stage_detail: dict = {}
     error_message: Optional[str] = None
     queued_at: Optional[datetime] = None
     started_at: Optional[datetime] = None
@@ -125,6 +126,11 @@ class PipelineDocumentDetail(BaseModel):
     current_stage: Optional[str] = None
     stage_progress: int = 0
     stage_timings: dict = {}
+    stage_detail: dict = {}
+    vector_chunks: int = 0
+    table_count: int = 0
+    clause_count: int = 0
+    research_chunks: int = 0
     queued_at: Optional[datetime] = None
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None

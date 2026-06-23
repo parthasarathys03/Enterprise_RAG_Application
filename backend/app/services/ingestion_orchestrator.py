@@ -60,13 +60,51 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         doc_repo.update_status(document_id, "parsing")
         t0 = time.monotonic()
 
+        # Fast pre-scan (PyMuPDF, ~instant) → total page count + per-page image
+        # estimate written BEFORE Docling, so the UI shows all pages (and the
+        # upcoming workload) the moment parsing starts.
+        _prescan = None
+        try:
+            _prescan = _prescan_pages(local_path)
+            job_repo.update_job(
+                job_id, "parsing", progress=5,
+                stage_detail={"parsing": {"pages": _prescan, "total_pages": len(_prescan),
+                                          "pages_done": 0, "phase": "parsing"}},
+            )
+        except Exception as _ps_exc:
+            logger.debug("[%s] page pre-scan skipped: %s", document_id, _ps_exc)
+
+        # Live per-page progress: the chunked parser calls this after every page
+        # chunk so the frontend can show "X of N pages done" with real counts.
+        def _on_parse_progress(pages_done: int, total_pages: int, pages: list) -> None:
+            pct = 5 + int((pages_done / total_pages) * 90) if total_pages else 50
+            job_repo.update_job(
+                job_id, "parsing", progress=min(95, pct),
+                stage_detail={"parsing": {"pages": pages, "total_pages": total_pages,
+                                          "pages_done": pages_done, "phase": "parsing"}},
+            )
+
         from app.services.document_parser import parse_document
-        parsed_doc = parse_document(local_path, document_id)
+        parsed_doc = parse_document(
+            local_path, document_id, on_progress=_on_parse_progress, prescan=_prescan,
+        )
 
         stage_times["parsing"] = time.monotonic() - t0
+        # Final accurate per-page breakdown (every page marked done).
+        try:
+            _breakdown = _build_page_breakdown(parsed_doc)
+            for _p in _breakdown:
+                _p["done"] = True
+        except Exception as _pb_exc:
+            logger.debug("[%s] page breakdown skipped: %s", document_id, _pb_exc)
+            _breakdown = None
         job_repo.update_job(
             job_id, "parsing", progress=100,
             stage_timing=("parsing", stage_times["parsing"]),
+            **({"stage_detail": {"parsing": {"pages": _breakdown,
+                                             "total_pages": parsed_doc.page_count,
+                                             "pages_done": parsed_doc.page_count,
+                                             "phase": "done"}}} if _breakdown is not None else {}),
         )
         doc_repo.update_status(
             document_id, "parsed",
@@ -332,6 +370,56 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
             raise self.retry(exc=exc)
 
         raise
+
+
+def _prescan_pages(local_path: str) -> list[dict]:
+    """Fast PyMuPDF pass: per-page image count + char count, before Docling.
+    Cheap (~ms/page) and gives the UI an immediate workload map so a long parse
+    is explainable in real time. Returns [] if PyMuPDF is unavailable."""
+    import fitz  # PyMuPDF
+    pages: list[dict] = []
+    pdf = fitz.open(local_path)
+    try:
+        for i, page in enumerate(pdf):
+            text = page.get_text() or ""
+            pages.append({
+                "page": i + 1,
+                "images": len(page.get_images(full=True)),
+                "chars": len(text),
+                "est_words": len(text.split()),
+            })
+    finally:
+        pdf.close()
+    return pages
+
+
+def _build_page_breakdown(parsed_doc) -> list[dict]:
+    """Accurate per-page map from the Docling result: text blocks, tables and
+    images on each page. Used by the parsing detail panel after parsing done."""
+    from collections import defaultdict
+    blocks = defaultdict(int)
+    words = defaultdict(int)
+    for b in getattr(parsed_doc, "text_blocks", []) or []:
+        blocks[b.page_number] += 1
+        words[b.page_number] += getattr(b, "token_count", 0) or len((b.text or "").split())
+    tables = defaultdict(int)
+    for t in getattr(parsed_doc, "tables", []) or []:
+        tables[t.page_number] += 1
+    images = defaultdict(int)
+    for im in getattr(parsed_doc, "images", []) or []:
+        images[im.page_number] += 1
+
+    total = parsed_doc.page_count or (max([*blocks, *tables, *images], default=0))
+    return [
+        {
+            "page": p,
+            "blocks": blocks.get(p, 0),
+            "tables": tables.get(p, 0),
+            "images": images.get(p, 0),
+            "est_words": words.get(p, 0),
+        }
+        for p in range(1, (total or 0) + 1)
+    ]
 
 
 def _build_graph_inputs(parsed_doc, document_id: str, filename: str, doc_type: str) -> tuple[dict, list]:

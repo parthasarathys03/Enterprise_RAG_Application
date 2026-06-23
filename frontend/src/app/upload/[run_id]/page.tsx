@@ -6,25 +6,52 @@ import Link from "next/link";
 import {
   ArrowLeft, CheckCircle2, XCircle, Loader2, Clock,
   FileText, ChevronDown, AlertTriangle, ExternalLink,
-  FileSearch, Table2, Image, BookOpen, Languages,
 } from "lucide-react";
 import { usePipeline, useDocument, usePageStats } from "@/hooks/useDocuments";
+import { ParsingDetail } from "@/components/pipeline/ParsingDetail";
+import { ChunkingDetail } from "@/components/pipeline/ChunkingDetail";
+import { ImagesDetail } from "@/components/pipeline/ImagesDetail";
 import { cn, formatBytes, formatDate, capitalize } from "@/lib/utils";
 import type {
   PipelineDocumentDetail, PipelineStage, PipelineRunStatus, DocumentType, PageStats,
 } from "@/lib/types";
 import { DOC_TYPE_COLORS } from "@/lib/types";
 
-const STAGES: PipelineStage[] = ["queued", "parsing", "routing", "chunking", "embedding", "storing", "done"];
+// Full backend stage order. "images" (after parsing) and "graph" (after
+// storing) are OPTIONAL — the worker only emits them when the doc has images
+// / Neo4j is reachable — so they are rendered only when they actually ran
+// (have a timing) or are the live stage. Without them the UI used to go blank
+// for the ~2min the worker spent captioning images, looking like a failure.
+const STAGES: PipelineStage[] = ["queued", "parsing", "images", "routing", "chunking", "embedding", "storing", "graph", "done"];
+const OPTIONAL_STAGES = new Set<string>(["images", "graph"]);
 const STAGE_LABELS: Record<string, string> = {
-  queued: "Queued", parsing: "Parsing", routing: "Routing",
-  chunking: "Chunking", embedding: "Embedding", storing: "Storing", done: "Done",
+  queued: "Queued", parsing: "Parsing", images: "Images", routing: "Routing",
+  chunking: "Chunking", embedding: "Embedding", storing: "Storing", graph: "Graph", done: "Done",
 };
 
-// Rough expected durations (seconds) used for estimated-time display and fill %
+// Expected durations (seconds) for the est-time label and fill %. Calibrated
+// from real stage_timings on CPU: parsing 12–180s (OCR-bound), image
+// captioning ~8s/image, others quick. These are typical-case anchors, NOT
+// caps — when a stage runs past its estimate the card switches to an
+// indeterminate "running" state with a live elapsed counter instead of a
+// frozen 99% bar, so a slow-but-healthy stage never reads as stuck.
 const STAGE_ESTIMATES: Record<string, number> = {
-  queued: 2, parsing: 20, routing: 3, chunking: 2, embedding: 8, storing: 2, done: 0,
+  queued: 1, parsing: 45, images: 60, routing: 3, chunking: 3, embedding: 4, storing: 8, graph: 3, done: 0,
 };
+
+// Adaptive estimate: once the pre-scan workload map is in (page + image
+// counts), parsing/images scale with the REAL workload instead of a flat
+// guess — a 15-image doc no longer reads "~45s" while actually taking ~2min.
+// CPU rule-of-thumb: ~8s OCR per page, ~6s per image to render, ~8s per image
+// to caption+embed in the images stage.
+function estimateFor(stage: string, doc: PipelineDocumentDetail): number {
+  const pages = doc.stage_detail?.parsing?.pages ?? [];
+  const nPages = doc.page_count ?? doc.stage_detail?.parsing?.total_pages ?? pages.length;
+  const nImages = pages.reduce((s, p) => s + (p.images || 0), 0);
+  if (stage === "parsing" && nPages) return Math.max(15, Math.round(nPages * 8 + nImages * 6));
+  if (stage === "images" && nImages) return Math.max(10, Math.round(nImages * 8));
+  return STAGE_ESTIMATES[stage] ?? 5;
+}
 
 function fmtTime(seconds: number, live = false): string {
   if (seconds < 0.05) return "< 0.1s";
@@ -349,10 +376,30 @@ function DocumentDetailPanel({ doc }: { doc: PipelineDocumentDetail }) {
 // ── StageFlow ─────────────────────────────────────────────────────────────────
 
 function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
-  const activeIdx = STAGES.indexOf((doc.current_stage ?? "queued") as PipelineStage);
   const isFailed = doc.doc_status === "failed";
   const isCompleted = doc.doc_status === "completed";
   const failedStage = doc.error_stage;
+  const timings = doc.stage_timings ?? {};
+
+  // Position in the canonical order. current_stage can be "error" (on failure)
+  // or any future stage not in STAGES — clamp instead of letting indexOf(-1)
+  // mark every stage pending (which read as "stuck").
+  const rawIdx = STAGES.indexOf((doc.current_stage ?? "queued") as PipelineStage);
+  let activeIdx: number;
+  if (isCompleted) activeIdx = STAGES.length;
+  else if (isFailed) activeIdx = STAGES.indexOf((failedStage ?? "queued") as PipelineStage);
+  else activeIdx = rawIdx;
+  if (activeIdx < 0) activeIdx = 0;
+
+  // Optional stages (images/graph) only appear once they have actually run,
+  // are the live stage, or are where a failure occurred.
+  const displayedStages = STAGES.filter(
+    (s) =>
+      !OPTIONAL_STAGES.has(s) ||
+      timings[s] != null ||
+      s === doc.current_stage ||
+      s === failedStage
+  );
 
   const [elapsed, setElapsed] = useState(0);
   const [selectedStage, setSelectedStage] = useState<string | null>(null);
@@ -411,9 +458,10 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
     <div className="flex gap-4 py-2 items-start">
       {/* ── Left: Stage cards column ── */}
       <div className="flex flex-col items-center gap-0 flex-shrink-0">
-        {STAGES.map((stage, idx) => {
-          const timing = doc.stage_timings?.[stage];
-          const estimate = STAGE_ESTIMATES[stage] ?? 5;
+        {displayedStages.map((stage, dispIdx) => {
+          const idx = STAGES.indexOf(stage);
+          const timing = timings[stage];
+          const estimate = estimateFor(stage, doc);
           const isError = isFailed && stage === failedStage;
           const isDone = (idx < activeIdx || isCompleted) && !isError;
           const isCurrent = stage === doc.current_stage && !isDone && !isFailed;
@@ -421,20 +469,23 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
           const isClickable = isDone || isError || (stage === "parsing" && isCurrent);
           const isExpanded = selectedStage === stage;
 
+          // Overrun: live stage has blown past its estimate with no real
+          // progress signal → show an indeterminate "working" state rather
+          // than a fake 99% that looks frozen.
+          const overrun = isCurrent && doc.stage_progress <= 0 && estimate > 0 && elapsed > estimate;
           const fillPct = isDone
             ? 100
             : isCurrent
-              ? Math.min(99, doc.stage_progress > 0
+              ? (doc.stage_progress > 0
                 ? doc.stage_progress
-                : estimate > 0 ? (elapsed / estimate) * 100 : 50)
+                : overrun ? 95 : estimate > 0 ? Math.min(95, (elapsed / estimate) * 100) : 50)
               : 0;
 
-          const estimateLabel = estimate > 0 ? `~${estimate}s est.` : null;
           const timingLabel = isDone && timing != null
-            ? `${fmtTime(timing)} / ${estimateLabel}`
+            ? fmtTime(timing)
             : isCurrent
-              ? `${fmtTime(elapsed, true)} / ${estimateLabel}`
-              : estimateLabel;
+              ? (overrun ? `${fmtTime(elapsed, true)} · working…` : `${fmtTime(elapsed, true)} / ~${estimate}s`)
+              : estimate > 0 ? `~${estimate}s est.` : null;
 
           const resultHint = isDone
             ? stage === "parsing" && doc.page_count != null
@@ -471,6 +522,7 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
                     "absolute inset-0 transition-all duration-500 ease-out",
                     isDone && !isError && "bg-green-100 dark:bg-green-950",
                     isCurrent && !isFailed && "bg-blue-100 dark:bg-blue-950",
+                    isCurrent && overrun && "animate-pulse",
                     isError && "bg-red-100 dark:bg-red-950",
                     isPending && "bg-gray-50 dark:bg-gray-800/50",
                   )}
@@ -515,7 +567,7 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
                 </div>
               </button>
 
-              {idx < STAGES.length - 1 && (
+              {dispIdx < displayedStages.length - 1 && (
                 <div className="py-0.5">
                   <ChevronDown className="h-3.5 w-3.5 text-gray-300" />
                 </div>
@@ -576,175 +628,7 @@ function StageDetailContent({
 
   // ── Parsing ──────────────────────────────────────────────────────────────────
   if (stage === "parsing") {
-    // Live state — parsing in progress
-    if (isParsing) {
-      const scanPct = Math.min(99, doc.stage_progress > 0
-        ? doc.stage_progress
-        : (elapsed / (STAGE_ESTIMATES.parsing ?? 20)) * 100);
-      const scanPage = doc.page_count
-        ? Math.max(1, Math.round((scanPct / 100) * doc.page_count))
-        : null;
-
-      return (
-        <>
-          <PanelHeader label="Parsing — Live" />
-          <div className="px-4 py-4 space-y-4">
-            {/* Progress bar */}
-            <div className="space-y-1.5">
-              <div className="flex justify-between text-xs text-gray-500">
-                <span className="flex items-center gap-1.5">
-                  <Loader2 className="h-3 w-3 animate-spin text-blue-500" />
-                  Scanning document
-                </span>
-                <span className="tabular-nums">{scanPct.toFixed(0)}%</span>
-              </div>
-              <div className="w-full h-1.5 bg-gray-100 dark:bg-gray-800 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-blue-500 rounded-full transition-all duration-300"
-                  style={{ width: `${scanPct}%` }}
-                />
-              </div>
-            </div>
-
-            {/* Live page counter */}
-            <div className="rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-100 dark:border-blue-900 px-3 py-2.5 flex items-center gap-3">
-              <FileSearch className="h-4 w-4 text-blue-500 flex-shrink-0 animate-pulse" />
-              <div className="text-xs text-blue-700 dark:text-blue-300">
-                {scanPage != null && doc.page_count != null
-                  ? <>Reading page <span className="font-bold tabular-nums">{scanPage}</span> of <span className="font-bold">{doc.page_count}</span></>
-                  : <>Extracting text, tables &amp; images…</>
-                }
-              </div>
-              <span className="ml-auto text-xs text-blue-400 tabular-nums">{fmtTime(elapsed, true)}</span>
-            </div>
-
-            {/* Animated scan rows */}
-            <div className="space-y-1.5">
-              {Array.from({ length: 5 }, (_, i) => (
-                <div
-                  key={i}
-                  className="h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"
-                  style={{ width: `${85 - i * 10}%` }}
-                >
-                  <div
-                    className="h-full bg-blue-200 dark:bg-blue-800 rounded-full animate-pulse"
-                    style={{ animationDelay: `${i * 0.15}s` }}
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
-        </>
-      );
-    }
-
-    // Completed state — show per-page breakdown
-    if (pageStatsLoading) {
-      return (
-        <>
-          <PanelHeader label="Parsing Results" />
-          <div className="px-4 py-6 flex items-center justify-center gap-2 text-xs text-gray-400">
-            <Loader2 className="h-4 w-4 animate-spin" /> Loading page details…
-          </div>
-        </>
-      );
-    }
-
-    const pages = pageStats?.pages ?? [];
-    const maxChunks = Math.max(1, ...pages.map((p) => p.chunks + p.tables + p.clauses));
-
-    return (
-      <>
-        <PanelHeader label="Parsing Results" />
-
-        {/* Summary row */}
-        <div className="grid grid-cols-2 gap-px bg-gray-100 dark:bg-gray-800 border-b border-gray-100 dark:border-gray-800">
-          {[
-            { icon: FileText, label: "Total Pages", val: doc.page_count ?? pageStats?.total_pages ?? "—" },
-            { icon: BookOpen, label: "Total Words", val: doc.word_count != null ? doc.word_count.toLocaleString() : "—" },
-            { icon: Table2, label: "Has Tables", val: pageStats?.has_tables ? "Yes" : doc.word_count != null ? "No" : "—" },
-            { icon: Languages, label: "Language", val: (pageStats?.language ?? "—").toUpperCase() },
-          ].map(({ icon: Icon, label, val }) => (
-            <div key={label} className="flex items-center gap-2 bg-white dark:bg-gray-900 px-3 py-2.5">
-              <Icon className="h-3.5 w-3.5 text-gray-400 flex-shrink-0" />
-              <div>
-                <p className="text-[10px] text-gray-400 leading-none">{label}</p>
-                <p className="text-xs font-semibold text-gray-800 dark:text-gray-200 mt-0.5">{String(val)}</p>
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {/* Per-page list */}
-        {pages.length > 0 ? (
-          <div className="overflow-y-auto" style={{ maxHeight: "340px" }}>
-            <div className="divide-y divide-gray-50 dark:divide-gray-800">
-              {pages.map((pg) => {
-                const total = pg.chunks + pg.tables + pg.clauses;
-                const barPct = Math.round((total / maxChunks) * 100);
-                return (
-                  <div key={pg.page} className="px-4 py-2.5 hover:bg-gray-50 dark:hover:bg-gray-800/50 transition-colors">
-                    <div className="flex items-center gap-3">
-                      {/* Page number */}
-                      <span className="w-12 text-xs font-semibold text-gray-500 dark:text-gray-400 flex-shrink-0">
-                        Pg {pg.page}
-                      </span>
-
-                      {/* Bar */}
-                      <div className="flex-1 h-1.5 bg-gray-100 dark:bg-gray-800 rounded-full overflow-hidden">
-                        <div
-                          className="h-full bg-emerald-400 dark:bg-emerald-600 rounded-full"
-                          style={{ width: `${barPct}%` }}
-                        />
-                      </div>
-
-                      {/* Inline stats */}
-                      <div className="flex items-center gap-2 flex-shrink-0">
-                        <span className="text-[10px] text-gray-400 tabular-nums">
-                          ~{pg.est_words.toLocaleString()} words
-                        </span>
-                        {pg.chunks > 0 && (
-                          <span className="text-[10px] bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-300 border border-blue-100 dark:border-blue-900 rounded px-1">
-                            {pg.chunks} chunks
-                          </span>
-                        )}
-                        {pg.tables > 0 && (
-                          <span className="text-[10px] bg-green-50 dark:bg-green-950 text-green-600 dark:text-green-300 border border-green-100 dark:border-green-900 rounded px-1 flex items-center gap-0.5">
-                            <Table2 className="h-2.5 w-2.5" />{pg.tables}
-                          </span>
-                        )}
-                        {pg.clauses > 0 && (
-                          <span className="text-[10px] bg-purple-50 dark:bg-purple-950 text-purple-600 dark:text-purple-300 border border-purple-100 dark:border-purple-900 rounded px-1">
-                            {pg.clauses} cl
-                          </span>
-                        )}
-                        {total === 0 && (
-                          <span className="text-[10px] text-gray-300 dark:text-gray-600 italic">empty</span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        ) : (
-          <div className="px-4 py-4 text-xs text-gray-400 text-center">
-            {doc.page_count != null
-              ? `${doc.page_count} pages parsed — chunk data not yet indexed`
-              : "No page details available"}
-          </div>
-        )}
-
-        {/* Images note */}
-        {pageStats?.has_images && (
-          <div className="flex items-center gap-2 px-4 py-2 border-t border-gray-100 dark:border-gray-800 bg-blue-50/60 dark:bg-blue-950/30">
-            <Image className="h-3.5 w-3.5 text-blue-500 flex-shrink-0" />
-            <span className="text-[11px] text-blue-600 dark:text-blue-300">Images detected in this document</span>
-          </div>
-        )}
-      </>
-    );
+    return <ParsingDetail doc={doc} live={isParsing} elapsed={elapsed} />;
   }
 
   // ── Routing ──────────────────────────────────────────────────────────────────
@@ -792,17 +676,12 @@ function StageDetailContent({
 
   // ── Chunking ─────────────────────────────────────────────────────────────────
   if (stage === "chunking") {
-    return (
-      <>
-        <PanelHeader label="Chunking" />
-        <div className="px-4 py-3 flex flex-wrap gap-2">
-          {doc.total_chunks != null
-            ? <Pill label="Chunks Created" value={String(doc.total_chunks)} />
-            : <span className="text-xs text-gray-400">No chunking details available</span>
-          }
-        </div>
-      </>
-    );
+    return <ChunkingDetail doc={doc} />;
+  }
+
+  // ── Images ───────────────────────────────────────────────────────────────────
+  if (stage === "images") {
+    return <ImagesDetail doc={doc} />;
   }
 
   // ── Embedding ────────────────────────────────────────────────────────────────
@@ -849,6 +728,26 @@ function StageDetailContent({
               </p>
             </div>
           )}
+        </div>
+      </>
+    );
+  }
+
+  // ── Graph ────────────────────────────────────────────────────────────────────
+  if (stage === "graph") {
+    return (
+      <>
+        <PanelHeader label="Knowledge Graph" />
+        <div className="px-4 py-3 space-y-2.5">
+          <div className="flex flex-wrap gap-2">
+            <Pill label="Store" value="Neo4j" accent="purple" />
+            <Pill label="Links" value="Cross-document" accent="purple" />
+          </div>
+          <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
+            Entities (organisations, people, dates, monetary values) are extracted and
+            linked into the multi-document graph, connecting this PDF to related ones.
+            Optional — degrades gracefully when Neo4j is offline.
+          </p>
         </div>
       </>
     );
@@ -934,13 +833,15 @@ function StatusBadge({ status }: { status: PipelineRunStatus }) {
 function DocStatusBadge({ status }: { status: string }) {
   const map: Record<string, string> = {
     completed: "text-green-600 dark:text-green-300", failed: "text-red-500",
-    parsing: "text-blue-500", routing: "text-blue-500",
-    chunking: "text-blue-500", embedding: "text-blue-500",
-    storing: "text-blue-500", uploaded: "text-gray-400 dark:text-gray-500",
+    uploaded: "text-gray-400 dark:text-gray-500",
   };
-  const processing = ["parsing", "routing", "chunking", "embedding", "storing"].includes(status);
+  // Anything that isn't a terminal/idle state is in-flight. The backend emits
+  // intermediate statuses (parsing/parsed/routed/chunked/embedded/storing…) —
+  // treat them all as processing so the spinner doesn't stall mid-pipeline.
+  const processing = !["completed", "failed", "uploaded"].includes(status);
+  const colorClass = map[status] ?? (processing ? "text-blue-500" : "text-gray-400 dark:text-gray-500");
   return (
-    <span className={cn("flex items-center gap-1 text-xs font-medium capitalize", map[status] ?? "text-gray-400 dark:text-gray-500")}>
+    <span className={cn("flex items-center gap-1 text-xs font-medium capitalize", colorClass)}>
       {processing && <Loader2 className="h-3 w-3 animate-spin" />}
       {status === "completed" && <CheckCircle2 className="h-3 w-3" />}
       {status === "failed" && <XCircle className="h-3 w-3" />}

@@ -70,7 +70,8 @@ def get_run(run_id: str) -> dict | None:
                   ij.processed_chunks, ij.stage_timings,
                   ij.queued_at, ij.started_at, ij.completed_at, ij.duration_seconds,
                   COALESCE(vs.n, 0), COALESCE(ts.n, 0),
-                  COALESCE(cs.n, 0), COALESCE(ds.n, 0)
+                  COALESCE(cs.n, 0), COALESCE(ds.n, 0),
+                  ij.stage_detail
                 FROM manthan_rag_working.document_registry dr
                 LEFT JOIN LATERAL (
                     SELECT * FROM manthan_rag_working.ingestion_jobs
@@ -103,6 +104,7 @@ def get_run(run_id: str) -> dict | None:
                     "duration_seconds": r[20],
                     "vector_chunks": int(r[21]), "table_count": int(r[22]),
                     "clause_count": int(r[23]), "research_chunks": int(r[24]),
+                    "stage_detail": r[25] or {},
                 })
 
             run["documents"] = docs
