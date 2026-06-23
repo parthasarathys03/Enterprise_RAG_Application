@@ -13,10 +13,16 @@ RETRIEVAL_TOP_K_PER_STORE = 15
 
 ALL_STORE_KEYS = ["vector", "clause", "research", "table", "image"]
 
+# Below this intent confidence we don't trust the narrowed store set — search all
+# stores instead (recall-safe). At/above it, honor the intent's minimal set so a
+# confident single-content query (e.g. a table question) hits only that store.
+INTENT_CONFIDENCE_THRESHOLD = 0.5
+
 
 def _select_stores(document_types, use_intent: bool, intent: dict | None) -> dict:
-    """Decide which stores to search. Explicit document_types win; otherwise an
-    intent dict ({"stores": [...]}) narrows; otherwise search all (recall-safe)."""
+    """Decide which stores to search. Explicit document_types win; otherwise a
+    confident intent dict ({"stores": [...], "confidence": float}) narrows;
+    otherwise search all (recall-safe)."""
     if document_types:
         return {
             "vector": any(dt in document_types for dt in ["policy", "entity", "financial"]),
@@ -25,9 +31,10 @@ def _select_stores(document_types, use_intent: bool, intent: dict | None) -> dic
             "table": "financial" in document_types,
             "image": any(dt in document_types for dt in ["policy", "financial", "research"]),
         }
-    if use_intent and intent:
+    if use_intent and intent and intent.get("confidence", 0.0) >= INTENT_CONFIDENCE_THRESHOLD:
         stores = set(intent.get("stores") or ALL_STORE_KEYS)
         return {s: (s in stores) for s in ALL_STORE_KEYS}
+    # No types, and intent absent or low-confidence → recall-safe: search all.
     return {s: True for s in ALL_STORE_KEYS}
 
 
