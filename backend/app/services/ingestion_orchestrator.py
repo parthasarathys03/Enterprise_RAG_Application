@@ -224,9 +224,10 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
 
         embeddings = embed_passages(texts_to_embed) if texts_to_embed else np.empty((0, 1024), dtype="float32")
 
-        # Also embed table summaries for financial docs (placeholder: use raw_text)
+        # Embed table summaries for ANY document with tables — tables are a
+        # universal content stream (table_store), not financial-only.
         table_embeddings = np.empty((0, 1024), dtype="float32")
-        if router_result.document_type == "financial" and parsed_doc.tables:
+        if parsed_doc.tables:
             table_texts = [
                 t.caption or f"Table {t.table_index}: " + t.raw_text[:200]
                 for t in parsed_doc.tables
@@ -268,24 +269,8 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
             legal_clauses=legal_clauses,
             clause_embeddings=embeddings if legal_clauses else None,
             table_image_paths=table_image_paths,
+            table_embeddings=table_embeddings if len(table_embeddings) > 0 else None,
         )
-
-        # Store table embeddings if financial
-        if router_result.document_type == "financial" and len(table_embeddings) > 0:
-            from app.db.connection import get_db
-            import psycopg2.extras
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT id FROM manthan_rag_working.table_store WHERE document_id = %s ORDER BY table_index",
-                        (document_id,),
-                    )
-                    table_ids = [row[0] for row in cur.fetchall()]
-                    for tid, emb in zip(table_ids, table_embeddings):
-                        cur.execute(
-                            "UPDATE manthan_rag_working.table_store SET embedding = %s::vector WHERE id = %s",
-                            (emb.tolist(), tid),
-                        )
 
         stage_times["storing"] = time.monotonic() - t0
         job_repo.update_job(
@@ -446,7 +431,7 @@ def _build_image_records(parsed_doc, document_id: str, bucket: str) -> tuple[lis
             desc = describe_image(img.png_bytes)
         except Exception as exc:
             logger.warning("[%s] describe_image failed (img %d): %s", document_id, img.image_index, exc)
-            desc = {"caption": "", "ocr_text": ""}
+            desc = {"caption": "", "ocr_text": "", "metadata": {}}
         path = f"images/{document_id}/{img.image_index}.png"
         try:
             upload_file(bucket, path, img.png_bytes, "image/png")
@@ -462,7 +447,7 @@ def _build_image_records(parsed_doc, document_id: str, bucket: str) -> tuple[lis
             "image_index": img.image_index, "page_number": img.page_number, "bbox": bbox,
             "storage_path": path, "storage_bucket": bucket, "mime_type": "image/png",
             "width": img.width, "height": img.height, "caption": caption, "ocr_text": ocr,
-            "image_metadata": {},
+            "image_metadata": desc.get("metadata") or {},
         })
         embed_texts.append((caption + ("\n" + ocr if ocr else "")).strip() or f"image page {img.page_number}")
     return records, embed_texts
