@@ -28,11 +28,20 @@ def _extract_first_json_object(text: str) -> dict:
         return {}
 
 
+_VALID_CONTENT_TYPES = {"figure", "table", "text"}
+
+
 def describe_image(png_bytes: bytes) -> dict:
-    """Caption + OCR a single cropped image via Gemma-4 vision. Non-fatal."""
+    """Caption + OCR + content-type classification for a single cropped image.
+
+    Returns:
+        caption      – factual description of the image
+        ocr_text     – verbatim text extracted from the image
+        content_type – 'table' | 'text' | 'figure'
+    """
     from app.config import settings
 
-    empty = {"caption": "", "ocr_text": ""}
+    empty = {"caption": "", "ocr_text": "", "content_type": "figure"}
     if not settings.GEMMA4_BASE_URL:
         logger.warning("GEMMA4_BASE_URL not set — skipping image description")
         return empty
@@ -43,12 +52,15 @@ def describe_image(png_bytes: bytes) -> dict:
         headers["Authorization"] = f"Bearer {settings.GEMMA4_API_KEY}"
 
     prompt = (
-        "You are analyzing one figure/chart/image cropped from a business or "
-        "technical document. Respond with ONLY a JSON object: "
-        '{"caption": "...", "ocr_text": "..."}. '
-        "caption = a precise factual description including chart type, axes, "
-        "legend, series, KPIs and any exact numbers/trends. "
-        "ocr_text = all text visible in the image, verbatim (empty string if none)."
+        "You are analyzing one image cropped from a business or technical document. "
+        'Respond with ONLY a JSON object: {"caption": "...", "ocr_text": "...", "content_type": "..."}. '
+        "caption = a precise factual description including chart type, axes, legend, "
+        "series, KPIs and any exact numbers/trends visible. "
+        "ocr_text = all text visible in the image, verbatim (empty string if none). "
+        "content_type = classify the image as exactly one of: "
+        "'table' if the image is primarily a data table or grid with rows and columns; "
+        "'text' if the image is primarily readable text paragraphs, lists, or headings; "
+        "'figure' for charts, graphs, diagrams, photos, or anything else."
     )
     payload = {
         "model": settings.GEMMA4_MODEL_NAME,
@@ -73,10 +85,10 @@ def describe_image(png_bytes: bytes) -> dict:
         caption = str(data.get("caption", "")).strip()
         ocr_text = str(data.get("ocr_text", "")).strip()
         if not caption and not ocr_text:
-            # JSON missing/unparseable but we still got text back — keep it as the
-            # caption rather than dropping the vision result entirely.
             caption = content[:1000]
-        return {"caption": caption, "ocr_text": ocr_text}
+        raw_ct = str(data.get("content_type", "figure")).strip().lower()
+        content_type = raw_ct if raw_ct in _VALID_CONTENT_TYPES else "figure"
+        return {"caption": caption, "ocr_text": ocr_text, "content_type": content_type}
     except Exception as exc:
         logger.warning("describe_image failed: %s", exc)
         return empty

@@ -246,16 +246,34 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         t0 = time.monotonic()
 
         from app.config import settings as _settings
-        from app.services.storage_service import store_chunks, _table_image_path
+        from app.services.storage_service import (
+            store_chunks, store_image_derived_chunks,
+            store_table_crop_images, _table_image_path,
+        )
 
         # Upload cropped table images to the bucket (best-effort), collect paths
+        # and build records for image_store registration.
         table_image_paths: dict = {}
+        table_image_records: list[dict] = []
         for t in parsed_doc.tables:
             if getattr(t, "image_png_bytes", None):
                 p = _table_image_path(document_id, t.table_index)
                 try:
                     upload_file(_settings.SUPABASE_STORAGE_BUCKET, p, t.image_png_bytes, "image/png")
                     table_image_paths[t.table_index] = p
+                    bbox = None
+                    if t.bbox:
+                        bbox = {"x1": t.bbox.x1, "y1": t.bbox.y1,
+                                "x2": t.bbox.x2, "y2": t.bbox.y2}
+                    table_image_records.append({
+                        "table_index": t.table_index,
+                        "page_number": t.page_number,
+                        "bbox": bbox,
+                        "storage_path": p,
+                        "storage_bucket": _settings.SUPABASE_STORAGE_BUCKET,
+                        "caption": t.caption or f"Table {t.table_index}",
+                        "ocr_text": t.raw_text or "",
+                    })
                 except Exception as exc:
                     logger.warning("[%s] table crop upload failed (%d): %s", document_id, t.table_index, exc)
 
@@ -269,6 +287,30 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
             clause_embeddings=embeddings if legal_clauses else None,
             table_image_paths=table_image_paths,
         )
+
+        # Stage 5b: write image OCR content into the correct store and update stored_in.
+        # Runs after store_chunks() so the regular-chunk clear doesn't wipe these rows.
+        if parsed_doc.images:
+            try:
+                store_image_derived_chunks(document_id)
+            except Exception as _img_store_exc:
+                logger.warning("[%s] store_image_derived_chunks failed (non-fatal): %s",
+                               document_id, _img_store_exc)
+
+        # Stage 5c: register table crop images in image_store.
+        # content_type='table', stored_in='table_store' — the table data is already
+        # in table_store from store_chunks(); we just need the image_store record.
+        if table_image_records:
+            try:
+                _ti_texts = [
+                    (r["caption"] or "") + ("\n" + r["ocr_text"][:200] if r["ocr_text"] else "")
+                    for r in table_image_records
+                ]
+                _ti_embs = embed_passages(_ti_texts)
+                store_table_crop_images(document_id, table_image_records, _ti_embs)
+            except Exception as _ti_exc:
+                logger.warning("[%s] table crop image_store registration failed (non-fatal): %s",
+                               document_id, _ti_exc)
 
         # Store table embeddings if financial
         if router_result.document_type == "financial" and len(table_embeddings) > 0:
@@ -463,6 +505,7 @@ def _build_image_records(parsed_doc, document_id: str, bucket: str) -> tuple[lis
             "storage_path": path, "storage_bucket": bucket, "mime_type": "image/png",
             "width": img.width, "height": img.height, "caption": caption, "ocr_text": ocr,
             "image_metadata": {},
+            "content_type": desc.get("content_type", "figure"),
         })
         embed_texts.append((caption + ("\n" + ocr if ocr else "")).strip() or f"image page {img.page_number}")
     return records, embed_texts

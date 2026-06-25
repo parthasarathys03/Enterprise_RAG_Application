@@ -1,8 +1,9 @@
 @echo off
 REM ============================================================
-REM  MANTHAN RAG - one-click dev startup
-REM  Infra (Redis + Neo4j) in Docker; API + Worker + Frontend native.
-REM  Double-click this file, or run:  run.bat
+REM  MANTHAN RAG - all services in the current terminal
+REM  Redis in Docker (detached); API + Worker in background
+REM  (no new windows); Frontend in foreground.
+REM  Ctrl+C stops the frontend.  stop.bat kills everything.
 REM ============================================================
 setlocal
 cd /d "%~dp0"
@@ -12,7 +13,7 @@ echo   MANTHAN RAG - starting full stack
 echo ============================================
 echo.
 
-REM --- 1. Infra: Redis + Neo4j (Docker) ---
+REM --- 1. Infra: Redis + Neo4j (Docker, detached) ---
 echo [1/4] Starting Redis + Neo4j (Docker)...
 docker compose up -d redis neo4j
 if errorlevel 1 (
@@ -22,29 +23,25 @@ if errorlevel 1 (
   exit /b 1
 )
 
-REM --- 2. API (FastAPI / uvicorn) on :8000 ---
+REM --- 2. API (FastAPI / uvicorn) - background, same terminal ---
 echo [2/4] Starting API on http://localhost:8000 ...
-start "MANTHAN API" /D "%~dp0backend" cmd /k "call .venv\Scripts\activate.bat && uvicorn app.main:app --reload --port 8000"
+start "" /B /D "%~dp0backend" cmd /c "call .venv\Scripts\activate.bat && uvicorn app.main:app --reload --port 8000"
 
-REM --- 3. Celery worker (ingestion queue, BGE model) ---
+REM --- 3. Celery worker - background, same terminal ---
 echo [3/4] Starting Celery worker (ingestion queue)...
-start "MANTHAN Worker" /D "%~dp0backend" cmd /k "call .venv\Scripts\activate.bat && celery -A app.core.background_tasks worker --loglevel=info -Q ingestion,celery"
+start "" /B /D "%~dp0backend" cmd /c "call .venv\Scripts\activate.bat && celery -A app.core.background_tasks worker --loglevel=info -Q ingestion,celery"
 
-REM --- 4. Frontend (Next.js) on :3000 ---
+REM --- 4. Frontend (Next.js) - foreground, keeps terminal alive ---
 echo [4/4] Starting Frontend on http://localhost:3000 ...
-start "MANTHAN Frontend" /D "%~dp0frontend" cmd /k "npm run dev"
-
 echo.
 echo ============================================
-echo   All started in separate windows:
-echo     API       http://localhost:8000/docs
-echo     Frontend  http://localhost:3000
-echo     Neo4j     http://localhost:7474   (neo4j / manthan-graph)
+echo   API       http://localhost:8000/docs
+echo   Frontend  http://localhost:3000
+echo   Neo4j     http://localhost:7474  (neo4j / manthan-graph)
+echo   Worker    loading BGE model (~60s before ready)
 echo ============================================
 echo.
-echo NOTE: Worker needs ~30-60s to load the BGE model before it
-echo       accepts jobs. Wait for "celery@... ready." in its window.
+echo Ctrl+C stops the frontend.  Run stop.bat to kill everything.
 echo.
-echo Stop everything any time with:  stop.bat
-echo.
-pause
+cd /d "%~dp0frontend"
+npm run dev
