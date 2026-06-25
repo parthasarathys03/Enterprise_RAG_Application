@@ -28,75 +28,20 @@ def _extract_first_json_object(text: str) -> dict:
         return {}
 
 
-# High-precision, lossless extraction prompt. Objective is INFORMATION
-# PRESERVATION (not summarization): extract every visible value, label, tick,
-# legend item, axis, symbol and relationship; never estimate when an exact value
-# is visible. The model returns the full structured schema below — the lossless
-# `caption` drives semantic search, `ocr_text` carries verbatim text, and the
-# whole object is persisted to image_store.image_metadata.
-EXTRACTION_PROMPT = (
-    "You are a high-precision image extraction agent. Objective: INFORMATION "
-    "PRESERVATION, not summarization. Extract EVERYTHING visible in this image — "
-    "every title, label, legend item, axis label/unit, axis tick, category, "
-    "series, exact number, currency symbol, percentage, date, annotation, "
-    "footnote and color. Never assume. Never estimate when an exact value is "
-    "visible (forbidden words: approximately, around, nearly, close to). Prefer "
-    "explicit data labels over axis-scale estimates. Preserve spelling, "
-    "capitalization, symbols and punctuation exactly — do not correct OCR.\n\n"
-    "Respond with ONLY a single JSON object (no prose before or after) using "
-    "EXACTLY this schema:\n"
-    '{"image_type":"Bar Chart|Line Chart|Pie Chart|Dashboard|Table|Form|Invoice|'
-    'Receipt|Screenshot|Document|Presentation Slide|Diagram|Flowchart|Infographic|'
-    'Mixed Content",'
-    '"title":"",'
-    '"ocr_text":["every line of visible text, verbatim"],'
-    '"chart":{"chart_type":"","subtitle":"","legend":[],'
-    '"x_axis":{"label":"","values":[]},'
-    '"y_axis":{"label":"","unit":"","ticks":[]},'
-    '"series":[{"name":"","color":"","points":[{"category":"","value":""}]}]},'
-    '"visual_relationships":["e.g. Q1: Actual < Target, difference -1.6 Cr"],'
-    '"trends":["only trends supported by visual evidence"],'
-    '"caption":"LOSSLESS caption naming the title, chart type, legend items, axis '
-    'labels, ALL categories and ALL exact values, plus trends. No vague wording."}\n'
-    "Do not skip any axis tick, legend item, category, series or value. If the "
-    "image contains no chart, set \"chart\" to null but still fill image_type, "
-    "title, ocr_text and a lossless caption. Output ONLY the JSON object."
-)
-
-
-def _ocr_to_text(value) -> str:
-    """The schema returns ocr_text as a list of lines; flatten to a string.
-    Tolerates a plain string too (older replies)."""
-    if isinstance(value, list):
-        return "\n".join(str(v).strip() for v in value if str(v).strip())
-    return str(value or "").strip()
-
-
-def _fallback_caption(data: dict, content: str) -> str:
-    """Build a non-empty caption when the model omitted the `caption` field, so
-    the image still has a meaningful embedding surface."""
-    parts: list[str] = []
-    if data.get("title"):
-        parts.append(str(data["title"]).strip())
-    if data.get("image_type"):
-        parts.append(f"({str(data['image_type']).strip()})")
-    trends = data.get("trends") or []
-    if isinstance(trends, list) and trends:
-        parts.append(". ".join(str(t).strip() for t in trends[:5]))
-    built = " ".join(p for p in parts if p).strip()
-    return built or (content[:1000] if content else "")
+_VALID_CONTENT_TYPES = {"figure", "table", "text"}
 
 
 def describe_image(png_bytes: bytes) -> dict:
-    """Lossless extraction of a single cropped image via Gemma-4 vision.
+    """Caption + OCR + content-type classification for a single cropped image.
 
-    Returns {caption, ocr_text, metadata}: `caption` is the lossless description
-    used for embedding, `ocr_text` the verbatim flattened text, `metadata` the
-    full structured extraction (image_type, chart, series, trends...). Non-fatal.
+    Returns:
+        caption      – factual description of the image
+        ocr_text     – verbatim text extracted from the image
+        content_type – 'table' | 'text' | 'figure'
     """
     from app.config import settings
 
-    empty = {"caption": "", "ocr_text": "", "metadata": {}}
+    empty = {"caption": "", "ocr_text": "", "content_type": "figure"}
     if not settings.GEMMA4_BASE_URL:
         logger.warning("GEMMA4_BASE_URL not set — skipping image description")
         return empty
@@ -106,6 +51,17 @@ def describe_image(png_bytes: bytes) -> dict:
     if settings.GEMMA4_API_KEY:
         headers["Authorization"] = f"Bearer {settings.GEMMA4_API_KEY}"
 
+    prompt = (
+        "You are analyzing one image cropped from a business or technical document. "
+        'Respond with ONLY a JSON object: {"caption": "...", "ocr_text": "...", "content_type": "..."}. '
+        "caption = a precise factual description including chart type, axes, legend, "
+        "series, KPIs and any exact numbers/trends visible. "
+        "ocr_text = all text visible in the image, verbatim (empty string if none). "
+        "content_type = classify the image as exactly one of: "
+        "'table' if the image is primarily a data table or grid with rows and columns; "
+        "'text' if the image is primarily readable text paragraphs, lists, or headings; "
+        "'figure' for charts, graphs, diagrams, photos, or anything else."
+    )
     payload = {
         "model": settings.GEMMA4_MODEL_NAME,
         "messages": [{
@@ -126,10 +82,13 @@ def describe_image(png_bytes: bytes) -> dict:
             resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"].strip()
         data = _extract_first_json_object(content)
-
-        caption = str(data.get("caption", "")).strip() or _fallback_caption(data, content)
-        ocr_text = _ocr_to_text(data.get("ocr_text"))
-        return {"caption": caption, "ocr_text": ocr_text, "metadata": data}
+        caption = str(data.get("caption", "")).strip()
+        ocr_text = str(data.get("ocr_text", "")).strip()
+        if not caption and not ocr_text:
+            caption = content[:1000]
+        raw_ct = str(data.get("content_type", "figure")).strip().lower()
+        content_type = raw_ct if raw_ct in _VALID_CONTENT_TYPES else "figure"
+        return {"caption": caption, "ocr_text": ocr_text, "content_type": content_type}
     except Exception as exc:
         logger.warning("describe_image failed: %s", exc)
         return empty
