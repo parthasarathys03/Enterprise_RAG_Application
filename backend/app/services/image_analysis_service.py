@@ -67,12 +67,12 @@ def describe_image(png_bytes: bytes) -> dict:
         "messages": [{
             "role": "user",
             "content": [
-                {"type": "text", "text": prompt},
+                {"type": "text", "text": EXTRACTION_PROMPT},
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
             ],
         }],
-        "max_tokens": 1024,
-        "temperature": 0.1,
+        "max_tokens": 4096,
+        "temperature": 0.0,
     }
 
     base = settings.GEMMA4_BASE_URL.rstrip("/")

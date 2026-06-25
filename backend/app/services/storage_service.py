@@ -1,12 +1,14 @@
 """
-Storage service — routes chunks to the correct Supabase store based on document_type.
+Storage service — routes content to Supabase stores by *content type*.
 
-Routing:
-  policy    → vector_store
-  financial → table_store (tables) + vector_store (text chunks)
-  legal     → clause_store  (with Gemma-enriched metadata)
-  entity    → vector_store  (Phase 1 fallback; Neo4j in Phase 2)
-  research  → document_store
+Text routes by document nature:
+  policy / entity / financial → vector_store
+  legal                       → clause_store  (with Gemma-enriched metadata)
+  research                    → document_store
+
+Content streams routed independent of document_type:
+  tables → table_store   (ANY document with tables — embedded + searchable)
+  images → image_store   (written earlier in stage 1b; not handled here)
 """
 import csv
 import io
@@ -46,31 +48,32 @@ def store_chunks(
     legal_clauses: list[LegalClause] | None = None,
     clause_embeddings: np.ndarray | None = None,
     table_image_paths: dict | None = None,
+    table_embeddings: np.ndarray | None = None,
 ) -> None:
-    """Dispatch to the correct store(s) based on document_type."""
+    """Route content to stores by *content type*, not by document_type alone.
+
+    Text routes by the document's nature (legal→clause_store, research→
+    document_store, everything else→vector_store). Tables are a universal content
+    stream: ANY document that contains tables stores them in table_store,
+    regardless of its document_type — so a policy/legal/research PDF no longer
+    silently drops its tables. Images are handled even earlier (stage 1b →
+    image_store) and are not touched here.
+    """
     _clear_existing_chunks(document_id)
 
-    if document_type == "legal":
-        if legal_clauses and clause_embeddings is not None:
-            _store_clauses(document_id, legal_clauses, clause_embeddings, parsed_doc)
-        else:
-            # Fallback: store as vector chunks
-            _store_vector_chunks(document_id, chunks, embeddings)
-
-    elif document_type == "financial":
-        # Text chunks → vector_store
-        if chunks and len(embeddings) > 0:
-            _store_vector_chunks(document_id, chunks, embeddings)
-        # Tables → table_store
-        if parsed_doc.tables:
-            _store_tables(document_id, parsed_doc, table_image_paths)
-
+    # ── TEXT — routed by document nature ──────────────────────────────
+    if document_type == "legal" and legal_clauses and clause_embeddings is not None:
+        _store_clauses(document_id, legal_clauses, clause_embeddings, parsed_doc)
     elif document_type == "research":
         _store_research_chunks(document_id, chunks, embeddings)
-
     else:
-        # policy / entity → vector_store
-        _store_vector_chunks(document_id, chunks, embeddings)
+        # policy / financial / entity / legal-without-extracted-clauses
+        if chunks and len(embeddings) > 0:
+            _store_vector_chunks(document_id, chunks, embeddings)
+
+    # ── TABLES — universal content stream (any document type) ─────────
+    if parsed_doc.tables:
+        _store_tables(document_id, parsed_doc, table_image_paths, table_embeddings)
 
 
 def _store_vector_chunks(
@@ -125,10 +128,18 @@ def _store_vector_chunks(
     logger.info("Stored %d vector chunks for document %s", len(rows), document_id)
 
 
-def _store_tables(document_id: str, parsed_doc: ParsedDocument, image_paths: dict | None = None) -> None:
+def _store_tables(
+    document_id: str,
+    parsed_doc: ParsedDocument,
+    image_paths: dict | None = None,
+    table_embeddings: np.ndarray | None = None,
+) -> None:
     image_paths = image_paths or {}
+    # Embeddings are positional, aligned with parsed_doc.tables order (same order
+    # the orchestrator embeds them in). Missing/short → NULL embedding (defensive).
+    have_embeddings = table_embeddings is not None and len(table_embeddings) >= len(parsed_doc.tables)
     rows = []
-    for table in parsed_doc.tables:
+    for i, table in enumerate(parsed_doc.tables):
         json_data = json.dumps({"headers": table.headers, "rows": table.rows})
         csv_data = _to_csv(table.headers, table.rows)
         bbox_json = None
@@ -147,6 +158,8 @@ def _store_tables(document_id: str, parsed_doc: ParsedDocument, image_paths: dic
             _is_numeric(cell) for row in table.rows for cell in row
         )
 
+        embedding = table_embeddings[i].tolist() if have_embeddings else None
+
         rows.append((
             document_id,
             table.table_index,
@@ -163,6 +176,7 @@ def _store_tables(document_id: str, parsed_doc: ParsedDocument, image_paths: dic
             has_currency,
             has_percentages,
             image_paths.get(table.table_index),
+            embedding,
         ))
 
     with get_db() as conn:
@@ -173,11 +187,11 @@ def _store_tables(document_id: str, parsed_doc: ParsedDocument, image_paths: dic
                 (document_id, table_index, table_title, page_number, bbox,
                  raw_text, markdown_text, json_data, csv_data,
                  row_count, col_count, has_numeric_data, has_currency, has_percentages,
-                 image_storage_path)
+                 image_storage_path, embedding)
             VALUES %s
             """,
             rows,
-            template="(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s)",
+            template="(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s::vector)",
             page_size=200,
         )
     logger.info("Stored %d tables for document %s", len(rows), document_id)

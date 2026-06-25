@@ -224,9 +224,10 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
 
         embeddings = embed_passages(texts_to_embed) if texts_to_embed else np.empty((0, 1024), dtype="float32")
 
-        # Also embed table summaries for financial docs (placeholder: use raw_text)
+        # Embed table summaries for ANY document with tables — tables are a
+        # universal content stream (table_store), not financial-only.
         table_embeddings = np.empty((0, 1024), dtype="float32")
-        if router_result.document_type == "financial" and parsed_doc.tables:
+        if parsed_doc.tables:
             table_texts = [
                 t.caption or f"Table {t.table_index}: " + t.raw_text[:200]
                 for t in parsed_doc.tables
@@ -286,6 +287,7 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
             legal_clauses=legal_clauses,
             clause_embeddings=embeddings if legal_clauses else None,
             table_image_paths=table_image_paths,
+            table_embeddings=table_embeddings if len(table_embeddings) > 0 else None,
         )
 
         # Stage 5b: write image OCR content into the correct store and update stored_in.
@@ -488,7 +490,7 @@ def _build_image_records(parsed_doc, document_id: str, bucket: str) -> tuple[lis
             desc = describe_image(img.png_bytes)
         except Exception as exc:
             logger.warning("[%s] describe_image failed (img %d): %s", document_id, img.image_index, exc)
-            desc = {"caption": "", "ocr_text": ""}
+            desc = {"caption": "", "ocr_text": "", "metadata": {}}
         path = f"images/{document_id}/{img.image_index}.png"
         try:
             upload_file(bucket, path, img.png_bytes, "image/png")
