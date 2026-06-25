@@ -8,9 +8,8 @@ import json
 import logging
 import re
 
-import httpx
-
 from app.config import settings
+from app.services import gemma_client
 
 logger = logging.getLogger(__name__)
 
@@ -114,28 +113,24 @@ def _parse_intent(raw: str) -> dict | None:
 
 
 def classify_intent(query: str) -> dict:
-    """Return {stores, doc_types, confidence, used_fallback}. Recall-safe."""
-    if not settings.GEMMA4_BASE_URL:
+    """Return {stores, doc_types, confidence, used_fallback}. Recall-safe.
+
+    Defaults to the instant rule-based classifier. The LLM path adds a full Gemma
+    round-trip on the query's critical path, so it's gated behind INTENT_USE_LLM —
+    only worth it when store-routing precision matters more than latency.
+    """
+    if not settings.INTENT_USE_LLM or not settings.GEMMA4_BASE_URL:
         return _rule_based_intent(query)
 
     try:
-        base = settings.GEMMA4_BASE_URL.rstrip("/")
-        headers = {"Content-Type": "application/json"}
-        if settings.GEMMA4_API_KEY:
-            headers["Authorization"] = f"Bearer {settings.GEMMA4_API_KEY}"
-        payload = {
-            "model": settings.GEMMA4_MODEL_NAME,
-            "messages": [
+        content = gemma_client.chat(
+            messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": query},
             ],
-            "max_tokens": 256,
-            "temperature": 0.0,
-        }
-        with httpx.Client(timeout=settings.GEMMA4_TIMEOUT_SECONDS) as client:
-            resp = client.post(f"{base}/chat/completions", json=payload, headers=headers)
-            resp.raise_for_status()
-        content = resp.json()["choices"][0]["message"]["content"]
+            max_tokens=256,
+            temperature=0.0,
+        )
         parsed = _parse_intent(content)
         if parsed:
             return parsed

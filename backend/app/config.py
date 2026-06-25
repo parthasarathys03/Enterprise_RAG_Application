@@ -22,8 +22,15 @@ class Settings(BaseSettings):
     GEMMA4_BASE_URL: str = ""
     GEMMA4_API_KEY: str = ""
     GEMMA4_MODEL_NAME: str = "gemma-4-27b-it"
-    GEMMA4_TIMEOUT_SECONDS: int = 120
+    GEMMA4_TIMEOUT_SECONDS: int = 120          # read timeout (model generation)
+    GEMMA4_CONNECT_TIMEOUT_SECONDS: int = 10   # fail fast when the endpoint is down
+    GEMMA4_MAX_RETRIES: int = 2                # retries on transient 5xx / connect errors
     GEMMA4_MAX_TOKENS: int = 2048
+    # Use the LLM to classify query intent (which stores to search). Off by
+    # default: it adds a full Gemma round-trip on the critical path, and the
+    # rule-based fallback is instant and recall-safe (searches all stores when
+    # ambiguous). Turn on only if store routing precision matters more than latency.
+    INTENT_USE_LLM: bool = False
 
     # ── BGE Embeddings ────────────────────────────────────────
     BGE_MODEL_NAME: str = "BAAI/bge-large-en-v1.5"
