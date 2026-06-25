@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.core.logging import setup_logging
-from app.api.routes import health, ingestion, documents, query
+from app.api.routes import health, ingestion, documents, query, chats
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -43,6 +43,7 @@ app.include_router(health.router, prefix="/api/v1")
 app.include_router(ingestion.router, prefix="/api/v1/ingest", tags=["ingestion"])
 app.include_router(documents.router, prefix="/api/v1/documents", tags=["documents"])
 app.include_router(query.router, prefix="/api/v1", tags=["query"])
+app.include_router(chats.router, prefix="/api/v1/chats", tags=["chats"])
 
 
 @app.get("/", include_in_schema=False)

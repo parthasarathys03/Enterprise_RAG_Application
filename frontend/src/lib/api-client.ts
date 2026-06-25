@@ -1,4 +1,7 @@
 import type {
+  AddChatMessageRequest,
+  ChatSession,
+  ChatSessionDetail,
   ChunksResponse,
   ChunkStore,
   DocumentDetail,
@@ -147,4 +150,39 @@ export const apiClient = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  // ── Chat sessions ──────────────────────────────────────────────────────────
+
+  listChatSessions: (limit = 30): Promise<ChatSession[]> =>
+    request<ChatSession[]>(`/api/v1/chats?limit=${limit}`),
+
+  createChatSession: (body: { title?: string }): Promise<ChatSession> =>
+    request<ChatSession>("/api/v1/chats", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  getChatSession: (sessionId: string): Promise<ChatSessionDetail> =>
+    request<ChatSessionDetail>(`/api/v1/chats/${sessionId}`),
+
+  addChatMessage: (
+    sessionId: string,
+    message: AddChatMessageRequest,
+  ): Promise<{ id: string; created_at: string }> =>
+    request(`/api/v1/chats/${sessionId}/messages`, {
+      method: "POST",
+      body: JSON.stringify(message),
+    }),
+
+  deleteChatSession: (sessionId: string): Promise<{ deleted: boolean }> =>
+    request(`/api/v1/chats/${sessionId}`, { method: "DELETE" }),
+
+  updateChatSession: (sessionId: string, title: string): Promise<{ id: string; title: string }> =>
+    request(`/api/v1/chats/${sessionId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    }),
+
+  generateChatTitle: (sessionId: string): Promise<{ title: string }> =>
+    request(`/api/v1/chats/${sessionId}/generate-title`, { method: "POST" }),
 };

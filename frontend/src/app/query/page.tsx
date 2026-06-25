@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -22,13 +22,25 @@ import {
   Info,
   Shield,
   BookOpen,
+  PanelLeft,
+  Plus,
+  Copy,
+  Check,
+  RotateCcw,
+  Pencil,
 } from "lucide-react";
 import { apiClient } from "@/lib/api-client";
-import type { CitationItem, DocumentType, QueryResponse } from "@/lib/types";
+import type {
+  CitationItem,
+  ChatSession,
+  ChatMessageRecord,
+  DocumentType,
+  QueryResponse,
+} from "@/lib/types";
 import { DOC_TYPE_COLORS } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-// ── Types ──────────────────────────────────────────────────────────────────────
+// ── Local types ────────────────────────────────────────────────────────────────
 
 interface UserMessage {
   role: "user";
@@ -60,11 +72,11 @@ const DOC_TYPES: { value: DocumentType; label: string }[] = [
 ];
 
 const STORE_META: Record<string, { label: string; color: string; icon: typeof BookOpen }> = {
-  vector:   { label: "Semantic", color: "bg-blue-500/10 text-blue-400 border-blue-500/20", icon: Zap },
-  clause:   { label: "Legal",   color: "bg-purple-500/10 text-purple-400 border-purple-500/20", icon: Shield },
-  research: { label: "Research",color: "bg-amber-500/10 text-amber-400 border-amber-500/20", icon: BookOpen },
-  table:    { label: "Table",   color: "bg-emerald-500/10 text-emerald-400 border-emerald-500/20", icon: FileText },
-  image:    { label: "Image",   color: "bg-pink-500/10 text-pink-400 border-pink-500/20", icon: FileText },
+  vector:   { label: "Semantic", color: "bg-blue-500/10 text-blue-400 border-blue-500/20",     icon: Zap },
+  clause:   { label: "Legal",    color: "bg-purple-500/10 text-purple-400 border-purple-500/20", icon: Shield },
+  research: { label: "Research", color: "bg-amber-500/10 text-amber-400 border-amber-500/20",   icon: BookOpen },
+  table:    { label: "Table",    color: "bg-emerald-500/10 text-emerald-400 border-emerald-500/20", icon: FileText },
+  image:    { label: "Image",    color: "bg-pink-500/10 text-pink-400 border-pink-500/20",      icon: FileText },
 };
 
 const SUGGESTED = [
@@ -76,10 +88,11 @@ const SUGGESTED = [
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
-function groupSources(
-  citations: CitationItem[]
-): { filename: string; pages: number[]; pdfUrl: string | null; storeType: string; relevanceScore: number }[] {
-  const map = new Map<string, { pages: Set<number>; pdfUrl: string | null; storeType: string; maxScore: number }>();
+function groupSources(citations: CitationItem[]) {
+  const map = new Map<
+    string,
+    { pages: Set<number>; pdfUrl: string | null; storeType: string; maxScore: number }
+  >();
   citations.forEach((c) => {
     if (!map.has(c.filename)) {
       map.set(c.filename, { pages: new Set(), pdfUrl: null, storeType: c.store_type, maxScore: c.relevance_score });
@@ -98,99 +111,25 @@ function groupSources(
   }));
 }
 
-/** Confidence label + colour. */
 function confidenceInfo(c: number) {
-  if (c >= 0.8) return { label: "High confidence", color: "text-emerald-400", bg: "bg-emerald-500" };
-  if (c >= 0.6) return { label: "Good confidence", color: "text-blue-400", bg: "bg-blue-500" };
+  if (c >= 0.8) return { label: "High", color: "text-emerald-400", bg: "bg-emerald-500" };
+  if (c >= 0.6) return { label: "Good", color: "text-blue-400",    bg: "bg-blue-500" };
   if (c >= 0.4) return { label: "Moderate", color: "text-amber-400", bg: "bg-amber-500" };
-  return { label: "Low confidence", color: "text-gray-400", bg: "bg-gray-500" };
+  return { label: "Low", color: "text-gray-400", bg: "bg-gray-500" };
 }
 
-// ── Markdown renderer with citation highlighting ──────────────────────────────
-
-function RenderedAnswer({ content, isError }: { content: string; isError?: boolean }) {
-  if (isError) {
-    return (
-      <div className="flex items-start gap-2 text-red-400">
-        <AlertCircle className="h-4 w-4 mt-0.5 flex-shrink-0" />
-        <p className="text-sm leading-relaxed">{content}</p>
-      </div>
-    );
-  }
-
-  return (
-    <div className="prose prose-sm prose-invert prose-p:leading-relaxed prose-li:marker:text-blue-500 prose-a:text-blue-400 max-w-none">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeRaw]}
-        components={{
-          // Intercept paragraph and list items to highlight citations [1], [2]
-          p: ({ children }) => <p>{highlightCitations(children)}</p>,
-          li: ({ children }) => <li>{highlightCitations(children)}</li>,
-          
-          // Custom underline for important metrics
-          u: ({ children }) => <u className="underline decoration-blue-500 decoration-2 underline-offset-2 bg-blue-500/10 px-0.5 rounded-sm">{children}</u>,
-          
-          // Wrap tables so they don't break flex layout
-          table: ({ children }) => (
-            <div className="overflow-x-auto my-4 rounded-lg border border-gray-700/50 bg-gray-800/30">
-              <table className="min-w-full m-0">{children}</table>
-            </div>
-          ),
-          th: ({ children }) => <th className="px-4 py-2 border-b border-gray-700/50 bg-gray-800/50">{children}</th>,
-          td: ({ children }) => <td className="px-4 py-2 border-b border-gray-800/50">{children}</td>,
-        }}
-      >
-        {content}
-      </ReactMarkdown>
-    </div>
-  );
+function formatSessionDate(iso: string) {
+  const d = new Date(iso);
+  const now = new Date();
+  const diffDays = Math.floor((now.getTime() - d.getTime()) / (1000 * 60 * 60 * 24));
+  if (diffDays === 0) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (diffDays === 1) return "Yesterday";
+  if (diffDays < 7) return d.toLocaleDateString([], { weekday: "short" });
+  return d.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
-/** Render citation chunk texts and table markdowns as compact readable HTML instead of raw markdown symbols. */
-function CitationMarkdown({ content }: { content: string }) {
-  // Truncate incredibly long text to avoid browser lag, but keep it generous.
-  const displayContent = content.length > 2000 ? content.slice(0, 2000) + "…" : content;
-  return (
-    <div className="prose-citation text-xs text-gray-300 leading-relaxed bg-gray-900/40 rounded-md p-3 max-h-64 overflow-y-auto">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeRaw]}
-        components={{
-          h1: ({ children }) => <strong className="block text-gray-200 mt-2 mb-1">{children}</strong>,
-          h2: ({ children }) => <strong className="block text-gray-200 mt-2 mb-1">{children}</strong>,
-          h3: ({ children }) => <strong className="block text-gray-200 mt-2 mb-1">{children}</strong>,
-          h4: ({ children }) => <strong className="block text-gray-200 mt-2 mb-1">{children}</strong>,
-          p: ({ children }) => <p className="mb-2 last:mb-0">{children}</p>,
-          ul: ({ children }) => <ul className="space-y-1 mb-2 ml-4 list-disc text-gray-400 marker:text-gray-500">{children}</ul>,
-          ol: ({ children }) => <ol className="space-y-1 mb-2 ml-4 list-decimal text-gray-400 marker:text-gray-500">{children}</ol>,
-          li: ({ children }) => <li className="text-gray-300 pl-1">{children}</li>,
-          strong: ({ children }) => <strong className="font-semibold text-gray-200">{children}</strong>,
-          em: ({ children }) => <em className="italic text-gray-400">{children}</em>,
-          u: ({ children }) => <u className="underline decoration-blue-500/50 decoration-2 underline-offset-2">{children}</u>,
-          code: ({ children, className }) => {
-            if (className) {
-              return <code className="block bg-gray-950/50 rounded p-2 text-[11px] text-gray-400 overflow-x-auto my-2 font-mono">{children}</code>;
-            }
-            return <code className="bg-gray-800/50 text-gray-300 px-1 py-0.5 rounded text-[11px] font-mono">{children}</code>;
-          },
-          table: ({ children }) => (
-            <div className="overflow-x-auto my-2 rounded border border-gray-700/50">
-              <table className="min-w-full text-[11px]">{children}</table>
-            </div>
-          ),
-          thead: ({ children }) => <thead className="bg-gray-800/50">{children}</thead>,
-          th: ({ children }) => <th className="px-2 py-1.5 text-left text-gray-300 font-medium border-b border-gray-700/50 whitespace-nowrap">{children}</th>,
-          td: ({ children }) => <td className="px-2 py-1.5 text-gray-400 border-b border-gray-800/30 min-w-[100px]">{children}</td>,
-        }}
-      >
-        {displayContent}
-      </ReactMarkdown>
-    </div>
-  );
-}
+// ── Markdown: answer ───────────────────────────────────────────────────────────
 
-/** Walk through React children and highlight [1], [2] etc. citation markers. */
 function highlightCitations(children: ReactNode): ReactNode {
   if (typeof children === "string") {
     const parts = children.split(/(\[\d+\])/g);
@@ -217,7 +156,117 @@ function highlightCitations(children: ReactNode): ReactNode {
   return children;
 }
 
-// ── Collapsible citation detail ───────────────────────────────────────────────
+function RenderedAnswer({ content, isError }: { content: string; isError?: boolean }) {
+  if (isError) {
+    return (
+      <div className="flex items-start gap-2 text-red-400">
+        <AlertCircle className="h-4 w-4 mt-0.5 flex-shrink-0" />
+        <p className="text-sm leading-relaxed">{content}</p>
+      </div>
+    );
+  }
+  return (
+    <div className="prose prose-sm dark:prose-invert prose-p:leading-relaxed prose-li:marker:text-blue-500 prose-a:text-blue-400 max-w-none">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        rehypePlugins={[rehypeRaw]}
+        components={{
+          p: ({ children }) => <p>{highlightCitations(children)}</p>,
+          li: ({ children }) => <li>{highlightCitations(children)}</li>,
+          u: ({ children }) => (
+            <u className="underline decoration-blue-500 decoration-2 underline-offset-2 bg-blue-500/10 px-0.5 rounded-sm">
+              {children}
+            </u>
+          ),
+          table: ({ children }) => (
+            <div className="overflow-x-auto my-4 rounded-lg border border-gray-200 dark:border-gray-700/50 bg-gray-50 dark:bg-gray-800/30">
+              <table className="min-w-full m-0">{children}</table>
+            </div>
+          ),
+          th: ({ children }) => (
+            <th className="px-4 py-2 border-b border-gray-200 dark:border-gray-700/50 bg-gray-100 dark:bg-gray-800/50">
+              {children}
+            </th>
+          ),
+          td: ({ children }) => (
+            <td className="px-4 py-2 border-b border-gray-200/80 dark:border-gray-800/50">{children}</td>
+          ),
+        }}
+      >
+        {content}
+      </ReactMarkdown>
+    </div>
+  );
+}
+
+// ── Markdown: citation ─────────────────────────────────────────────────────────
+
+function CitationMarkdown({ content }: { content: string }) {
+  const displayContent = content.length > 2000 ? content.slice(0, 2000) + "…" : content;
+  return (
+    <div className="prose-citation text-xs text-gray-700 dark:text-gray-300 leading-relaxed bg-gray-100/80 dark:bg-gray-900/40 rounded-md p-3 max-h-64 overflow-y-auto">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        rehypePlugins={[rehypeRaw]}
+        components={{
+          h1: ({ children }) => <strong className="block text-gray-800 dark:text-gray-200 mt-2 mb-1">{children}</strong>,
+          h2: ({ children }) => <strong className="block text-gray-800 dark:text-gray-200 mt-2 mb-1">{children}</strong>,
+          h3: ({ children }) => <strong className="block text-gray-800 dark:text-gray-200 mt-2 mb-1">{children}</strong>,
+          h4: ({ children }) => <strong className="block text-gray-800 dark:text-gray-200 mt-2 mb-1">{children}</strong>,
+          p: ({ children }) => <p className="mb-2 last:mb-0">{children}</p>,
+          ul: ({ children }) => (
+            <ul className="space-y-1 mb-2 ml-4 list-disc text-gray-500 dark:text-gray-400 marker:text-gray-400 dark:marker:text-gray-500">
+              {children}
+            </ul>
+          ),
+          ol: ({ children }) => (
+            <ol className="space-y-1 mb-2 ml-4 list-decimal text-gray-500 dark:text-gray-400 marker:text-gray-400 dark:marker:text-gray-500">
+              {children}
+            </ol>
+          ),
+          li: ({ children }) => <li className="text-gray-700 dark:text-gray-300 pl-1">{children}</li>,
+          strong: ({ children }) => <strong className="font-semibold text-gray-800 dark:text-gray-200">{children}</strong>,
+          em: ({ children }) => <em className="italic text-gray-500 dark:text-gray-400">{children}</em>,
+          u: ({ children }) => <u className="underline decoration-blue-500/50 decoration-2 underline-offset-2">{children}</u>,
+          code: ({ children, className }) => {
+            if (className) {
+              return (
+                <code className="block bg-gray-200/80 dark:bg-gray-950/50 rounded p-2 text-[11px] text-gray-600 dark:text-gray-400 overflow-x-auto my-2 font-mono">
+                  {children}
+                </code>
+              );
+            }
+            return (
+              <code className="bg-gray-200/80 dark:bg-gray-800/50 text-gray-700 dark:text-gray-300 px-1 py-0.5 rounded text-[11px] font-mono">
+                {children}
+              </code>
+            );
+          },
+          table: ({ children }) => (
+            <div className="overflow-x-auto my-2 rounded border border-gray-200 dark:border-gray-700/50">
+              <table className="min-w-full text-[11px]">{children}</table>
+            </div>
+          ),
+          thead: ({ children }) => <thead className="bg-gray-100 dark:bg-gray-800/50">{children}</thead>,
+          th: ({ children }) => (
+            <th className="px-2 py-1.5 text-left text-gray-700 dark:text-gray-300 font-medium border-b border-gray-200 dark:border-gray-700/50 whitespace-nowrap">
+              {children}
+            </th>
+          ),
+          td: ({ children }) => (
+            <td className="px-2 py-1.5 text-gray-600 dark:text-gray-400 border-b border-gray-200/60 dark:border-gray-800/30 min-w-[100px]">
+              {children}
+            </td>
+          ),
+        }}
+      >
+        {displayContent}
+      </ReactMarkdown>
+    </div>
+  );
+}
+
+// ── Citation panel ─────────────────────────────────────────────────────────────
 
 function CitationPanel({ citations }: { citations: CitationItem[] }) {
   const [expanded, setExpanded] = useState(false);
@@ -230,11 +279,13 @@ function CitationPanel({ citations }: { citations: CitationItem[] }) {
       <button
         type="button"
         onClick={() => setExpanded(!expanded)}
-        className="flex items-center gap-1.5 text-xs text-gray-400 hover:text-gray-200 transition-colors group"
+        className="flex items-center gap-1.5 text-xs text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200 transition-colors group"
       >
         {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
         <FileText className="h-3 w-3" />
-        <span>{citations.length} source{citations.length !== 1 ? "s" : ""} cited</span>
+        <span>
+          {citations.length} source{citations.length !== 1 ? "s" : ""} cited
+        </span>
       </button>
 
       {expanded && (
@@ -247,13 +298,12 @@ function CitationPanel({ citations }: { citations: CitationItem[] }) {
             return (
               <div
                 key={idx}
-                className="rounded-lg border border-gray-700/40 bg-gray-800/30 overflow-hidden transition-all"
+                className="rounded-lg border border-gray-200 dark:border-gray-700/40 bg-gray-50 dark:bg-gray-800/30 overflow-hidden transition-all"
               >
-                {/* Citation header */}
                 <button
                   type="button"
                   onClick={() => setExpandedIdx(isOpen ? null : idx)}
-                  className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-gray-700/20 transition-colors"
+                  className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-gray-100/80 dark:hover:bg-gray-700/20 transition-colors"
                 >
                   <span className="flex items-center justify-center w-5 h-5 text-[10px] font-bold bg-blue-500/20 text-blue-300 rounded-full border border-blue-500/30 flex-shrink-0">
                     {idx + 1}
@@ -261,13 +311,11 @@ function CitationPanel({ citations }: { citations: CitationItem[] }) {
 
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2">
-                      <span className="text-xs font-medium text-gray-200 truncate">
+                      <span className="text-xs font-medium text-gray-800 dark:text-gray-200 truncate">
                         {c.filename}
                       </span>
                       {c.page_number != null && (
-                        <span className="text-[10px] text-gray-500 flex-shrink-0">
-                          p.{c.page_number}
-                        </span>
+                        <span className="text-[10px] text-gray-500 flex-shrink-0">p.{c.page_number}</span>
                       )}
                     </div>
                   </div>
@@ -282,13 +330,14 @@ function CitationPanel({ citations }: { citations: CitationItem[] }) {
                     </span>
                   </div>
 
-                  {isOpen ? <ChevronDown className="h-3 w-3 text-gray-500" /> : <ChevronRight className="h-3 w-3 text-gray-500" />}
+                  {isOpen
+                    ? <ChevronDown className="h-3 w-3 text-gray-400 dark:text-gray-500" />
+                    : <ChevronRight className="h-3 w-3 text-gray-400 dark:text-gray-500" />
+                  }
                 </button>
 
-                {/* Expanded chunk text */}
                 {isOpen && (
-                  <div className="px-3 pb-3 border-t border-gray-700/30">
-                    {/* Metadata tags */}
+                  <div className="px-3 pb-3 border-t border-gray-200 dark:border-gray-700/30">
                     <div className="flex flex-wrap gap-1.5 mt-2 mb-2">
                       {c.clause_type && (
                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-400 border border-purple-500/20">
@@ -296,38 +345,39 @@ function CitationPanel({ citations }: { citations: CitationItem[] }) {
                         </span>
                       )}
                       {c.risk_level && (
-                        <span className={cn(
-                          "text-[10px] px-1.5 py-0.5 rounded border",
-                          c.risk_level.toLowerCase() === "high" ? "bg-red-500/10 text-red-400 border-red-500/20" :
-                          c.risk_level.toLowerCase() === "medium" ? "bg-amber-500/10 text-amber-400 border-amber-500/20" :
-                          "bg-green-500/10 text-green-400 border-green-500/20"
-                        )}>
+                        <span
+                          className={cn(
+                            "text-[10px] px-1.5 py-0.5 rounded border",
+                            c.risk_level.toLowerCase() === "high"
+                              ? "bg-red-500/10 text-red-400 border-red-500/20"
+                              : c.risk_level.toLowerCase() === "medium"
+                              ? "bg-amber-500/10 text-amber-400 border-amber-500/20"
+                              : "bg-green-500/10 text-green-400 border-green-500/20"
+                          )}
+                        >
                           Risk: {c.risk_level}
                         </span>
                       )}
                       {c.section_title && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-700/50 text-gray-400">
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-200/80 dark:bg-gray-700/50 text-gray-600 dark:text-gray-400">
                           §{c.section_title}
                         </span>
                       )}
                       {c.source_doi && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-700/50 text-gray-400">
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-200/80 dark:bg-gray-700/50 text-gray-600 dark:text-gray-400">
                           DOI: {c.source_doi}
                         </span>
                       )}
                     </div>
 
-                    {/* Chunk text rendered as markdown */}
                     <CitationMarkdown content={c.chunk_text} />
 
-                    {/* Table markdown rendered as table */}
                     {c.table_markdown && (
                       <div className="mt-2">
                         <CitationMarkdown content={c.table_markdown} />
                       </div>
                     )}
 
-                    {/* PDF link */}
                     {c.pdf_url && (
                       <a
                         href={c.pdf_url}
@@ -350,24 +400,203 @@ function CitationPanel({ citations }: { citations: CitationItem[] }) {
   );
 }
 
-// ── Component ─────────────────────────────────────────────────────────────────
+// ── Recent chats sidebar ───────────────────────────────────────────────────────
 
-export default function QueryPage() {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+function RecentChatsSidebar({
+  sessions,
+  currentSessionId,
+  isLoading,
+  onNewChat,
+  onSessionClick,
+  onDeleteSession,
+}: {
+  sessions: ChatSession[];
+  currentSessionId: string | null;
+  isLoading: boolean;
+  onNewChat: () => void;
+  onSessionClick: (id: string) => void;
+  onDeleteSession: (id: string) => Promise<void>;
+}) {
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const handleDelete = async (e: React.MouseEvent, id: string) => {
+    e.stopPropagation();
+    setDeletingId(id);
+    await onDeleteSession(id);
+    setDeletingId(null);
+  };
+
+  return (
+    <div className="h-full flex flex-col bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl overflow-hidden w-64">
+      {/* Header */}
+      <div className="flex-shrink-0 px-4 py-3 border-b border-gray-200 dark:border-gray-800 flex items-center gap-2">
+        <PanelLeft className="h-4 w-4 text-gray-500 dark:text-gray-400 flex-shrink-0" />
+        <span className="text-sm font-semibold text-gray-800 dark:text-gray-100">Recent Chats</span>
+      </div>
+
+      {/* New chat button */}
+      <div className="flex-shrink-0 px-3 py-2 border-b border-gray-100 dark:border-gray-800/60">
+        <button
+          type="button"
+          onClick={onNewChat}
+          className="w-full flex items-center gap-2 px-3 py-2 text-sm font-medium text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/20 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-500/20 transition-all"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          New Chat
+        </button>
+      </div>
+
+      {/* Sessions list */}
+      <div className="flex-1 overflow-y-auto py-1">
+        {isLoading && (
+          <div className="flex items-center justify-center py-8">
+            <Loader2 className="h-4 w-4 animate-spin text-gray-300 dark:text-gray-600" />
+          </div>
+        )}
+        {!isLoading && sessions.length === 0 && (
+          <div className="flex flex-col items-center justify-center py-10 px-4 text-center">
+            <MessageSquare className="h-6 w-6 text-gray-300 dark:text-gray-600 mb-2" />
+            <p className="text-xs text-gray-400 dark:text-gray-600">No chats yet</p>
+            <p className="text-[10px] text-gray-300 dark:text-gray-700 mt-0.5">Start asking a question</p>
+          </div>
+        )}
+        {sessions.map((session) => (
+          <div key={session.id} className="px-2 py-0.5">
+            <button
+              type="button"
+              onClick={() => onSessionClick(session.id)}
+              className={cn(
+                "w-full text-left px-3 py-2.5 rounded-lg transition-all group flex items-start gap-2",
+                session.id === currentSessionId
+                  ? "bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/20"
+                  : "hover:bg-gray-100 dark:hover:bg-gray-800 border border-transparent"
+              )}
+            >
+              <div className="flex-1 min-w-0">
+                <p
+                  className={cn(
+                    "text-xs font-medium truncate leading-relaxed",
+                    session.id === currentSessionId
+                      ? "text-blue-700 dark:text-blue-300"
+                      : "text-gray-700 dark:text-gray-300"
+                  )}
+                >
+                  {session.title}
+                </p>
+                <div className="flex items-center gap-1.5 mt-0.5">
+                  <span className="text-[10px] text-gray-400 dark:text-gray-500">
+                    {formatSessionDate(session.updated_at)}
+                  </span>
+                  {session.message_count > 0 && (
+                    <span className="text-[10px] text-gray-300 dark:text-gray-600">
+                      · {Math.ceil(session.message_count / 2)} turn
+                      {Math.ceil(session.message_count / 2) !== 1 ? "s" : ""}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={(e) => handleDelete(e, session.id)}
+                disabled={deletingId === session.id}
+                className="flex-shrink-0 opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-red-100 dark:hover:bg-red-500/10 hover:text-red-500 dark:hover:text-red-400 text-gray-400 dark:text-gray-600 transition-all disabled:opacity-50"
+                title="Delete chat"
+              >
+                {deletingId === session.id ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3 w-3" />
+                )}
+              </button>
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── Document chat ──────────────────────────────────────────────────────────────
+
+interface DocumentChatProps {
+  sessionId: string | null;
+  initialMessages: ChatMessage[];
+  onSessionCreated: (id: string, title: string) => void;
+  onMessageSaved: () => void;
+  onTitleGenerated: (sessionId: string, title: string) => void;
+  selectedTypes: DocumentType[];
+  setSelectedTypes: React.Dispatch<React.SetStateAction<DocumentType[]>>;
+  sidebarOpen: boolean;
+  onToggleSidebar: () => void;
+  isSwitchingSession: boolean;
+}
+
+function DocumentChat({
+  sessionId,
+  initialMessages,
+  onSessionCreated,
+  onMessageSaved,
+  onTitleGenerated,
+  selectedTypes,
+  setSelectedTypes,
+  sidebarOpen,
+  onToggleSidebar,
+  isSwitchingSession,
+}: DocumentChatProps) {
+  const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
   const [input, setInput] = useState("");
-  const [selectedTypes, setSelectedTypes] = useState<DocumentType[]>([]);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [editingIdx, setEditingIdx] = useState<number | null>(null);
+  const [editText, setEditText] = useState("");
+
+  const copyToClipboard = (text: string, idx: number) => {
+    navigator.clipboard.writeText(text).then(() => {
+      setCopiedIdx(idx);
+      setTimeout(() => setCopiedIdx(null), 2000);
+    });
+  };
+
+  const startEdit = (idx: number, content: string) => {
+    setEditingIdx(idx);
+    setEditText(content);
+  };
+
+  const cancelEdit = () => {
+    setEditingIdx(null);
+    setEditText("");
+  };
+
+  const submitEdit = async (idx: number) => {
+    const trimmed = editText.trim();
+    if (!trimmed || isPending) return;
+    // Truncate messages to the edited user message (remove that turn + all after)
+    setMessages((prev) => [
+      ...prev.slice(0, idx),
+      { role: "user" as const, content: trimmed },
+    ]);
+    setEditingIdx(null);
+    setEditText("");
+    let sid = sessionId;
+    if (!sid) {
+      try {
+        const sess = await apiClient.createChatSession({ title: trimmed.slice(0, 60) });
+        sid = sess.id;
+        onSessionCreated(sess.id, sess.title);
+      } catch (err) {
+        console.error("[chat] failed to create session:", err);
+      }
+    }
+    mutate({ query: trimmed, sessionId: sid, isNewSession: false });
+  };
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  // On mount the browser may restore a previously-typed value into the
-  // textarea (form restoration on reload/back-nav) WITHOUT firing onChange,
-  // leaving React state empty — which disables the send button even though
-  // text is visible. Adopt any restored value into state so the UI matches.
   useEffect(() => {
     const restored = textareaRef.current?.value;
     if (restored && !input) setInput(restored);
-    // run once on mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -382,28 +611,56 @@ export default function QueryPage() {
     el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
   }, [input]);
 
-  const { mutate, isPending } = useMutation<QueryResponse, Error, string>({
-    mutationFn: (query) =>
+  const { mutate, isPending } = useMutation<
+    QueryResponse,
+    Error,
+    { query: string; sessionId: string | null; isNewSession: boolean }
+  >({
+    mutationFn: ({ query }) =>
       apiClient.submitQuery({
         query,
         document_types: selectedTypes.length > 0 ? selectedTypes : undefined,
         top_k: 5,
         use_reranker: true,
       }),
-    onSuccess: (data) => {
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content: data.answer,
-          confidence: data.confidence,
-          citations: data.citations,
-          processingTime: data.processing_time_seconds,
-          storesSearched: data.retrieval_stats.stores_searched,
-          totalRetrieved: data.retrieval_stats.total_retrieved,
-          notes: data.notes,
-        },
-      ]);
+    onSuccess: (data, { query, sessionId: sid, isNewSession }) => {
+      const assistantMsg: AssistantMessage = {
+        role: "assistant",
+        content: data.answer,
+        confidence: data.confidence,
+        citations: data.citations,
+        processingTime: data.processing_time_seconds,
+        storesSearched: data.retrieval_stats.stores_searched,
+        totalRetrieved: data.retrieval_stats.total_retrieved,
+        notes: data.notes,
+      };
+      setMessages((prev) => [...prev, assistantMsg]);
+
+      if (sid) {
+        const activeSid = sid; // capture as string so async closure sees it non-nullable
+        ;(async () => {
+          try {
+            await apiClient.addChatMessage(activeSid, { role: "user", content: query });
+            await apiClient.addChatMessage(activeSid, {
+              role: "assistant",
+              content: data.answer,
+              confidence: data.confidence,
+              processing_time: data.processing_time_seconds,
+              stores_searched: data.retrieval_stats.stores_searched,
+              notes: data.notes ?? undefined,
+              citations: data.citations,
+            });
+            onMessageSaved();
+            if (isNewSession) {
+              apiClient.generateChatTitle(activeSid)
+                .then(({ title }) => onTitleGenerated(activeSid, title))
+                .catch(console.error);
+            }
+          } catch (err) {
+            console.error("[chat] failed to save messages to session:", err);
+          }
+        })();
+      }
     },
     onError: (error) => {
       setMessages((prev) => [
@@ -423,16 +680,30 @@ export default function QueryPage() {
     },
   });
 
-  const send = (query: string) => {
+  const send = async (query: string) => {
     const q = query.trim();
     if (!q || isPending) return;
     setMessages((prev) => [...prev, { role: "user", content: q }]);
     setInput("");
-    mutate(q);
+
+    let sid = sessionId;
+    let isNewSession = false;
+    if (!sid) {
+      try {
+        const sess = await apiClient.createChatSession({ title: q.slice(0, 60) });
+        sid = sess.id;
+        isNewSession = true;
+        setSaveError(null);
+        onSessionCreated(sess.id, sess.title);
+      } catch (err) {
+        console.error("[chat] failed to create session:", err);
+        setSaveError("Chat history unavailable — your message sent but won't be saved.");
+      }
+    }
+
+    mutate({ query: q, sessionId: sid, isNewSession });
   };
 
-  // Prefer the live textarea value over state — covers the case where the
-  // browser restored text that state hasn't adopted yet.
   const currentText = () => textareaRef.current?.value || input;
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -453,19 +724,44 @@ export default function QueryPage() {
     );
 
   const clearChat = () => setMessages([]);
-
   const turnCount = Math.ceil(messages.length / 2);
 
+  if (isSwitchingSession) {
+    return (
+      <div className="h-full flex items-center justify-center bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800">
+        <div className="flex flex-col items-center gap-3">
+          <Loader2 className="h-6 w-6 animate-spin text-blue-400" />
+          <p className="text-sm text-gray-500 dark:text-gray-400">Loading chat…</p>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="h-full flex flex-col bg-gray-900 rounded-xl border border-gray-800 shadow-xl overflow-hidden">
+    <div className="h-full flex flex-col bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 shadow-xl overflow-hidden">
       {/* ── Header ── */}
-      <div className="flex-shrink-0 border-b border-gray-800 bg-gray-900/80 backdrop-blur-sm px-5 py-3 flex items-center justify-between gap-4">
+      <div className="flex-shrink-0 border-b border-gray-200 dark:border-gray-800 bg-white/80 dark:bg-gray-900/80 backdrop-blur-sm px-5 py-3 flex items-center justify-between gap-4">
         <div className="flex items-center gap-2.5">
+          {/* Sidebar toggle */}
+          <button
+            type="button"
+            onClick={onToggleSidebar}
+            title={sidebarOpen ? "Hide chat history" : "Show chat history"}
+            className={cn(
+              "p-1.5 rounded-lg transition-all",
+              sidebarOpen
+                ? "bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400"
+                : "text-gray-400 dark:text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800"
+            )}
+          >
+            <PanelLeft className="h-4 w-4" />
+          </button>
+
           <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-blue-500/20">
             <MessageSquare className="h-3.5 w-3.5 text-white" />
           </div>
           <div>
-            <span className="text-sm font-semibold text-gray-100">
+            <span className="text-sm font-semibold text-gray-900 dark:text-gray-100">
               Document Chat
             </span>
             {turnCount > 0 && (
@@ -487,7 +783,7 @@ export default function QueryPage() {
                   "px-2.5 py-1 text-xs font-medium rounded-lg border transition-all duration-200",
                   selectedTypes.includes(value)
                     ? DOC_TYPE_COLORS[value] + " border-current shadow-sm"
-                    : "bg-gray-800/50 text-gray-400 border-gray-700/50 hover:border-gray-600 hover:text-gray-300"
+                    : "bg-gray-100 dark:bg-gray-800/50 text-gray-500 dark:text-gray-400 border-gray-300 dark:border-gray-700/50 hover:border-gray-400 dark:hover:border-gray-600 hover:text-gray-700 dark:hover:text-gray-300"
                 )}
               >
                 {label}
@@ -510,18 +806,17 @@ export default function QueryPage() {
 
       {/* ── Messages ── */}
       <div className="flex-1 overflow-y-auto px-5 py-5 space-y-5">
-        {/* Empty state */}
         {messages.length === 0 && !isPending && (
           <div className="h-full flex flex-col items-center justify-center text-center py-12">
             <div className="w-16 h-16 bg-gradient-to-br from-blue-500/20 to-indigo-600/20 rounded-2xl flex items-center justify-center mb-4 border border-blue-500/20">
               <Bot className="h-8 w-8 text-blue-400" />
             </div>
-            <p className="text-base font-medium text-gray-200 mb-1">
+            <p className="text-base font-medium text-gray-800 dark:text-gray-200 mb-1">
               Ask about your documents
             </p>
-            <p className="text-sm text-gray-500 max-w-sm mb-8">
-              I search all uploaded documents using semantic embeddings and synthesise
-              accurate answers with source citations.
+            <p className="text-sm text-gray-500 dark:text-gray-500 max-w-sm mb-8">
+              I search all uploaded documents using semantic embeddings and synthesise accurate
+              answers with source citations.
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-w-lg w-full">
               {SUGGESTED.map((q) => (
@@ -529,7 +824,7 @@ export default function QueryPage() {
                   key={q}
                   type="button"
                   onClick={() => send(q)}
-                  className="px-4 py-3 text-sm text-gray-300 bg-gray-800/50 border border-gray-700/50 rounded-xl hover:bg-gray-700/50 hover:border-gray-600 hover:text-gray-100 transition-all text-left group"
+                  className="px-4 py-3 text-sm text-gray-700 dark:text-gray-300 bg-gray-100 dark:bg-gray-800/50 border border-gray-200 dark:border-gray-700/50 rounded-xl hover:bg-gray-200 dark:hover:bg-gray-700/50 hover:border-gray-300 dark:hover:border-gray-600 hover:text-gray-900 dark:hover:text-gray-100 transition-all text-left group"
                 >
                   <span className="text-blue-400 mr-1.5 group-hover:text-blue-300">→</span>
                   {q}
@@ -539,16 +834,74 @@ export default function QueryPage() {
           </div>
         )}
 
-        {/* Chat messages */}
         {messages.map((msg, msgIdx) =>
           msg.role === "user" ? (
             /* User bubble */
-            <div key={msgIdx} className="flex items-start justify-end gap-2.5">
-              <div className="max-w-[72%] bg-blue-600 text-white text-sm px-4 py-3 rounded-2xl rounded-tr-md whitespace-pre-wrap leading-relaxed shadow-lg shadow-blue-600/10">
-                {msg.content}
-              </div>
-              <div className="flex-shrink-0 w-8 h-8 bg-gray-700 rounded-xl flex items-center justify-center">
-                <User className="h-4 w-4 text-gray-300" />
+            <div key={msgIdx} className="flex items-start justify-end gap-2.5 group/umsg">
+              {editingIdx === msgIdx ? (
+                /* ── Edit mode ── */
+                <div className="max-w-[80%] w-full space-y-2">
+                  <textarea
+                    value={editText}
+                    onChange={(e) => setEditText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitEdit(msgIdx); }
+                      if (e.key === "Escape") cancelEdit();
+                    }}
+                    autoFocus
+                    rows={Math.min(editText.split("\n").length + 1, 8)}
+                    className="w-full text-sm bg-white dark:bg-gray-800 border-2 border-blue-400 dark:border-blue-500 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500/30 outline-none resize-none text-gray-900 dark:text-gray-100 leading-relaxed shadow-sm"
+                  />
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={cancelEdit}
+                      className="px-3 py-1.5 text-xs text-gray-600 dark:text-gray-400 bg-gray-100 dark:bg-gray-800 border border-gray-300 dark:border-gray-700 rounded-lg hover:bg-gray-200 dark:hover:bg-gray-700 transition-all"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => submitEdit(msgIdx)}
+                      disabled={!editText.trim() || isPending}
+                      className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition-all flex items-center gap-1.5"
+                    >
+                      <Send className="h-3 w-3" />
+                      Send
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                /* ── Normal mode ── */
+                <div className="relative max-w-[72%]">
+                  {/* Hover actions: edit + copy */}
+                  <div className="absolute top-1 -left-[4.5rem] opacity-0 group-hover/umsg:opacity-100 transition-opacity flex gap-1">
+                    <button
+                      type="button"
+                      onClick={() => startEdit(msgIdx, msg.content)}
+                      className="p-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-sm hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-400 dark:text-gray-500 hover:text-gray-700 dark:hover:text-gray-200 transition-all"
+                      title="Edit message"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => copyToClipboard(msg.content, msgIdx)}
+                      className="p-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-sm hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-400 dark:text-gray-500 hover:text-gray-700 dark:hover:text-gray-200 transition-all"
+                      title="Copy message"
+                    >
+                      {copiedIdx === msgIdx
+                        ? <Check className="h-3 w-3 text-green-500" />
+                        : <Copy className="h-3 w-3" />}
+                    </button>
+                  </div>
+                  <div className="bg-blue-600 text-white text-sm px-4 py-3 rounded-2xl rounded-tr-md whitespace-pre-wrap leading-relaxed shadow-lg shadow-blue-600/10">
+                    {msg.content}
+                  </div>
+                </div>
+              )}
+              <div className="flex-shrink-0 w-8 h-8 bg-gray-200 dark:bg-gray-700 rounded-xl flex items-center justify-center">
+                <User className="h-4 w-4 text-gray-600 dark:text-gray-300" />
               </div>
             </div>
           ) : (
@@ -559,16 +912,14 @@ export default function QueryPage() {
               </div>
 
               <div className="max-w-[80%] min-w-[300px] space-y-2">
-                {/* Main answer card */}
-                <div className="bg-gray-800/40 border border-gray-700/40 rounded-2xl rounded-tl-md overflow-hidden backdrop-blur-sm">
-                  {/* Answer content */}
+                {/* Answer card */}
+                <div className="bg-gray-50 dark:bg-gray-800/40 border border-gray-200 dark:border-gray-700/40 rounded-2xl rounded-tl-md overflow-hidden backdrop-blur-sm">
                   <div className="px-5 py-4">
                     <RenderedAnswer content={msg.content} isError={msg.isError} />
 
-                    {/* Notes */}
-                    {msg.notes && !msg.isError && (
-                      <div className="mt-3 flex items-start gap-2 text-xs text-gray-500 bg-gray-800/40 rounded-lg px-3 py-2 border border-gray-700/30">
-                        <Info className="h-3 w-3 mt-0.5 flex-shrink-0 text-gray-600" />
+                    {msg.notes && msg.notes !== "null" && !msg.isError && (
+                      <div className="mt-3 flex items-start gap-2 text-xs text-gray-500 bg-gray-100/80 dark:bg-gray-800/40 rounded-lg px-3 py-2 border border-gray-200 dark:border-gray-700/30">
+                        <Info className="h-3 w-3 mt-0.5 flex-shrink-0 text-gray-400 dark:text-gray-600" />
                         <span className="italic leading-relaxed">{msg.notes}</span>
                       </div>
                     )}
@@ -579,16 +930,14 @@ export default function QueryPage() {
 
                   {/* Stats bar */}
                   {!msg.isError && (
-                    <div className="px-5 py-2.5 bg-gray-900/40 border-t border-gray-700/30">
+                    <div className="px-5 py-2.5 bg-gray-100/80 dark:bg-gray-900/40 border-t border-gray-200 dark:border-gray-700/30">
                       <div className="flex items-center justify-between gap-3">
-                        {/* Left: confidence + time */}
                         <div className="flex items-center gap-3">
-                          {/* Confidence indicator */}
                           {(() => {
                             const ci = confidenceInfo(msg.confidence);
                             return (
                               <div className="flex items-center gap-1.5">
-                                <div className="w-16 h-1.5 rounded-full bg-gray-700/50 overflow-hidden">
+                                <div className="w-16 h-1.5 rounded-full bg-gray-200 dark:bg-gray-700/50 overflow-hidden">
                                   <div
                                     className={cn("h-full rounded-full transition-all", ci.bg)}
                                     style={{ width: `${Math.round(msg.confidence * 100)}%` }}
@@ -601,14 +950,12 @@ export default function QueryPage() {
                             );
                           })()}
 
-                          {/* Processing time */}
-                          <div className="flex items-center gap-1 text-[10px] text-gray-500">
+                          <div className="flex items-center gap-1 text-[10px] text-gray-500 dark:text-gray-500">
                             <Clock className="h-2.5 w-2.5" />
                             {msg.processingTime}s
                           </div>
                         </div>
 
-                        {/* Right: store badges */}
                         <div className="flex items-center gap-1">
                           {msg.storesSearched.map((s) => {
                             const meta = STORE_META[s] ?? STORE_META.vector;
@@ -616,13 +963,43 @@ export default function QueryPage() {
                             return (
                               <span
                                 key={s}
-                                className={cn("inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border", meta.color)}
+                                className={cn(
+                                  "inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border",
+                                  meta.color
+                                )}
                               >
                                 <Icon className="h-2.5 w-2.5" />
                                 {meta.label}
                               </span>
                             );
                           })}
+
+                          {/* Copy response */}
+                          <button
+                            type="button"
+                            onClick={() => copyToClipboard(msg.content, msgIdx)}
+                            className="ml-1 p-1.5 rounded-lg text-gray-400 dark:text-gray-500 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-200 dark:hover:bg-gray-700/50 transition-all"
+                            title="Copy response"
+                          >
+                            {copiedIdx === msgIdx
+                              ? <Check className="h-3 w-3 text-green-500" />
+                              : <Copy className="h-3 w-3" />}
+                          </button>
+
+                          {/* Regenerate (last assistant message only) */}
+                          {msgIdx === messages.length - 1 && !isPending && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const lastUser = [...messages].slice(0, msgIdx).reverse().find((m) => m.role === "user");
+                                if (lastUser) send(lastUser.content);
+                              }}
+                              className="p-1.5 rounded-lg text-gray-400 dark:text-gray-500 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-200 dark:hover:bg-gray-700/50 transition-all"
+                              title="Regenerate response"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -632,10 +1009,10 @@ export default function QueryPage() {
                 {/* Source documents */}
                 {!msg.isError && msg.citations.length > 0 && (
                   <div className="space-y-2">
-                    {/* Quick source summary */}
                     <div className="flex flex-wrap gap-1.5">
                       {groupSources(msg.citations).map(({ filename, pages, pdfUrl }) => {
-                        const truncatedName = filename.length > 35 ? filename.slice(0, 32) + "…" : filename;
+                        const truncatedName =
+                          filename.length > 35 ? filename.slice(0, 32) + "…" : filename;
                         return pdfUrl ? (
                           <a
                             key={filename}
@@ -643,12 +1020,12 @@ export default function QueryPage() {
                             target="_blank"
                             rel="noopener noreferrer"
                             title={`${filename} — Open source PDF`}
-                            className="inline-flex items-center gap-1.5 text-[11px] bg-gray-800/50 text-gray-300 hover:text-blue-300 rounded-lg px-2.5 py-1.5 border border-gray-700/40 hover:border-blue-500/30 transition-all group"
+                            className="inline-flex items-center gap-1.5 text-[11px] bg-gray-100 dark:bg-gray-800/50 text-gray-600 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-300 rounded-lg px-2.5 py-1.5 border border-gray-200 dark:border-gray-700/40 hover:border-blue-400/50 dark:hover:border-blue-500/30 transition-all group"
                           >
                             <FileText className="h-3 w-3 text-gray-500 group-hover:text-blue-400 flex-shrink-0" />
                             <span className="font-medium truncate">{truncatedName}</span>
                             {pages.length > 0 && (
-                              <span className="text-gray-600 text-[10px]">
+                              <span className="text-gray-400 dark:text-gray-600 text-[10px]">
                                 p.{pages.join(", ")}
                               </span>
                             )}
@@ -657,12 +1034,12 @@ export default function QueryPage() {
                         ) : (
                           <span
                             key={filename}
-                            className="inline-flex items-center gap-1.5 text-[11px] bg-gray-800/50 text-gray-400 rounded-lg px-2.5 py-1.5 border border-gray-700/40"
+                            className="inline-flex items-center gap-1.5 text-[11px] bg-gray-100 dark:bg-gray-800/50 text-gray-500 dark:text-gray-400 rounded-lg px-2.5 py-1.5 border border-gray-200 dark:border-gray-700/40"
                           >
                             <FileText className="h-3 w-3 text-gray-500 flex-shrink-0" />
                             <span className="font-medium truncate">{truncatedName}</span>
                             {pages.length > 0 && (
-                              <span className="text-gray-600 text-[10px]">
+                              <span className="text-gray-400 dark:text-gray-600 text-[10px]">
                                 p.{pages.join(", ")}
                               </span>
                             )}
@@ -671,7 +1048,6 @@ export default function QueryPage() {
                       })}
                     </div>
 
-                    {/* Expandable citation details */}
                     <CitationPanel citations={msg.citations} />
                   </div>
                 )}
@@ -686,20 +1062,16 @@ export default function QueryPage() {
             <div className="flex-shrink-0 w-8 h-8 bg-gradient-to-br from-blue-500 to-indigo-600 rounded-xl flex items-center justify-center shadow-lg shadow-blue-500/20">
               <Bot className="h-4 w-4 text-white" />
             </div>
-            <div className="bg-gray-800/40 border border-gray-700/40 rounded-2xl rounded-tl-md px-5 py-4">
+            <div className="bg-gray-50 dark:bg-gray-800/40 border border-gray-200 dark:border-gray-700/40 rounded-2xl rounded-tl-md px-5 py-4">
               <div className="flex items-center gap-2">
                 <div className="flex items-center gap-1">
-                  <span
-                    className="w-2 h-2 bg-blue-400 rounded-full animate-bounce"
-                    style={{ animationDelay: "-0.3s" }}
-                  />
-                  <span
-                    className="w-2 h-2 bg-blue-400 rounded-full animate-bounce"
-                    style={{ animationDelay: "-0.15s" }}
-                  />
+                  <span className="w-2 h-2 bg-blue-400 rounded-full animate-bounce" style={{ animationDelay: "-0.3s" }} />
+                  <span className="w-2 h-2 bg-blue-400 rounded-full animate-bounce" style={{ animationDelay: "-0.15s" }} />
                   <span className="w-2 h-2 bg-blue-400 rounded-full animate-bounce" />
                 </div>
-                <span className="text-xs text-gray-500 ml-1">Searching & synthesising…</span>
+                <span className="text-xs text-gray-500 dark:text-gray-500 ml-1">
+                  Searching & synthesising…
+                </span>
               </div>
             </div>
           </div>
@@ -708,8 +1080,16 @@ export default function QueryPage() {
         <div ref={bottomRef} />
       </div>
 
+      {/* ── Save error banner ── */}
+      {saveError && (
+        <div className="mx-5 mb-0 mt-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 px-3 py-2 text-sm text-amber-700 dark:text-amber-300 flex items-center gap-2">
+          <AlertCircle className="h-4 w-4 flex-shrink-0" />
+          {saveError}
+        </div>
+      )}
+
       {/* ── Input ── */}
-      <div className="flex-shrink-0 border-t border-gray-800 bg-gray-900/80 backdrop-blur-sm px-5 py-4">
+      <div className="flex-shrink-0 border-t border-gray-200 dark:border-gray-800 bg-white/80 dark:bg-gray-900/80 backdrop-blur-sm px-5 py-4">
         <form onSubmit={handleSubmit} className="flex items-end gap-3">
           <textarea
             ref={textareaRef}
@@ -719,7 +1099,7 @@ export default function QueryPage() {
             placeholder="Ask about your documents… (Enter to send, Shift+Enter for new line)"
             rows={1}
             disabled={isPending}
-            className="flex-1 resize-none text-sm bg-gray-800/50 border border-gray-700/50 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500/50 outline-none disabled:opacity-50 overflow-y-auto leading-relaxed text-gray-100 placeholder:text-gray-500 transition-all"
+            className="flex-1 resize-none text-sm bg-gray-100 dark:bg-gray-800/50 border border-gray-200 dark:border-gray-700/50 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500/50 outline-none disabled:opacity-50 overflow-y-auto leading-relaxed text-gray-900 dark:text-gray-100 placeholder:text-gray-400 dark:placeholder:text-gray-500 transition-all"
             style={{ minHeight: "46px", maxHeight: "128px" }}
           />
           <button
@@ -727,16 +1107,147 @@ export default function QueryPage() {
             disabled={isPending || !input.trim()}
             className="flex-shrink-0 w-11 h-11 bg-gradient-to-r from-blue-500 to-indigo-600 text-white rounded-xl hover:from-blue-600 hover:to-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-all shadow-lg shadow-blue-500/20 disabled:shadow-none"
           >
-            {isPending ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Send className="h-4 w-4" />
-            )}
+            {isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
           </button>
         </form>
-        <p className="text-[10px] text-gray-600 mt-2 text-center tracking-wide">
+        <p className="text-[10px] text-gray-400 dark:text-gray-600 mt-2 text-center tracking-wide">
           BGE similarity search · Re-Ranker · Gemma 4 synthesis
         </p>
+      </div>
+    </div>
+  );
+}
+
+// ── Page ───────────────────────────────────────────────────────────────────────
+
+export default function QueryPage() {
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+  const [loadedMessages, setLoadedMessages] = useState<ChatMessage[]>([]);
+  const [selectedTypes, setSelectedTypes] = useState<DocumentType[]>([]);
+  const [switchingSession, setSwitchingSession] = useState(false);
+  const [newChatKey, setNewChatKey] = useState(0);
+
+  const loadSessions = useCallback(async () => {
+    setSessionsLoading(true);
+    try {
+      const data = await apiClient.listChatSessions();
+      setSessions(data);
+    } catch (err) {
+      console.error("[chat] failed to load sessions:", err);
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadSessions();
+  }, [loadSessions]);
+
+  const handleNewChat = () => {
+    setCurrentSessionId(null);
+    setLoadedMessages([]);
+    setNewChatKey((k) => k + 1);
+  };
+
+  const handleSwitchSession = async (sessionId: string) => {
+    if (sessionId === currentSessionId) return;
+    setSwitchingSession(true);
+    try {
+      const data = await apiClient.getChatSession(sessionId);
+      const msgs: ChatMessage[] = (data.messages as ChatMessageRecord[]).map((m) => {
+        if (m.role === "user") return { role: "user" as const, content: m.content };
+        return {
+          role: "assistant" as const,
+          content: m.content,
+          confidence: m.confidence ?? 0,
+          citations: (m.citations as CitationItem[]) ?? [],
+          processingTime: m.processing_time ?? 0,
+          storesSearched: m.stores_searched ?? [],
+          totalRetrieved: 0,
+          notes: m.notes ?? null,
+        };
+      });
+      setLoadedMessages(msgs);
+      setCurrentSessionId(sessionId);
+      setNewChatKey((k) => k + 1); // force DocumentChat remount with loaded messages
+    } catch (err) {
+      console.error("[chat] failed to switch session:", err);
+    } finally {
+      setSwitchingSession(false);
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    await apiClient.deleteChatSession(sessionId);
+    setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+    if (currentSessionId === sessionId) {
+      setCurrentSessionId(null);
+      setLoadedMessages([]);
+      setNewChatKey((k) => k + 1);
+    }
+  };
+
+  const handleSessionCreated = (id: string, title: string) => {
+    setCurrentSessionId(id);
+    setSessions((prev) => [
+      {
+        id,
+        title,
+        message_count: 0,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+      ...prev,
+    ]);
+  };
+
+  const handleMessageSaved = useCallback(() => {
+    apiClient.listChatSessions().then(setSessions).catch(console.error);
+  }, []);
+
+  const handleTitleGenerated = useCallback((sessionId: string, title: string) => {
+    setSessions((prev) =>
+      prev.map((s) => (s.id === sessionId ? { ...s, title } : s))
+    );
+  }, []);
+
+  return (
+    <div className="flex gap-3 h-full overflow-hidden">
+      {/* Sidebar */}
+      <div
+        className={cn(
+          "transition-all duration-300 flex-shrink-0 overflow-hidden",
+          sidebarOpen ? "w-64 opacity-100" : "w-0 opacity-0 pointer-events-none"
+        )}
+      >
+        <RecentChatsSidebar
+          sessions={sessions}
+          currentSessionId={currentSessionId}
+          isLoading={sessionsLoading}
+          onNewChat={handleNewChat}
+          onSessionClick={handleSwitchSession}
+          onDeleteSession={handleDeleteSession}
+        />
+      </div>
+
+      {/* Chat panel */}
+      <div className="flex-1 min-w-0">
+        <DocumentChat
+          key={newChatKey}
+          sessionId={currentSessionId}
+          initialMessages={loadedMessages}
+          onSessionCreated={handleSessionCreated}
+          onMessageSaved={handleMessageSaved}
+          onTitleGenerated={handleTitleGenerated}
+          selectedTypes={selectedTypes}
+          setSelectedTypes={setSelectedTypes}
+          sidebarOpen={sidebarOpen}
+          onToggleSidebar={() => setSidebarOpen((o) => !o)}
+          isSwitchingSession={switchingSession}
+        />
       </div>
     </div>
   );

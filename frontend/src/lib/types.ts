@@ -296,3 +296,39 @@ export interface QueryResponse {
   processing_time_seconds: number;
   notes: string | null;
 }
+
+// ── Chat session types ────────────────────────────────────────────────────────
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  confidence?: number | null;
+  processing_time?: number | null;
+  stores_searched?: string[] | null;
+  notes?: string | null;
+  citations?: CitationItem[] | null;
+  created_at: string;
+}
+
+export interface ChatSessionDetail extends ChatSession {
+  messages: ChatMessageRecord[];
+}
+
+export interface AddChatMessageRequest {
+  role: "user" | "assistant";
+  content: string;
+  confidence?: number;
+  processing_time?: number;
+  stores_searched?: string[];
+  notes?: string;
+  citations?: CitationItem[];
+}
