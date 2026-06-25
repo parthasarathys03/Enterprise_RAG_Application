@@ -1,22 +1,28 @@
 import json
 import logging
-
-import httpx
+import re
 
 from app.config import settings
+from app.services import gemma_client
 
 logger = logging.getLogger(__name__)
 
 _SYSTEM_PROMPT = (
     "You are an expert Enterprise Document Intelligence assistant. "
-    "Answer queries using ONLY the provided document context. "
-    "Always cite sources using numbered references [1], [2], etc. "
-    "Be accurate, concise, and professional. "
+    "Answer the user's question using the provided document context, which is "
+    "drawn from several specialised stores: plain document text, legal clauses, "
+    "research passages, financial tables (shown as markdown), and figures/images "
+    "(shown as a caption plus OCR text). Read ALL of the context — the answer may "
+    "lie in a table, a clause, or an image's OCR text, not just the plain text. "
+    "Synthesise across sources when needed. Cite every source you use with its "
+    "numbered reference like [1], [2]. If the context does not contain the answer, "
+    "say so plainly instead of guessing. Be accurate, specific, and professional. "
     "FORMATTING RULES FOR THE ANSWER: "
-    "1. Make all titles and section headers bold (e.g. **Title**). "
-    "2. Structure the response point by point based on full stops. Every sentence or distinct point should be its own bullet point. "
-    "3. Use HTML <u> tags (e.g. <u>important detail</u>) to underline important facts, metrics, or key takeaways. "
-    "4. Ensure the output is highly readable, using adequate spacing."
+    "1. Make all titles and section headers bold using markdown (e.g. **Title**). "
+    "2. Structure the response point by point. Every sentence or distinct point should be its own bullet point using markdown (e.g. - point). "
+    "3. Make important facts, metrics, and key takeaways bold using markdown (e.g. **1000 samples**, **Q3 revenue: $5M**). "
+    "4. Use only markdown formatting — do NOT use any HTML tags. "
+    "5. Ensure the output is highly readable with adequate spacing between sections."
 )
 
 _USER_TEMPLATE = """User Query: {query}
@@ -24,7 +30,10 @@ _USER_TEMPLATE = """User Query: {query}
 Retrieved Context:
 {context_blocks}
 
-Respond with JSON only (no markdown fences):
+Write a clear, complete answer to the query grounded in the context above, with
+inline citations like [1], [2] pointing at the numbered sources you used.
+
+Return ONLY a JSON object (no markdown fences, no text before or after it):
 {{
   "answer": "<detailed answer with inline citations [1], [2], etc.>",
   "confidence": <0.0-1.0 reflecting how well the context answers the query>,
@@ -59,19 +68,24 @@ def synthesize(query: str, chunks: list) -> dict:
         return _fallback(chunks)
 
 
+_STORE_LABELS = {
+    "vector": "Document",
+    "clause": "Legal Clause",
+    "research": "Research",
+    "table": "Table",
+    "image": "Figure/Image",
+}
+
+
 def _build_context(chunks: list) -> str:
-    store_labels = {
-        "vector": "Document",
-        "clause": "Legal Clause",
-        "research": "Research",
-        "table": "Table",
-    }
     blocks = []
     for i, chunk in enumerate(chunks, 1):
-        label = store_labels.get(chunk.store_type, "Document")
-        meta_parts = [f"Source: {chunk.document_filename}"]
+        label = _STORE_LABELS.get(chunk.store_type, "Document")
+        meta_parts = [f"Source: {chunk.document_filename or 'unknown'}"]
         if chunk.page_number:
             meta_parts.append(f"Page {chunk.page_number}")
+        if chunk.section_title:
+            meta_parts.append(f"Section: {chunk.section_title}")
         if chunk.clause_type:
             meta_parts.append(f"Type: {chunk.clause_type}")
         if chunk.risk_level:
@@ -79,62 +93,118 @@ def _build_context(chunks: list) -> str:
         if chunk.source_doi:
             meta_parts.append(f"DOI: {chunk.source_doi}")
 
-        # For table chunks prefer the compact markdown over potentially-huge raw_text.
-        # For other chunk types use up to 2000 chars so answers near the 1000-char
-        # boundary are not silently cut off.
-        if chunk.store_type == "table" and chunk.table_markdown:
-            content = chunk.table_markdown
-        else:
-            content = chunk.text[:2000]
-
+        content = _content_for_chunk(chunk)
         blocks.append(f"[{i}] {label} | {' | '.join(meta_parts)}\n{content}")
 
     return "\n\n---\n\n".join(blocks)
 
 
+def _content_for_chunk(chunk) -> str:
+    """Render the most informative text for a chunk depending on its store.
+    Tables → markdown grid; images → caption + OCR; everything else → text."""
+    store = chunk.store_type
+    if store == "table":
+        # Prefer the compact markdown grid; fall back to the summary/raw text.
+        return (chunk.table_markdown or chunk.text or "")[:3000]
+    if store == "image":
+        parts = []
+        if getattr(chunk, "caption", None):
+            parts.append(f"Caption: {chunk.caption}")
+        if getattr(chunk, "ocr_text", None):
+            parts.append(f"Text in image: {chunk.ocr_text}")
+        return ("\n".join(parts) or chunk.text or "(image)")[:3000]
+    # vector / clause / research: allow up to 2000 chars so answers near the
+    # boundary are not silently cut off.
+    return (chunk.text or "")[:2000]
+
+
 def _call_gemma(query: str, context_blocks: str) -> dict:
     user_prompt = _USER_TEMPLATE.format(query=query, context_blocks=context_blocks)
-
-    headers = {"Content-Type": "application/json"}
-    if settings.GEMMA4_API_KEY:
-        headers["Authorization"] = f"Bearer {settings.GEMMA4_API_KEY}"
-
-    payload = {
-        "model": settings.GEMMA4_MODEL_NAME,
-        "messages": [
+    raw = gemma_client.chat(
+        messages=[
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ],
-        "max_tokens": settings.GEMMA4_MAX_TOKENS,
-        "temperature": 0.1,
-    }
+        max_tokens=settings.GEMMA4_MAX_TOKENS,
+        temperature=0.1,
+    )
+    return _parse_answer(raw)
 
-    base = settings.GEMMA4_BASE_URL.rstrip("/")
-    with httpx.Client(timeout=settings.GEMMA4_TIMEOUT_SECONDS) as client:
-        resp = client.post(
-            f"{base}/chat/completions",
-            json=payload,
-            headers=headers,
-        )
-        resp.raise_for_status()
 
-    raw = resp.json()["choices"][0]["message"]["content"].strip()
+def _parse_answer(raw: str) -> dict:
+    """Turn Gemma's reply into the answer dict, tolerating the model's habits.
 
-    # Strip markdown fences if present
-    if raw.startswith("```"):
-        parts = raw.split("```")
-        raw = parts[1] if len(parts) >= 2 else raw
-        if raw.startswith("json"):
-            raw = raw[4:]
-    raw = raw.strip()
+    The CDAC Gemma endpoint frequently wraps JSON in markdown fences, appends a
+    line of commentary after the closing brace (json.loads → 'Extra data'), or
+    just answers in plain prose. We try hard to recover a structured answer, and
+    when there's no parseable JSON we keep the prose itself as the answer instead
+    of throwing it away and dumping raw chunks at the user."""
+    obj = _extract_first_json_object(raw)
+    if obj and str(obj.get("answer", "")).strip():
+        return {
+            "answer": _sanitize_html(str(obj["answer"]).strip()),
+            "confidence": _safe_float(obj.get("confidence"), 0.7),
+            "sources_used": obj.get("sources_used") or [],
+            "notes": obj.get("notes"),
+        }
 
-    parsed = json.loads(raw)
-    return {
-        "answer": str(parsed.get("answer", "")),
-        "confidence": float(parsed.get("confidence", 0.7)),
-        "sources_used": parsed.get("sources_used", []),
-        "notes": parsed.get("notes"),
-    }
+    # No usable JSON answer — salvage the prose Gemma actually produced.
+    prose = _strip_fences(raw).strip()
+    if prose:
+        # Pull any [n] citation numbers the model included inline.
+        cites = sorted({int(n) for n in re.findall(r"\[(\d+)\]", prose)})
+        return {
+            "answer": _sanitize_html(prose),
+            "confidence": 0.6,
+            "sources_used": cites,
+            "notes": None,
+        }
+
+    # Truly empty response — let the caller fall back to raw chunks.
+    raise ValueError("Gemma returned an empty response")
+
+
+def _strip_fences(text: str) -> str:
+    return re.sub(r"```(?:json)?", "", text or "").strip().strip("`").strip()
+
+
+# HTML tags Gemma sometimes generates despite markdown-only instructions.
+# Conversion order matters: convert paired tags first, then strip stragglers.
+_HTML_PAIRS = [
+    (re.compile(r"<u\s*>(.*?)</u\s*>",           re.IGNORECASE | re.DOTALL), r"**\1**"),
+    (re.compile(r"<(?:b|strong)\s*>(.*?)</(?:b|strong)\s*>", re.IGNORECASE | re.DOTALL), r"**\1**"),
+    (re.compile(r"<(?:i|em)\s*>(.*?)</(?:i|em)\s*>",         re.IGNORECASE | re.DOTALL), r"*\1*"),
+]
+_HTML_STRAY_TAG = re.compile(r"</?[a-zA-Z][^<>]{0,60}>")
+
+
+def _sanitize_html(text: str) -> str:
+    """Convert inline HTML tags to markdown equivalents; strip anything else."""
+    for pattern, replacement in _HTML_PAIRS:
+        text = pattern.sub(replacement, text)
+    return _HTML_STRAY_TAG.sub("", text)
+
+
+def _extract_first_json_object(text: str) -> dict:
+    """Parse the first JSON object from an LLM reply, tolerating markdown fences
+    and trailing prose after the closing brace (raw_decode reads just the first
+    value)."""
+    cleaned = _strip_fences(text)
+    start = cleaned.find("{")
+    if start == -1:
+        return {}
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(cleaned[start:])
+        return obj if isinstance(obj, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _safe_float(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _fallback(chunks: list) -> dict:

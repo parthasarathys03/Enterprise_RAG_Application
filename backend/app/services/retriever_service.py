@@ -88,18 +88,29 @@ def retrieve(
 
     flags = _select_stores(document_types, use_intent, intent)
 
+    store_queries = {
+        "vector": _query_vector_store,
+        "clause": _query_clause_store,
+        "research": _query_document_store,
+        "table": _query_table_store,
+        "image": _query_image_store,
+    }
+
     results: list = []
     with get_db() as conn:
-        if flags["vector"]:
-            results.extend(_query_vector_store(conn, query_embedding, document_types, document_id, top_k_per_store))
-        if flags["clause"]:
-            results.extend(_query_clause_store(conn, query_embedding, document_types, document_id, top_k_per_store))
-        if flags["research"]:
-            results.extend(_query_document_store(conn, query_embedding, document_types, document_id, top_k_per_store))
-        if flags["table"]:
-            results.extend(_query_table_store(conn, query_embedding, document_types, document_id, top_k_per_store))
-        if flags["image"]:
-            results.extend(_query_image_store(conn, query_embedding, document_types, document_id, top_k_per_store))
+        for store_key, query_fn in store_queries.items():
+            if not flags.get(store_key):
+                continue
+            try:
+                results.extend(
+                    query_fn(conn, query_embedding, document_types, document_id, top_k_per_store)
+                )
+            except Exception as exc:
+                # Isolate per-store failures: a missing column, empty store, or
+                # transient error in one store must not wipe out results from the
+                # others. Roll back so the connection stays usable for the rest.
+                logger.warning("Store '%s' query failed (skipping): %s", store_key, exc)
+                conn.rollback()
 
     results.sort(key=lambda c: c.distance)
     return results
