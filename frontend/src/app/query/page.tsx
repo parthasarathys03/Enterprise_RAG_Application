@@ -88,18 +88,10 @@ const SUGGESTED = [
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
-<<<<<<< Updated upstream
-function groupSources(citations: CitationItem[]) {
-  const map = new Map<
-    string,
-    { pages: Set<number>; pdfUrl: string | null; storeType: string; maxScore: number }
-  >();
-=======
 function groupSources(
   citations: CitationItem[]
 ): { filename: string; pages: number[]; pdfUrl: string | null; imageUrl: string | null; storeType: string; relevanceScore: number }[] {
   const map = new Map<string, { pages: Set<number>; pdfUrl: string | null; imageUrl: string | null; storeType: string; maxScore: number }>();
->>>>>>> Stashed changes
   citations.forEach((c) => {
     if (!map.has(c.filename)) {
       map.set(c.filename, { pages: new Set(), pdfUrl: null, imageUrl: null, storeType: c.store_type, maxScore: c.relevance_score });
@@ -1051,12 +1043,6 @@ function DocumentChat({
                 {!msg.isError && msg.citations.length > 0 && (
                   <div className="space-y-2">
                     <div className="flex flex-wrap gap-1.5">
-<<<<<<< Updated upstream
-                      {groupSources(msg.citations).map(({ filename, pages, pdfUrl }) => {
-                        const truncatedName =
-                          filename.length > 35 ? filename.slice(0, 32) + "…" : filename;
-                        return pdfUrl ? (
-=======
                       {groupSources(msg.citations).map(({ filename, pages, pdfUrl, imageUrl, storeType }) => {
                         const truncatedName = filename.length > 35 ? filename.slice(0, 32) + "…" : filename;
                         const isImageSource = storeType === "image" && imageUrl;
@@ -1066,24 +1052,18 @@ function DocumentChat({
                           : `${filename} — Open source PDF`;
 
                         return linkHref ? (
->>>>>>> Stashed changes
                           <a
                             key={filename}
                             href={linkHref}
                             target="_blank"
                             rel="noopener noreferrer"
-<<<<<<< Updated upstream
-                            title={`${filename} — Open source PDF`}
-                            className="inline-flex items-center gap-1.5 text-[11px] bg-gray-100 dark:bg-gray-800/50 text-gray-600 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-300 rounded-lg px-2.5 py-1.5 border border-gray-200 dark:border-gray-700/40 hover:border-blue-400/50 dark:hover:border-blue-500/30 transition-all group"
-=======
                             title={linkTitle}
                             className={cn(
                               "inline-flex items-center gap-1.5 text-[11px] rounded-lg px-2.5 py-1.5 border transition-all group",
                               isImageSource
                                 ? "bg-pink-500/5 text-gray-300 hover:text-pink-300 border-pink-700/30 hover:border-pink-500/40"
-                                : "bg-gray-800/50 text-gray-300 hover:text-blue-300 border-gray-700/40 hover:border-blue-500/30"
+                                : "bg-gray-100 dark:bg-gray-800/50 text-gray-600 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-300 border-gray-200 dark:border-gray-700/40 hover:border-blue-400/50 dark:hover:border-blue-500/30"
                             )}
->>>>>>> Stashed changes
                           >
                             <FileText className={cn("h-3 w-3 flex-shrink-0", isImageSource ? "text-pink-500/60 group-hover:text-pink-400" : "text-gray-500 group-hover:text-blue-400")} />
                             <span className="font-medium truncate">{truncatedName}</span>
