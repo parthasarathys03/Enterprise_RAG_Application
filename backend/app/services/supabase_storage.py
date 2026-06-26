@@ -10,11 +10,15 @@ def _client():
 
 
 def upload_file(bucket: str, path: str, content: bytes, content_type: str = "application/pdf") -> str:
-    """Upload bytes to Supabase Storage. Returns the storage path."""
+    """Upload bytes to Supabase Storage. Returns the storage path.
+
+    Uses upsert so re-ingestion / reprocessing of the same document_id (which
+    yields deterministic paths like images/<doc_id>/<idx>.png) overwrites the
+    existing object instead of failing with a 409 "already exists"."""
     _client().storage.from_(bucket).upload(
         path=path,
         file=content,
-        file_options={"content-type": content_type, "upsert": "false"},
+        file_options={"content-type": content_type, "upsert": "true"},
     )
     logger.info("Uploaded to storage: %s/%s", bucket, path)
     return path
