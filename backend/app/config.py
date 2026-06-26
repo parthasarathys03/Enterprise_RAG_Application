@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     GEMMA4_CONNECT_TIMEOUT_SECONDS: int = 10   # fail fast when the endpoint is down
     GEMMA4_MAX_RETRIES: int = 2                # retries on transient 5xx / connect errors
     GEMMA4_MAX_TOKENS: int = 2048
+    # Max parallel Gemma calls from the async query path. Excess requests queue
+    # rather than flooding the CDAC endpoint with parallel connections.
+    GEMMA4_MAX_CONCURRENT: int = 5
     # Use the LLM to classify query intent (which stores to search). Off by
     # default: it adds a full Gemma round-trip on the critical path, and the
     # rule-based fallback is instant and recall-safe (searches all stores when

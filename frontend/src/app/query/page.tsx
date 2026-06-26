@@ -88,24 +88,33 @@ const SUGGESTED = [
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
+<<<<<<< Updated upstream
 function groupSources(citations: CitationItem[]) {
   const map = new Map<
     string,
     { pages: Set<number>; pdfUrl: string | null; storeType: string; maxScore: number }
   >();
+=======
+function groupSources(
+  citations: CitationItem[]
+): { filename: string; pages: number[]; pdfUrl: string | null; imageUrl: string | null; storeType: string; relevanceScore: number }[] {
+  const map = new Map<string, { pages: Set<number>; pdfUrl: string | null; imageUrl: string | null; storeType: string; maxScore: number }>();
+>>>>>>> Stashed changes
   citations.forEach((c) => {
     if (!map.has(c.filename)) {
-      map.set(c.filename, { pages: new Set(), pdfUrl: null, storeType: c.store_type, maxScore: c.relevance_score });
+      map.set(c.filename, { pages: new Set(), pdfUrl: null, imageUrl: null, storeType: c.store_type, maxScore: c.relevance_score });
     }
     const entry = map.get(c.filename)!;
     if (c.page_number != null) entry.pages.add(c.page_number);
     if (c.pdf_url && !entry.pdfUrl) entry.pdfUrl = c.pdf_url;
+    if (c.store_type === "image" && c.image_url && !entry.imageUrl) entry.imageUrl = c.image_url;
     if (c.relevance_score > entry.maxScore) entry.maxScore = c.relevance_score;
   });
-  return Array.from(map.entries()).map(([filename, { pages, pdfUrl, storeType, maxScore }]) => ({
+  return Array.from(map.entries()).map(([filename, { pages, pdfUrl, imageUrl, storeType, maxScore }]) => ({
     filename,
     pages: Array.from(pages).sort((a, b) => a - b),
     pdfUrl,
+    imageUrl,
     storeType,
     relevanceScore: maxScore,
   }));
@@ -388,6 +397,38 @@ function CitationPanel({ citations }: { citations: CitationItem[] }) {
                         <ExternalLink className="h-2.5 w-2.5" />
                         Open source PDF
                       </a>
+                    )}
+
+                    {/* Image preview + link — shown for image-store citations */}
+                    {c.store_type === "image" && c.image_url && (
+                      <div className="mt-3 space-y-1.5">
+                        <a
+                          href={c.image_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="Open image in new tab"
+                          className="block w-fit"
+                        >
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={c.image_url}
+                            alt={c.caption || "Referenced image"}
+                            className="max-h-48 max-w-full rounded-lg border border-gray-700/50 object-contain bg-gray-900/40 hover:opacity-80 hover:border-blue-500/40 transition-all cursor-pointer"
+                            onError={(e) => {
+                              (e.currentTarget as HTMLImageElement).style.display = "none";
+                            }}
+                          />
+                        </a>
+                        <a
+                          href={c.image_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[10px] text-pink-400 hover:text-pink-300 transition-colors"
+                        >
+                          <ExternalLink className="h-2.5 w-2.5" />
+                          View image in new tab
+                        </a>
+                      </div>
                     )}
                   </div>
                 )}
@@ -1010,26 +1051,48 @@ function DocumentChat({
                 {!msg.isError && msg.citations.length > 0 && (
                   <div className="space-y-2">
                     <div className="flex flex-wrap gap-1.5">
+<<<<<<< Updated upstream
                       {groupSources(msg.citations).map(({ filename, pages, pdfUrl }) => {
                         const truncatedName =
                           filename.length > 35 ? filename.slice(0, 32) + "…" : filename;
                         return pdfUrl ? (
+=======
+                      {groupSources(msg.citations).map(({ filename, pages, pdfUrl, imageUrl, storeType }) => {
+                        const truncatedName = filename.length > 35 ? filename.slice(0, 32) + "…" : filename;
+                        const isImageSource = storeType === "image" && imageUrl;
+                        const linkHref = isImageSource ? imageUrl : pdfUrl;
+                        const linkTitle = isImageSource
+                          ? `${filename} — View image`
+                          : `${filename} — Open source PDF`;
+
+                        return linkHref ? (
+>>>>>>> Stashed changes
                           <a
                             key={filename}
-                            href={pdfUrl}
+                            href={linkHref}
                             target="_blank"
                             rel="noopener noreferrer"
+<<<<<<< Updated upstream
                             title={`${filename} — Open source PDF`}
                             className="inline-flex items-center gap-1.5 text-[11px] bg-gray-100 dark:bg-gray-800/50 text-gray-600 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-300 rounded-lg px-2.5 py-1.5 border border-gray-200 dark:border-gray-700/40 hover:border-blue-400/50 dark:hover:border-blue-500/30 transition-all group"
+=======
+                            title={linkTitle}
+                            className={cn(
+                              "inline-flex items-center gap-1.5 text-[11px] rounded-lg px-2.5 py-1.5 border transition-all group",
+                              isImageSource
+                                ? "bg-pink-500/5 text-gray-300 hover:text-pink-300 border-pink-700/30 hover:border-pink-500/40"
+                                : "bg-gray-800/50 text-gray-300 hover:text-blue-300 border-gray-700/40 hover:border-blue-500/30"
+                            )}
+>>>>>>> Stashed changes
                           >
-                            <FileText className="h-3 w-3 text-gray-500 group-hover:text-blue-400 flex-shrink-0" />
+                            <FileText className={cn("h-3 w-3 flex-shrink-0", isImageSource ? "text-pink-500/60 group-hover:text-pink-400" : "text-gray-500 group-hover:text-blue-400")} />
                             <span className="font-medium truncate">{truncatedName}</span>
                             {pages.length > 0 && (
                               <span className="text-gray-400 dark:text-gray-600 text-[10px]">
                                 p.{pages.join(", ")}
                               </span>
                             )}
-                            <ExternalLink className="h-2.5 w-2.5 text-gray-600 group-hover:text-blue-400" />
+                            <ExternalLink className={cn("h-2.5 w-2.5", isImageSource ? "text-pink-500/50 group-hover:text-pink-400" : "text-gray-600 group-hover:text-blue-400")} />
                           </a>
                         ) : (
                           <span

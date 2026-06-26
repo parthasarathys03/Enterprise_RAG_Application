@@ -1,3 +1,4 @@
+import asyncio
 import time
 import logging
 from typing import Optional
@@ -110,7 +111,11 @@ class QueryResponse(BaseModel):
 
 
 @router.post("/query", response_model=QueryResponse)
-def query_documents(req: QueryRequest):
+async def query_documents(req: QueryRequest):
+    """Async handler — blocking DB/rerank work runs in a thread pool so the
+    event loop stays free to accept new connections from other users. The Gemma
+    call uses an AsyncClient + semaphore so concurrent requests queue gracefully
+    instead of exhausting threads or flooding the CDAC endpoint."""
     start = time.time()
 
     if req.document_types:
@@ -118,27 +123,43 @@ def query_documents(req: QueryRequest):
         if invalid:
             raise HTTPException(status_code=400, detail=f"Invalid document_types: {sorted(invalid)}")
 
+    # Retrieval: blocking psycopg2 + BGE embedding — run in thread pool
     try:
         _t = time.time()
-        retrieved = retriever_service.retrieve(
+        retrieved = await asyncio.to_thread(
+            retriever_service.retrieve,
             query=req.query,
             document_types=req.document_types,
             document_id=req.document_id,
             top_k_per_store=15,
         )
         logger.info("STAGE retrieve: %.2fs (%d chunks)", time.time() - _t, len(retrieved))
+    except OSError as e:
+        # Windows error 1455 = page file too small to create a new thread.
+        # Threads should have been pre-created at startup so this should not
+        # happen, but guard against it so the user gets a retriable 503.
+        if getattr(e, "winerror", None) == 1455 or "paging file" in str(e).lower():
+            logger.error("Windows page-file exhaustion during retrieval: %s", e)
+            raise HTTPException(
+                status_code=503,
+                detail="Server is under memory pressure — please retry in a moment.",
+            )
+        logger.exception("Retrieval failed (OSError)")
+        raise HTTPException(status_code=500, detail=f"Retrieval failed: {e}")
     except Exception as e:
         logger.exception("Retrieval failed")
         raise HTTPException(status_code=500, detail=f"Retrieval failed: {e}")
 
-    # Multi-PDF graph expansion (best-effort, no-op when Neo4j down). Skip when the
-    # caller pinned a single document — expanding to other docs would be wrong then.
+    # Multi-PDF graph expansion (best-effort, no-op when Neo4j down). Skip when
+    # the caller pinned a single document — expanding to other docs is wrong then.
     graph_expanded = 0
     if retrieved and not req.document_id:
         try:
             _t = time.time()
-            extra = retriever_service.graph_expanded_chunks(
-                req.query, retrieved, document_types=req.document_types,
+            extra = await asyncio.to_thread(
+                retriever_service.graph_expanded_chunks,
+                req.query, retrieved,
+                document_types=req.document_types,
             )
             if extra:
                 retrieved.extend(extra)
@@ -162,17 +183,19 @@ def query_documents(req: QueryRequest):
             processing_time_seconds=round(time.time() - start, 2),
         )
 
-    # Balanced per-store pool → cross-encoder rerank (or RRF fallback)
+    # Balanced per-store pool → cross-encoder rerank (CPU-heavy) — thread pool
     _t = time.time()
-    final_chunks, pool_size = _rank_chunks(req.query, retrieved, req.top_k, req.use_reranker)
+    final_chunks, pool_size = await asyncio.to_thread(
+        _rank_chunks, req.query, retrieved, req.top_k, req.use_reranker
+    )
     logger.info("STAGE rank: %.2fs (pool=%d)", time.time() - _t, pool_size)
 
     stores_searched = list({c.store_type for c in retrieved})
 
-    # Synthesize answer
+    # Synthesis — async Gemma call (non-blocking, semaphore-limited)
     try:
         _t = time.time()
-        synthesis = synthesis_service.synthesize(req.query, final_chunks)
+        synthesis = await synthesis_service.synthesize(req.query, final_chunks)
         logger.info("STAGE synthesize: %.2fs", time.time() - _t)
     except Exception as e:
         logger.exception("Synthesis failed")

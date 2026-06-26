@@ -42,7 +42,7 @@ Return ONLY a JSON object (no markdown fences, no text before or after it):
 }}"""
 
 
-def synthesize(query: str, chunks: list) -> dict:
+async def synthesize(query: str, chunks: list) -> dict:
     """Generate synthesized answer with citations. Falls back if Gemma unavailable."""
     if not chunks:
         return {
@@ -62,7 +62,7 @@ def synthesize(query: str, chunks: list) -> dict:
         return _fallback(chunks)
 
     try:
-        return _call_gemma(query, context_blocks)
+        return await _call_gemma(query, context_blocks)
     except Exception as e:
         logger.warning("Gemma synthesis failed (%s), using fallback", e)
         return _fallback(chunks)
@@ -118,9 +118,9 @@ def _content_for_chunk(chunk) -> str:
     return (chunk.text or "")[:2000]
 
 
-def _call_gemma(query: str, context_blocks: str) -> dict:
+async def _call_gemma(query: str, context_blocks: str) -> dict:
     user_prompt = _USER_TEMPLATE.format(query=query, context_blocks=context_blocks)
-    raw = gemma_client.chat(
+    raw = await gemma_client.chat_async(
         messages=[
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
