@@ -45,6 +45,111 @@ function ImageThumb({ src, alt }: ImageThumbProps) {
   );
 }
 
+// ── Text helpers ──────────────────────────────────────────────────────────────
+
+// The vision model sometimes returns the whole analysis as a fenced JSON blob
+// (```json {"caption": "...", "ocr_text": "..."} ```) stored verbatim in `caption`.
+// Pull the human fields back out so we never dump raw JSON at the user.
+function unescape(s: string): string {
+  return s
+    .replace(/\\n/g, "\n")
+    .replace(/\\t/g, " ")
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, "\\")
+    .trim();
+}
+
+function parseImageMeta(rawCaption: string, rawOcr: string | null) {
+  let caption = (rawCaption ?? "").trim();
+  let ocr = (rawOcr ?? "").trim();
+
+  // Strip ```json … ``` (or plain ``` … ```) fences before attempting a parse.
+  const fence = caption.match(/^```(?:json)?\s*([\s\S]*?)\s*```?$/i);
+  const candidate = (fence ? fence[1] : caption).trim();
+
+  let parsed = false;
+  // 1) Try strict JSON first (well-formed responses).
+  if (candidate.startsWith("{") || candidate.startsWith("[")) {
+    try {
+      const obj = JSON.parse(candidate);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        if (typeof obj.caption === "string") caption = obj.caption.trim();
+        if (typeof obj.ocr_text === "string" && !ocr) ocr = obj.ocr_text.trim();
+        parsed = true;
+      }
+    } catch {
+      /* fall through to lenient parse */
+    }
+  }
+
+  // 2) Lenient regex parse for the model's frequent malformed pseudo-JSON,
+  //    e.g. {caption: A digital cert 'X' ..., ocr_text: "FOUNDATIONS\n..."}
+  //    where keys/values may be unquoted and contain stray apostrophes.
+  if (!parsed && /["']?caption["']?\s*:/.test(candidate)) {
+    const capMatch = candidate.match(
+      /["']?caption["']?\s*:\s*["']?([\s\S]*?)["']?\s*,\s*["']?ocr_text["']?\s*:/i
+    );
+    const ocrMatch = candidate.match(
+      /["']?ocr_text["']?\s*:\s*["']?([\s\S]*?)["']?\s*}?\s*$/i
+    );
+    if (capMatch) caption = unescape(capMatch[1]);
+    if (ocrMatch && !rawOcr) ocr = unescape(ocrMatch[1]);
+  } else if (parsed) {
+    caption = unescape(caption);
+    ocr = unescape(ocr);
+  }
+
+  return { caption: caption.trim(), ocr: ocr.trim() };
+}
+
+// OCR of repeating layouts (borders, watermarks) yields the same phrase 100×.
+// Collapse any run of a 1–4 word unit repeated ≥3 times into "unit ×N".
+function condenseRepeats(text: string): string {
+  const tokens = text.split(/\s+/).filter(Boolean);
+  const out: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    let bestW = 0;
+    let bestCount = 0;
+    for (let w = 1; w <= 4 && i + w <= tokens.length; w++) {
+      const unit = tokens.slice(i, i + w).join(" ");
+      let count = 1;
+      while (
+        i + (count + 1) * w <= tokens.length &&
+        tokens.slice(i + count * w, i + (count + 1) * w).join(" ") === unit
+      ) {
+        count++;
+      }
+      if (count >= 3 && count * w > bestCount * bestW) {
+        bestW = w;
+        bestCount = count;
+      }
+    }
+    if (bestW > 0) {
+      out.push(`${tokens.slice(i, i + bestW).join(" ")} ×${bestCount}`);
+      i += bestW * bestCount;
+    } else {
+      out.push(tokens[i]);
+      i++;
+    }
+  }
+  return out.join(" ");
+}
+
+// Bold quoted spans ('…' / "…") so titles/named entities stand out in the caption.
+function renderHighlighted(text: string) {
+  const parts = text.split(/('[^']+'|"[^"]+")/g);
+  return parts.map((part, idx) =>
+    /^['"][\s\S]+['"]$/.test(part) ? (
+      <strong key={idx} className="font-semibold text-gray-800 dark:text-gray-100">
+        {part.slice(1, -1)}
+      </strong>
+    ) : (
+      <span key={idx}>{part}</span>
+    )
+  );
+}
+
 // ── CaptionBlock ────────────────────────────────────────────────────────────
 
 interface CaptionBlockProps {
@@ -57,13 +162,16 @@ function CaptionBlock({ caption }: CaptionBlockProps) {
 
   return (
     <div>
+      <span className="block text-[9px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500 mb-0.5">
+        Description
+      </span>
       <p
         className={cn(
           "text-xs text-gray-600 dark:text-gray-300 leading-relaxed",
           !expanded && isLong && "line-clamp-3"
         )}
       >
-        {caption}
+        {renderHighlighted(caption)}
       </p>
       {isLong && (
         <button
@@ -85,6 +193,7 @@ interface OcrBlockProps {
 
 function OcrBlock({ text }: OcrBlockProps) {
   const [open, setOpen] = useState(false);
+  const condensed = condenseRepeats(text);
 
   return (
     <div className="mt-2">
@@ -99,8 +208,8 @@ function OcrBlock({ text }: OcrBlockProps) {
         />
       </button>
       {open && (
-        <pre className="mt-1 text-[11px] text-gray-500 dark:text-gray-400 bg-gray-50 dark:bg-gray-800/60 rounded p-2 max-h-40 overflow-y-auto whitespace-pre-wrap break-words">
-          {text}
+        <pre className="mt-1 text-[11px] text-gray-500 dark:text-gray-400 bg-gray-50 dark:bg-gray-800/60 rounded p-2 max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono">
+          {condensed}
         </pre>
       )}
     </div>
@@ -114,7 +223,8 @@ interface ImageCardProps {
 }
 
 function ImageCard({ item }: ImageCardProps) {
-  const { image_index, page_number, width, height, caption, ocr_text, image_url } = item;
+  const { image_index, page_number, width, height, image_url } = item;
+  const { caption, ocr } = parseImageMeta(item.caption, item.ocr_text);
 
   return (
     <div className="rounded-lg border border-gray-100 dark:border-gray-800 bg-white dark:bg-gray-900 overflow-hidden">
@@ -149,7 +259,7 @@ function ImageCard({ item }: ImageCardProps) {
         )}
 
         {/* OCR disclosure */}
-        {ocr_text ? <OcrBlock text={ocr_text} /> : null}
+        {ocr ? <OcrBlock text={ocr} /> : null}
       </div>
     </div>
   );

@@ -232,14 +232,14 @@ function DocumentDetailPanel({ doc }: { doc: PipelineDocumentDetail }) {
 
   if (!hasParsingResult) {
     return (
-      <div className="rounded-xl bg-gray-50 border border-gray-100 px-4 py-3 text-xs text-gray-400 text-center">
+      <div className="rounded-xl bg-gray-50 dark:bg-gray-800/40 border border-gray-100 dark:border-gray-800 px-4 py-3 text-xs text-gray-400 dark:text-gray-500 text-center">
         No stage results yet — document is queued.
       </div>
     );
   }
 
   return (
-    <div className="rounded-xl bg-gray-50 border border-gray-100 overflow-hidden divide-y divide-gray-100">
+    <div className="rounded-xl bg-gray-50 dark:bg-gray-800/40 border border-gray-100 dark:border-gray-800 overflow-hidden divide-y divide-gray-100 dark:divide-gray-800">
 
       {/* ── Parsing ── */}
       {hasParsingResult && (
@@ -290,20 +290,20 @@ function DocumentDetailPanel({ doc }: { doc: PipelineDocumentDetail }) {
             </span>
             {doc.router_confidence != null && (
               <div className="flex items-center gap-2">
-                <div className="w-24 h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                <div className="w-24 h-1.5 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden">
                   <div
                     className="h-full bg-blue-500 rounded-full"
                     style={{ width: `${doc.router_confidence * 100}%` }}
                   />
                 </div>
-                <span className="text-xs text-gray-600">
+                <span className="text-xs text-gray-600 dark:text-gray-300">
                   {(doc.router_confidence * 100).toFixed(0)}% confidence
                 </span>
               </div>
             )}
           </div>
           {!isLoading && docDetail?.router_reasoning && (
-            <p className="text-xs text-gray-500 leading-relaxed line-clamp-3 italic">
+            <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed line-clamp-3 italic">
               &ldquo;{docDetail.router_reasoning}&rdquo;
             </p>
           )}
@@ -338,7 +338,7 @@ function DocumentDetailPanel({ doc }: { doc: PipelineDocumentDetail }) {
             <SectionHeader label="Knowledge Store" timing={timings.storing} />
             <Link
               href={`/documents/${doc.document_id}`}
-              className="flex items-center gap-1 text-xs text-blue-600 hover:text-blue-700 font-medium"
+              className="flex items-center gap-1 text-xs text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 font-medium"
               onClick={(e) => e.stopPropagation()}
             >
               View document
@@ -359,11 +359,11 @@ function DocumentDetailPanel({ doc }: { doc: PipelineDocumentDetail }) {
               <Pill label="Research Chunks" value={String(doc.research_chunks)} accent="orange" />
             )}
             {doc.vector_chunks === 0 && doc.table_count === 0 && doc.clause_count === 0 && doc.research_chunks === 0 && (
-              <span className="text-xs text-gray-400">No chunks stored</span>
+              <span className="text-xs text-gray-400 dark:text-gray-500">No chunks stored</span>
             )}
           </div>
           {!isLoading && docDetail?.doc_summary && (
-            <p className="text-xs text-gray-500 leading-relaxed line-clamp-3 mt-1">
+            <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed line-clamp-3 mt-1">
               {docDetail.doc_summary}
             </p>
           )}
@@ -658,7 +658,7 @@ function StageDetailContent({
             </div>
           )}
           {docDetailLoading ? (
-            <p className="text-xs text-gray-400 italic">Loading reasoning…</p>
+            <p className="text-xs text-gray-400 dark:text-gray-500 italic">Loading reasoning…</p>
           ) : docDetail?.router_reasoning ? (
             <div className="rounded-lg bg-gray-50 dark:bg-gray-800/60 border border-gray-100 dark:border-gray-700 px-3 py-2.5">
               <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed italic">
@@ -667,7 +667,7 @@ function StageDetailContent({
             </div>
           ) : null}
           {!doc.document_type && (
-            <span className="text-xs text-gray-400">No classification details available</span>
+            <span className="text-xs text-gray-400 dark:text-gray-500">No classification details available</span>
           )}
         </div>
       </>
@@ -706,7 +706,7 @@ function StageDetailContent({
           <div className="flex justify-end">
             <Link
               href={`/documents/${doc.document_id}`}
-              className="flex items-center gap-1 text-xs text-blue-600 hover:text-blue-700 font-medium"
+              className="flex items-center gap-1 text-xs text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 font-medium"
               onClick={(e) => e.stopPropagation()}
             >
               View document <ExternalLink className="h-3 w-3" />
@@ -718,7 +718,7 @@ function StageDetailContent({
             {doc.clause_count > 0 && <Pill label="Clauses" value={String(doc.clause_count)} accent="purple" />}
             {doc.research_chunks > 0 && <Pill label="Research Chunks" value={String(doc.research_chunks)} accent="orange" />}
             {isCompleted && doc.vector_chunks === 0 && doc.table_count === 0 && doc.clause_count === 0 && doc.research_chunks === 0 && (
-              <span className="text-xs text-gray-400">No chunks stored</span>
+              <span className="text-xs text-gray-400 dark:text-gray-500">No chunks stored</span>
             )}
           </div>
           {!docDetailLoading && docDetail?.doc_summary && (
@@ -761,9 +761,9 @@ function StageDetailContent({
 function SectionHeader({ label, timing }: { label: string; timing?: number }) {
   return (
     <div className="flex items-center justify-between">
-      <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide">{label}</p>
+      <p className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wide">{label}</p>
       {timing != null && (
-        <span className="text-xs text-gray-400 tabular-nums">{fmtTime(timing)}</span>
+        <span className="text-xs text-gray-400 dark:text-gray-500 tabular-nums">{fmtTime(timing)}</span>
       )}
     </div>
   );
@@ -781,10 +781,10 @@ function Pill({
   dimmed?: boolean;
 }) {
   const accentStyles: Record<string, string> = {
-    blue: "bg-blue-50 text-blue-700 border-blue-200",
-    green: "bg-green-50 text-green-700 border-green-200",
-    purple: "bg-purple-50 text-purple-700 border-purple-200",
-    orange: "bg-orange-50 text-orange-700 border-orange-200",
+    blue: "bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-900",
+    green: "bg-green-50 dark:bg-green-950/40 text-green-700 dark:text-green-300 border-green-200 dark:border-green-900",
+    purple: "bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-900",
+    orange: "bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 border-orange-200 dark:border-orange-900",
   };
   return (
     <span
@@ -793,11 +793,11 @@ function Pill({
         accent
           ? accentStyles[accent]
           : dimmed
-            ? "bg-gray-100 text-gray-400 border-gray-200"
-            : "bg-white text-gray-700 border-gray-200"
+            ? "bg-gray-100 dark:bg-gray-800 text-gray-400 dark:text-gray-500 border-gray-200 dark:border-gray-700"
+            : "bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-200 border-gray-200 dark:border-gray-700"
       )}
     >
-      <span className="text-gray-400 font-normal">{label}:</span>
+      <span className="text-gray-400 dark:text-gray-500 font-normal">{label}:</span>
       {value}
     </span>
   );

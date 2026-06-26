@@ -134,9 +134,15 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                 if records:
                     img_embs = _embed(embed_texts)
                     store_images(document_id, records, img_embs)
+                else:
+                    logger.warning(
+                        "[%s] %d image(s) detected but 0 records built — all uploads/captions failed",
+                        document_id, len(parsed_doc.images),
+                    )
                 logger.info("[%s] Stored %d images", document_id, len(records))
             except Exception as img_exc:
-                logger.warning("[%s] Image stage failed (non-fatal): %s", document_id, img_exc)
+                logger.error("[%s] Image stage failed (non-fatal):\n%s",
+                             document_id, traceback.format_exc())
             job_repo.update_job(
                 job_id, "images", progress=100,
                 stage_timing=("images", time.monotonic() - t0),
