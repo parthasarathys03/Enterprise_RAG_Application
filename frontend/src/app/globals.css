@@ -71,4 +71,15 @@
   .dark select option {
     @apply bg-gray-800 text-gray-100;
   }
+
+  /* Hide scrollbars app-wide while keeping scroll functional */
+  * {
+    scrollbar-width: none;        /* Firefox */
+    -ms-overflow-style: none;     /* IE/old Edge */
+  }
+  *::-webkit-scrollbar {
+    display: none;                /* Chrome/Safari/Edge */
+    width: 0;
+    height: 0;
+  }
 }

@@ -409,11 +409,30 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         if temp_file and temp_file.exists():
             temp_file.unlink()
 
-        # Retry on transient errors (DB/network issues)
-        if self.request.retries < self.max_retries:
+        # Only retry transient errors (network blips, temporary DB issues).
+        # Permanent errors (file not found, auth denied) will never succeed on retry.
+        if not _is_permanent_error(exc) and self.request.retries < self.max_retries:
             raise self.retry(exc=exc)
 
         raise
+
+
+def _is_permanent_error(exc: Exception) -> bool:
+    """Returns True for errors that retrying will never fix (file missing, auth denied)."""
+    try:
+        # storage3 StorageException stores the response dict as args[0]
+        if exc.args:
+            info = exc.args[0]
+            if isinstance(info, dict):
+                status = info.get("statusCode") or info.get("status_code")
+                if status and int(status) in (400, 401, 403, 404):
+                    return True
+                if "not_found" in str(info.get("error", "")).lower():
+                    return True
+    except Exception:
+        pass
+    exc_str = str(exc).lower()
+    return "not_found" in exc_str or "object not found" in exc_str
 
 
 def _prescan_pages(local_path: str) -> list[dict]:

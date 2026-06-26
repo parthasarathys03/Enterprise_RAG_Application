@@ -37,7 +37,6 @@ import type {
   DocumentType,
   QueryResponse,
 } from "@/lib/types";
-import { DOC_TYPE_COLORS } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 // ── Local types ────────────────────────────────────────────────────────────────
@@ -62,14 +61,6 @@ interface AssistantMessage {
 type ChatMessage = UserMessage | AssistantMessage;
 
 // ── Constants ──────────────────────────────────────────────────────────────────
-
-const DOC_TYPES: { value: DocumentType; label: string }[] = [
-  { value: "policy", label: "Policy" },
-  { value: "financial", label: "Financial" },
-  { value: "legal", label: "Legal" },
-  { value: "entity", label: "Entity" },
-  { value: "research", label: "Research" },
-];
 
 const STORE_META: Record<string, { label: string; color: string; icon: typeof BookOpen }> = {
   vector:   { label: "Semantic", color: "bg-blue-500/10 text-blue-400 border-blue-500/20",     icon: Zap },
@@ -430,7 +421,6 @@ function RecentChatsSidebar({
     <div className="h-full flex flex-col bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl overflow-hidden w-64">
       {/* Header */}
       <div className="flex-shrink-0 px-4 py-3 border-b border-gray-200 dark:border-gray-800 flex items-center gap-2">
-        <PanelLeft className="h-4 w-4 text-gray-500 dark:text-gray-400 flex-shrink-0" />
         <span className="text-sm font-semibold text-gray-800 dark:text-gray-100">Recent Chats</span>
       </div>
 
@@ -526,7 +516,6 @@ interface DocumentChatProps {
   onMessageSaved: () => void;
   onTitleGenerated: (sessionId: string, title: string) => void;
   selectedTypes: DocumentType[];
-  setSelectedTypes: React.Dispatch<React.SetStateAction<DocumentType[]>>;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   isSwitchingSession: boolean;
@@ -539,7 +528,6 @@ function DocumentChat({
   onMessageSaved,
   onTitleGenerated,
   selectedTypes,
-  setSelectedTypes,
   sidebarOpen,
   onToggleSidebar,
   isSwitchingSession,
@@ -718,12 +706,6 @@ function DocumentChat({
     }
   };
 
-  const toggleType = (type: DocumentType) =>
-    setSelectedTypes((prev) =>
-      prev.includes(type) ? prev.filter((t) => t !== type) : [...prev, type]
-    );
-
-  const clearChat = () => setMessages([]);
   const turnCount = Math.ceil(messages.length / 2);
 
   if (isSwitchingSession) {
@@ -773,34 +755,6 @@ function DocumentChat({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap justify-end">
-          <div className="flex items-center gap-1">
-            {DOC_TYPES.map(({ value, label }) => (
-              <button
-                key={value}
-                type="button"
-                onClick={() => toggleType(value)}
-                className={cn(
-                  "px-2.5 py-1 text-xs font-medium rounded-lg border transition-all duration-200",
-                  selectedTypes.includes(value)
-                    ? DOC_TYPE_COLORS[value] + " border-current shadow-sm"
-                    : "bg-gray-100 dark:bg-gray-800/50 text-gray-500 dark:text-gray-400 border-gray-300 dark:border-gray-700/50 hover:border-gray-400 dark:hover:border-gray-600 hover:text-gray-700 dark:hover:text-gray-300"
-                )}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          {messages.length > 0 && (
-            <button
-              type="button"
-              onClick={clearChat}
-              className="flex items-center gap-1 text-xs text-gray-500 hover:text-red-400 transition-colors ml-1 px-2 py-1 rounded-lg hover:bg-red-500/10"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              Clear
-            </button>
-          )}
         </div>
       </div>
 
@@ -1126,7 +1080,7 @@ export default function QueryPage() {
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
   const [loadedMessages, setLoadedMessages] = useState<ChatMessage[]>([]);
-  const [selectedTypes, setSelectedTypes] = useState<DocumentType[]>([]);
+  const [selectedTypes] = useState<DocumentType[]>([]);
   const [switchingSession, setSwitchingSession] = useState(false);
   const [newChatKey, setNewChatKey] = useState(0);
 
@@ -1243,7 +1197,6 @@ export default function QueryPage() {
           onMessageSaved={handleMessageSaved}
           onTitleGenerated={handleTitleGenerated}
           selectedTypes={selectedTypes}
-          setSelectedTypes={setSelectedTypes}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((o) => !o)}
           isSwitchingSession={switchingSession}
