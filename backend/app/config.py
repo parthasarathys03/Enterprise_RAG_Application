@@ -1,4 +1,4 @@
-﻿from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings
 from pydantic import field_validator
 from urllib.parse import quote_plus
 import json
@@ -6,73 +6,61 @@ import json
 
 class Settings(BaseSettings):
     # ── Supabase ──────────────────────────────────────────────
-    SUPABASE_HOST: str = "aws-1-ap-south-1.pooler.supabase.com"
-    SUPABASE_PORT: int = 6543
-    SUPABASE_DB: str = "postgres"
-    SUPABASE_USER: str = "postgres.uyukrupvxcrvihwntzjp"
-    SUPABASE_PASSWORD: str = ""
-    SUPABASE_SCHEMA: str = "manthan_rag_working"
-    SUPABASE_URL: str = ""
-    SUPABASE_ANON_KEY: str = ""
-    SUPABASE_SERVICE_KEY: str = ""
-    SUPABASE_STORAGE_BUCKET: str = "rag-documents"
-    DB_SSLMODE: str = "require"
+    SUPABASE_HOST: str
+    SUPABASE_PORT: int
+    SUPABASE_DB: str
+    SUPABASE_USER: str
+    SUPABASE_PASSWORD: str
+    SUPABASE_SCHEMA: str
+    SUPABASE_URL: str
+    SUPABASE_ANON_KEY: str
+    SUPABASE_SERVICE_KEY: str
+    SUPABASE_STORAGE_BUCKET: str
+    DB_SSLMODE: str
 
     # ── CDAC Gemma 4 ──────────────────────────────────────────
-    GEMMA4_BASE_URL: str = ""
+    GEMMA4_BASE_URL: str
     GEMMA4_API_KEY: str = ""
-    GEMMA4_MODEL_NAME: str = "gemma-4-27b-it"
-    GEMMA4_TIMEOUT_SECONDS: int = 120          # read timeout (model generation)
-    GEMMA4_CONNECT_TIMEOUT_SECONDS: int = 10   # fail fast when the endpoint is down
-    GEMMA4_MAX_RETRIES: int = 2                # retries on transient 5xx / connect errors
-    GEMMA4_MAX_TOKENS: int = 800               # 800 tokens covers most RAG answers; 2048 caused ~3× latency
-    # Max parallel Gemma calls from the async query path. Excess requests queue
-    # rather than flooding the CDAC endpoint with parallel connections.
-    GEMMA4_MAX_CONCURRENT: int = 5
-    # Use the LLM to classify query intent (which stores to search). Off by
-    # default: it adds a full Gemma round-trip on the critical path, and the
-    # rule-based fallback is instant and recall-safe (searches all stores when
-    # ambiguous). Turn on only if store routing precision matters more than latency.
-    INTENT_USE_LLM: bool = False
+    GEMMA4_MODEL_NAME: str
+    GEMMA4_TIMEOUT_SECONDS: int
+    GEMMA4_CONNECT_TIMEOUT_SECONDS: int
+    GEMMA4_MAX_RETRIES: int
+    GEMMA4_MAX_TOKENS: int
+    GEMMA4_MAX_CONCURRENT: int
+    INTENT_USE_LLM: bool
 
-    # ── BGE Embeddings ────────────────────────────────────────
-    BGE_MODEL_NAME: str = "BAAI/bge-large-en-v1.5"
-    RERANKER_NAME: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-    EMBEDDING_BATCH_SIZE: int = 32
-    EMBEDDING_DEVICE: str = "cpu"
+    # ── Embeddings / Reranker ─────────────────────────────────
+    BGE_MODEL_NAME: str
+    RERANKER_NAME: str
+    EMBEDDING_BATCH_SIZE: int
+    EMBEDDING_DEVICE: str
 
     # ── Redis / Celery ────────────────────────────────────────
-    REDIS_URL: str = "redis://localhost:6379/0"
-    CELERY_BROKER_URL: str = "redis://localhost:6379/0"
-    CELERY_RESULT_BACKEND: str = "redis://localhost:6379/1"
+    REDIS_URL: str
+    CELERY_BROKER_URL: str
+    CELERY_RESULT_BACKEND: str
 
-    # ── Neo4j (multi-PDF graph) ───────────────────────────────
-    # Disabled by default — graph features no-op until opted in, so nothing
-    # breaks when Neo4j isn't running.
+    # ── Neo4j (optional — disabled unless NEO4J_ENABLED=true) ─
     NEO4J_ENABLED: bool = False
-    NEO4J_URI: str = "bolt://localhost:7687"
-    NEO4J_USER: str = "neo4j"
+    NEO4J_URI: str = ""
+    NEO4J_USER: str = ""
     NEO4J_PASSWORD: str = ""
 
     # ── App ───────────────────────────────────────────────────
-    APP_ENV: str = "development"
-    LOG_LEVEL: str = "INFO"
-    MAX_UPLOAD_SIZE_MB: int = 100
-    CORS_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:3001"]
+    APP_ENV: str
+    LOG_LEVEL: str
+    MAX_UPLOAD_SIZE_MB: int
+    CORS_ORIGINS: list[str]
 
     # ── Chunking ──────────────────────────────────────────────
-    CHUNK_SIZE_TOKENS: int = 512
-    CHUNK_OVERLAP_TOKENS: int = 64
-    MIN_CHUNK_SIZE_TOKENS: int = 50
+    CHUNK_SIZE_TOKENS: int
+    CHUNK_OVERLAP_TOKENS: int
+    MIN_CHUNK_SIZE_TOKENS: int
 
     # ── Docling parsing ───────────────────────────────────────
-    # OCR is the dominant parsing cost (~180s for a 5-page image/table-heavy
-    # PDF on CPU). Keep it on for scanned docs; set DOCLING_DO_OCR=false to
-    # parse text-layer PDFs in seconds. images_scale trades crop quality for
-    # render speed (2.0 = sharp but slow, 1.0 = fast).
-    DOCLING_DO_OCR: bool = True
-    DOCLING_DO_TABLE_STRUCTURE: bool = True
-    DOCLING_IMAGES_SCALE: float = 2.0
+    DOCLING_DO_OCR: bool
+    DOCLING_DO_TABLE_STRUCTURE: bool
+    DOCLING_IMAGES_SCALE: float
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
