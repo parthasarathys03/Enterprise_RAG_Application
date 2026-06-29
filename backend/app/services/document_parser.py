@@ -193,8 +193,20 @@ def _extract_items(doc, page_offset: int = 0, image_index_start: int = 0):
 
 def _extract_tables(doc, page_offset: int = 0, table_index_start: int = 0) -> list[ExtractedTable]:
     tables: list[ExtractedTable] = []
-    for idx, table in enumerate(doc.tables):
+    for table in doc.tables:
         headers, rows = _parse_table_data(table)
+        # Docling's TableFormer flags chart/figure regions (bar charts, pie
+        # charts, icon clusters) as tables but extracts no cell grid → 0×0.
+        # These produce empty "No table data" entries and placeholder table-crop
+        # images. Skip them: their visual content is captured by the image
+        # pipeline (VLM → image_store) instead. A real data table always has at
+        # least a header row or a body row.
+        if not headers and not rows:
+            logger.info(
+                "Skipping empty-grid table on page %s (no cell data — likely a chart/figure)",
+                _get_table_page(table) + page_offset,
+            )
+            continue
         table_png = None
         try:
             tpil = table.get_image(doc)
@@ -203,7 +215,8 @@ def _extract_tables(doc, page_offset: int = 0, table_index_start: int = 0) -> li
         except Exception:
             table_png = None
         tables.append(ExtractedTable(
-            table_index=table_index_start + idx,
+            # Contiguous index even when earlier tables were skipped.
+            table_index=table_index_start + len(tables),
             page_number=_get_table_page(table) + page_offset,
             headers=headers,
             rows=rows,
