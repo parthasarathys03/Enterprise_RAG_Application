@@ -40,7 +40,25 @@ export function Sidebar() {
         )}
       >
         {/* Animated curvy panel toggle */}
-        <button
+
+
+        {/* Logo text — fades out when collapsed */}
+        <div
+          className={cn(
+            "flex items-center gap-2 transition-all duration-200 ease-in-out",
+            collapsed
+              ? "w-0 opacity-0 pointer-events-none"
+              : "w-auto opacity-100 delay-100"
+          )}
+        >
+          <Database className="h-6 w-6 flex-shrink-0 text-blue-600 dark:text-blue-400" />
+          <div className="whitespace-nowrap">
+            <p className="text-sm font-bold text-gray-900 dark:text-gray-100">MANTHAN RAG</p>
+            <p className="text-xs text-gray-500 dark:text-gray-400">Enterprise Intelligence</p>
+          </div>
+        </div>
+
+                <button
           type="button"
           onClick={() => setCollapsed((c) => !c)}
           aria-label={collapsed ? "Open sidebar" : "Close sidebar"}
@@ -60,23 +78,8 @@ export function Sidebar() {
             )}
           />
         </button>
-
-        {/* Logo text — fades out when collapsed */}
-        <div
-          className={cn(
-            "flex items-center gap-2 transition-all duration-200 ease-in-out",
-            collapsed
-              ? "w-0 opacity-0 pointer-events-none"
-              : "w-auto opacity-100 delay-100"
-          )}
-        >
-          <Database className="h-6 w-6 flex-shrink-0 text-blue-600 dark:text-blue-400" />
-          <div className="whitespace-nowrap">
-            <p className="text-sm font-bold text-gray-900 dark:text-gray-100">MANTHAN RAG</p>
-            <p className="text-xs text-gray-500 dark:text-gray-400">Enterprise Intelligence</p>
-          </div>
-        </div>
       </div>
+      
 
       {/* Navigation */}
       <nav className="flex-1 px-3 py-4 space-y-1">
