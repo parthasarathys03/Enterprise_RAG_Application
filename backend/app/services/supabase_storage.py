@@ -31,6 +31,18 @@ def download_file(bucket: str, path: str) -> bytes:
     return data
 
 
+def delete_files(bucket: str, paths: list[str]) -> None:
+    """Delete a list of files from a Supabase Storage bucket.
+
+    Missing paths are silently ignored by the storage API, so this is safe to
+    call even when some files were never uploaded or were already deleted.
+    """
+    if not paths:
+        return
+    _client().storage.from_(bucket).remove(paths)
+    logger.info("Deleted %d file(s) from storage bucket %s", len(paths), bucket)
+
+
 def create_signed_url(bucket: str, path: str, expires_in: int = 3600) -> str:
     """Mint a time-limited signed URL for a private-bucket object."""
     resp = _client().storage.from_(bucket).create_signed_url(path, expires_in)

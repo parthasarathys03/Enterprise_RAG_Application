@@ -261,8 +261,11 @@ def get_document_images(document_id: str):
 def delete_document(document_id: str):
     """
     Cascade deletes all store records (FK ON DELETE CASCADE handles child rows).
-    Also removes the file from Supabase Storage if storage_path is set.
+    Also removes ALL files for this document from Supabase Storage:
+    the original PDF and every image/table-crop asset stored in image_store.
     """
+    from app.services.supabase_storage import delete_files
+
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -273,10 +276,39 @@ def delete_document(document_id: str):
             if not row:
                 raise DocumentNotFoundError(document_id)
 
-            # Delete from storage if applicable
-            if row[1]:
-                _try_delete_from_storage(row[2] or "rag-documents", row[1])
+            # Collect image/table asset paths BEFORE the cascade wipes image_store rows
+            cur.execute(
+                "SELECT storage_path, storage_bucket FROM manthan_rag_working.image_store WHERE document_id = %s",
+                (document_id,),
+            )
+            image_rows = cur.fetchall()
 
+    # Delete original PDF from bucket
+    if row[1]:
+        _try_delete_from_storage(row[2] or "rag-documents", row[1])
+
+    # Delete image and table-crop assets from bucket (grouped by bucket)
+    if image_rows:
+        by_bucket: dict[str, list[str]] = {}
+        for path, bucket in image_rows:
+            if path and bucket:
+                by_bucket.setdefault(bucket, []).append(path)
+        for bucket, paths in by_bucket.items():
+            try:
+                delete_files(bucket, paths)
+                logger.info(
+                    "Deleted %d asset file(s) from bucket %s for document %s",
+                    len(paths), bucket, document_id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Could not delete asset files from bucket %s for document %s: %s",
+                    bucket, document_id, exc,
+                )
+
+    # Delete DB row — FK ON DELETE CASCADE cleans all child tables
+    with get_db() as conn:
+        with conn.cursor() as cur:
             cur.execute(
                 "DELETE FROM manthan_rag_working.document_registry WHERE id = %s",
                 (document_id,),
@@ -287,10 +319,8 @@ def delete_document(document_id: str):
 
 def _try_delete_from_storage(bucket: str, path: str) -> None:
     try:
-        from app.config import settings
-        from supabase import create_client
-        sb = create_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_KEY)
-        sb.storage.from_(bucket).remove([path])
+        from app.services.supabase_storage import delete_files
+        delete_files(bucket, [path])
     except Exception as exc:
         logger.warning("Could not delete file from storage (%s): %s", path, exc)
 

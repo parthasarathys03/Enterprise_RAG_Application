@@ -113,11 +113,16 @@ function confidenceInfo(c: number) {
 function formatSessionDate(iso: string) {
   const d = new Date(iso);
   const now = new Date();
-  const diffDays = Math.floor((now.getTime() - d.getTime()) / (1000 * 60 * 60 * 24));
-  if (diffDays === 0) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const IST = { timeZone: "Asia/Kolkata" } as const;
+  const diffDays = Math.floor(
+    (new Date(now.toLocaleString("en-IN", IST)).getTime() -
+      new Date(d.toLocaleString("en-IN", IST)).getTime()) /
+      (1000 * 60 * 60 * 24)
+  );
+  if (diffDays === 0) return d.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: true, ...IST });
   if (diffDays === 1) return "Yesterday";
-  if (diffDays < 7) return d.toLocaleDateString([], { weekday: "short" });
-  return d.toLocaleDateString([], { month: "short", day: "numeric" });
+  if (diffDays < 7) return d.toLocaleDateString("en-IN", { weekday: "short", ...IST });
+  return d.toLocaleDateString("en-IN", { month: "short", day: "numeric", ...IST });
 }
 
 // ── Markdown: answer ───────────────────────────────────────────────────────────
@@ -540,11 +545,136 @@ function RecentChatsSidebar({
   );
 }
 
+// ── Query pipeline timeline ───────────────────────────────────────────────────
+
+const PIPELINE_STAGES: { id: string; label: string; detail: string; estimatedMs: number }[] = [
+  {
+    id: "embed",
+    label: "Embedding query",
+    detail: "Converting question to 1024-dim BGE vector",
+    estimatedMs: 500,
+  },
+  {
+    id: "retrieve",
+    label: "Searching documents",
+    detail: "HNSW vector search across knowledge stores",
+    estimatedMs: 2000,
+  },
+  {
+    id: "rerank",
+    label: "Re-ranking results",
+    detail: "Cross-encoder scoring · BGE-Reranker-Large",
+    estimatedMs: 1200,
+  },
+  {
+    id: "synthesize",
+    label: "Gemma 4 synthesizing",
+    detail: "Building answer from retrieved context",
+    estimatedMs: Infinity,
+  },
+];
+
+function QueryTimeline() {
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const startRef = useRef(Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      const ms = Date.now() - startRef.current;
+      setElapsedMs(ms);
+      let cumulative = 0;
+      for (let i = 0; i < PIPELINE_STAGES.length - 1; i++) {
+        cumulative += PIPELINE_STAGES[i].estimatedMs;
+        if (ms >= cumulative) setActiveIdx(i + 1);
+        else break;
+      }
+    }, 80);
+    return () => clearInterval(id);
+  }, []);
+
+  const preSynthMs = PIPELINE_STAGES.slice(0, -1).reduce((s, st) => s + st.estimatedMs, 0);
+  const synthElapsed = activeIdx === PIPELINE_STAGES.length - 1
+    ? Math.max(0, elapsedMs - preSynthMs)
+    : 0;
+
+  return (
+    <div className="py-1 min-w-[260px]">
+      <p className="text-[10px] font-semibold text-gray-400 dark:text-gray-500 uppercase tracking-wider mb-3">
+        Processing pipeline
+      </p>
+      <div className="space-y-0">
+        {PIPELINE_STAGES.map((stage, idx) => {
+          const isDone = idx < activeIdx;
+          const isActive = idx === activeIdx;
+
+          return (
+            <div key={stage.id} className="flex items-start gap-3">
+              {/* Icon + connector line */}
+              <div className="flex flex-col items-center">
+                <div className={cn(
+                  "flex-shrink-0 w-5 h-5 rounded-full flex items-center justify-center transition-all duration-300",
+                  isDone
+                    ? "bg-emerald-500/20 border border-emerald-500/40 text-emerald-400"
+                    : isActive
+                      ? "bg-blue-500/20 border border-blue-500/40 text-blue-400"
+                      : "bg-gray-100 dark:bg-gray-800/50 border border-gray-200 dark:border-gray-700/40 text-gray-400 dark:text-gray-600"
+                )}>
+                  {isDone ? (
+                    <Check className="h-2.5 w-2.5" />
+                  ) : isActive ? (
+                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  ) : (
+                    <div className="w-1.5 h-1.5 rounded-full bg-gray-300 dark:bg-gray-600" />
+                  )}
+                </div>
+                {idx < PIPELINE_STAGES.length - 1 && (
+                  <div className={cn(
+                    "w-px h-6 mt-0.5 transition-colors duration-500",
+                    isDone ? "bg-emerald-500/30" : "bg-gray-200 dark:bg-gray-700/40"
+                  )} />
+                )}
+              </div>
+
+              {/* Text */}
+              <div className="flex-1 pt-0.5 pb-2">
+                <div className="flex items-center gap-2">
+                  <span className={cn(
+                    "text-xs font-medium transition-colors duration-300",
+                    isDone
+                      ? "text-emerald-400"
+                      : isActive
+                        ? "text-gray-800 dark:text-gray-100"
+                        : "text-gray-400 dark:text-gray-600"
+                  )}>
+                    {stage.label}
+                  </span>
+                  {isActive && stage.id === "synthesize" && synthElapsed > 800 && (
+                    <span className="text-[10px] text-gray-400 dark:text-gray-500 font-mono tabular-nums">
+                      {(synthElapsed / 1000).toFixed(1)}s
+                    </span>
+                  )}
+                </div>
+                {isActive && (
+                  <p className="text-[10px] text-gray-400 dark:text-gray-500 mt-0.5 leading-relaxed">
+                    {stage.detail}
+                  </p>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 // ── Document chat ──────────────────────────────────────────────────────────────
 
 interface DocumentChatProps {
   sessionId: string | null;
   initialMessages: ChatMessage[];
+  resetSignal: number;
   onSessionCreated: (id: string, title: string) => void;
   onMessageSaved: () => void;
   onTitleGenerated: (sessionId: string, title: string) => void;
@@ -557,6 +687,7 @@ interface DocumentChatProps {
 function DocumentChat({
   sessionId,
   initialMessages,
+  resetSignal,
   onSessionCreated,
   onMessageSaved,
   onTitleGenerated,
@@ -571,6 +702,32 @@ function DocumentChat({
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
   const [editText, setEditText] = useState("");
+
+  // Switching sessions / starting a new chat used to remount this component via a
+  // React `key`, which destroyed any in-flight query mutation (its onSuccess —
+  // and the DB save inside it — never fired, so the answer was lost). Instead we
+  // stay mounted and resync state when the parent bumps `resetSignal`.
+  const skipFirstReset = useRef(true);
+  useEffect(() => {
+    if (skipFirstReset.current) {
+      skipFirstReset.current = false;
+      return;
+    }
+    setMessages(initialMessages);
+    setInput("");
+    setSaveError(null);
+    setEditingIdx(null);
+    setEditText("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resetSignal]);
+
+  // Live mirror of the active session so the async query result (which may resolve
+  // after the user switched away) only renders into the view if it still belongs
+  // to the session on screen. The DB save runs regardless of which view is active.
+  const sessionIdRef = useRef(sessionId);
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
 
   const copyToClipboard = (text: string, idx: number) => {
     navigator.clipboard.writeText(text).then(() => {
@@ -655,7 +812,10 @@ function DocumentChat({
         totalRetrieved: data.retrieval_stats.total_retrieved,
         notes: data.notes,
       };
-      setMessages((prev) => [...prev, assistantMsg]);
+      // Only render into the view if the user is still looking at this session.
+      if (sid === sessionIdRef.current) {
+        setMessages((prev) => [...prev, assistantMsg]);
+      }
 
       if (sid) {
         const activeSid = sid; // capture as string so async closure sees it non-nullable
@@ -683,7 +843,8 @@ function DocumentChat({
         })();
       }
     },
-    onError: (error) => {
+    onError: (error, { sessionId: sid }) => {
+      if (sid !== sessionIdRef.current) return;
       setMessages((prev) => [
         ...prev,
         {
@@ -1053,23 +1214,14 @@ function DocumentChat({
           )
         )}
 
-        {/* Typing indicator */}
+        {/* Query pipeline timeline */}
         {isPending && (
           <div className="flex items-start gap-2.5">
             <div className="flex-shrink-0 w-8 h-8 bg-gradient-to-br from-blue-500 to-indigo-600 rounded-xl flex items-center justify-center shadow-lg shadow-blue-500/20">
               <Bot className="h-4 w-4 text-white" />
             </div>
             <div className="bg-gray-50 dark:bg-gray-800/40 border border-gray-200 dark:border-gray-700/40 rounded-2xl rounded-tl-md px-5 py-4">
-              <div className="flex items-center gap-2">
-                <div className="flex items-center gap-1">
-                  <span className="w-2 h-2 bg-blue-400 rounded-full animate-bounce" style={{ animationDelay: "-0.3s" }} />
-                  <span className="w-2 h-2 bg-blue-400 rounded-full animate-bounce" style={{ animationDelay: "-0.15s" }} />
-                  <span className="w-2 h-2 bg-blue-400 rounded-full animate-bounce" />
-                </div>
-                <span className="text-xs text-gray-500 dark:text-gray-500 ml-1">
-                  Searching & synthesising…
-                </span>
-              </div>
+              <QueryTimeline />
             </div>
           </div>
         )}
@@ -1096,7 +1248,7 @@ function DocumentChat({
             placeholder="Ask about your documents… (Enter to send, Shift+Enter for new line)"
             rows={1}
             disabled={isPending}
-            className="flex-1 resize-none text-sm bg-gray-100 dark:bg-gray-800/50 border border-gray-200 dark:border-gray-700/50 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500/50 outline-none disabled:opacity-50 overflow-y-auto leading-relaxed text-gray-900 dark:text-gray-100 placeholder:text-gray-400 dark:placeholder:text-gray-500 transition-all"
+            className="flex-1 resize-none text-sm bg-white dark:bg-gray-800/50 border-2 border-blue-400 dark:border-blue-500/40 shadow-sm rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500/40 focus:border-blue-600 dark:focus:border-blue-400 outline-none disabled:opacity-50 overflow-y-auto leading-relaxed text-gray-900 dark:text-gray-100 placeholder:text-gray-400 dark:placeholder:text-gray-500 transition-all"
             style={{ minHeight: "46px", maxHeight: "128px" }}
           />
           <button
@@ -1233,7 +1385,7 @@ export default function QueryPage() {
       {/* Chat panel */}
       <div className="flex-1 min-w-0">
         <DocumentChat
-          key={newChatKey}
+          resetSignal={newChatKey}
           sessionId={currentSessionId}
           initialMessages={loadedMessages}
           onSessionCreated={handleSessionCreated}

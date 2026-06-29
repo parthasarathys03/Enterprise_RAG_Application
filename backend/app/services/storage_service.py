@@ -319,8 +319,50 @@ def _image_rows(document_id: str, records: list[dict], embeddings) -> list[tuple
     return rows
 
 
+def delete_document_images(document_id: str) -> None:
+    """Delete all image files from the storage bucket AND clear image_store rows.
+
+    Called at the start of every ingest run so a reprocessed document starts
+    with a clean slate. The original PDF is stored separately and is NOT touched.
+    """
+    from app.services.supabase_storage import delete_files
+
+    # Fetch existing storage paths before clearing DB rows
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT storage_path, storage_bucket FROM manthan_rag_working.image_store WHERE document_id = %s",
+                (document_id,),
+            )
+            rows = cur.fetchall()
+
+    if rows:
+        by_bucket: dict[str, list[str]] = {}
+        for path, bucket in rows:
+            if path and bucket:
+                by_bucket.setdefault(bucket, []).append(path)
+        for bucket, paths in by_bucket.items():
+            try:
+                delete_files(bucket, paths)
+                logger.info("Deleted %d image file(s) from bucket for document %s", len(paths), document_id)
+            except Exception as exc:
+                logger.warning("Failed to delete image bucket files for document %s: %s", document_id, exc)
+
+    # Clear DB rows (even if bucket deletion partially failed, avoid stale metadata)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM manthan_rag_working.image_store WHERE document_id = %s",
+                (document_id,),
+            )
+
+
 def _clear_existing_images(document_id: str) -> None:
-    """Delete prior image_store rows for this document so re-ingest stays idempotent."""
+    """Delete prior image_store rows for this document so re-ingest stays idempotent.
+
+    Bucket files are already deleted by delete_document_images() at pipeline start;
+    this is kept for within-run retry safety (no bucket files to remove at this point).
+    """
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
