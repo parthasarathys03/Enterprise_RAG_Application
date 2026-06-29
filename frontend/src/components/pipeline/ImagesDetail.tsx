@@ -272,16 +272,19 @@ interface Props {
 }
 
 export function ImagesDetail({ doc }: Props) {
-  // The images stage is "live" while it's the current stage and the doc hasn't
-  // terminated. While live we POLL so each figure shows up the instant the
-  // worker stores it (the backend now stores images one at a time).
-  const isLive =
-    doc.current_stage === "images" &&
-    doc.doc_status !== "completed" &&
-    doc.doc_status !== "failed";
+  // Poll while the doc is still processing — NOT only during the exact "images"
+  // stage. The worker stores figures one at a time during the images stage, so
+  // we want each one to surface the instant it lands. Polling across the whole
+  // processing window means it streams in even if the panel is opened slightly
+  // before/after the images stage (e.g. while a later stage is running).
+  const isProcessing =
+    doc.doc_status !== "completed" && doc.doc_status !== "failed";
+  // The images stage specifically is "live" — drives the analyzing badge and the
+  // "more images processing…" footer (more figures are still expected).
+  const isLive = doc.current_stage === "images" && isProcessing;
   const { data, isLoading } = useDocumentImages(
     doc.document_id,
-    isLive ? 1200 : false,
+    isProcessing ? 1200 : false,
   );
 
   const total = data?.total ?? 0;
