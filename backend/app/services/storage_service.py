@@ -380,6 +380,25 @@ def store_images(document_id: str, records: list[dict], embeddings) -> None:
     logger.info("Stored %d images for document %s", n, document_id)
 
 
+def clear_document_images(document_id: str) -> None:
+    """Public wrapper around the idempotent image clear — call ONCE before
+    incremental per-image storage so each appended row survives."""
+    _clear_existing_images(document_id)
+
+
+def append_images(document_id: str, records: list[dict], embeddings) -> int:
+    """Insert image rows WITHOUT clearing existing rows first.
+
+    Used by the incremental images stage: each figure is OCR'd + analysed +
+    embedded + stored one at a time so the UI can render it the moment it lands,
+    instead of waiting for the whole batch. Caller is responsible for calling
+    clear_document_images() once at the start of the stage."""
+    if not records:
+        return 0
+    from app.db.repositories.image_store import insert_images
+    return insert_images(_image_rows(document_id, records, embeddings))
+
+
 def store_image_derived_chunks(document_id: str) -> None:
     """Cross-store step run after store_chunks().
 

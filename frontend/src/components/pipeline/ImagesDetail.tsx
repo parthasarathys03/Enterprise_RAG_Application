@@ -272,7 +272,20 @@ interface Props {
 }
 
 export function ImagesDetail({ doc }: Props) {
-  const { data, isLoading } = useDocumentImages(doc.document_id);
+  // The images stage is "live" while it's the current stage and the doc hasn't
+  // terminated. While live we POLL so each figure shows up the instant the
+  // worker stores it (the backend now stores images one at a time).
+  const isLive =
+    doc.current_stage === "images" &&
+    doc.doc_status !== "completed" &&
+    doc.doc_status !== "failed";
+  const { data, isLoading } = useDocumentImages(
+    doc.document_id,
+    isLive ? 1200 : false,
+  );
+
+  const total = data?.total ?? 0;
+  const progress = Math.round(doc.stage_progress ?? 0);
 
   return (
     <div>
@@ -284,40 +297,65 @@ export function ImagesDetail({ doc }: Props) {
             Image Analysis
           </span>
         </div>
-        {data != null && (
-          <span className="text-[10px] rounded px-1.5 border border-gray-200 dark:border-gray-700 text-gray-500 dark:text-gray-400">
-            {data.total} {data.total === 1 ? "image" : "images"}
-          </span>
-        )}
+        <div className="flex items-center gap-1.5">
+          {isLive && (
+            <span className="flex items-center gap-1 text-[10px] rounded px-1.5 border border-indigo-200 dark:border-indigo-900 bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300">
+              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+              analyzing {progress}%
+            </span>
+          )}
+          {data != null && (
+            <span className="text-[10px] rounded px-1.5 border border-gray-200 dark:border-gray-700 text-gray-500 dark:text-gray-400">
+              {total} {total === 1 ? "image" : "images"}
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Body */}
       <div className="px-4 py-3 space-y-3">
         <p className="text-[11px] text-gray-500 dark:text-gray-400">
-          Each figure was cropped, described by Gemma-4 vision, OCR&apos;d, embedded
-          (BGE-1024) and saved to image_store.
+          Each figure is cropped, OCR&apos;d, analyzed by Gemma-4 vision into
+          retrieval-ready structured content, embedded (BGE-1024) and saved to
+          image_store — appearing here as each one finishes.
         </p>
 
-        {isLoading && (
+        {/* First load, nothing yet */}
+        {isLoading && total === 0 && (
           <div className="flex items-center justify-center gap-2 py-10 text-sm text-gray-500 dark:text-gray-400">
             <Loader2 className="h-4 w-4 animate-spin" />
             Loading images…
           </div>
         )}
 
-        {!isLoading && data && data.total === 0 && (
+        {/* Live but no rows stored yet — don't claim "none extracted" */}
+        {!isLoading && isLive && total === 0 && (
+          <div className="flex items-center justify-center gap-2 py-10 text-sm text-indigo-600 dark:text-indigo-300">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            Analyzing images… {progress}%
+          </div>
+        )}
+
+        {/* Terminal state, genuinely no images */}
+        {!isLoading && !isLive && data && total === 0 && (
           <p className="py-6 text-center text-sm text-gray-400 dark:text-gray-500">
             No images were extracted from this document.
           </p>
         )}
 
-        {!isLoading && data && data.total > 0 && (
+        {total > 0 && (
           <div className="overflow-y-auto" style={{ maxHeight: "460px" }}>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {data.items.map((item) => (
+              {data!.items.map((item) => (
                 <ImageCard key={item.image_index} item={item} />
               ))}
             </div>
+            {isLive && (
+              <div className="flex items-center justify-center gap-2 py-3 text-xs text-gray-400 dark:text-gray-500">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                more images processing…
+              </div>
+            )}
           </div>
         )}
       </div>

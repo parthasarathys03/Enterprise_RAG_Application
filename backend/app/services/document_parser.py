@@ -68,9 +68,54 @@ def parse_document(
         return _parse_fallback(path, doc_id)
 
 
-def _make_converter():
+def _has_text_layer(path: Path, sample_pages: int = 5, min_chars_per_page: int = 100) -> bool:
+    """True when the PDF already carries an extractable text layer, so OCR can
+    be skipped (parses in seconds instead of ~45-90s/page on CPU).
+
+    Samples the first `sample_pages` pages and treats the doc as text-based when
+    the average extractable text clears `min_chars_per_page`. Scanned / image
+    PDFs (certificates, photos) have ~no text layer → returns False → OCR runs.
+    Conservative on error: returns False so we OCR rather than miss content."""
+    try:
+        import fitz  # PyMuPDF
+
+        doc = fitz.open(str(path))
+        try:
+            n = min(sample_pages, doc.page_count)
+            if n <= 0:
+                return False
+            total_chars = sum(len(doc[i].get_text("text").strip()) for i in range(n))
+            return (total_chars / n) >= min_chars_per_page
+        finally:
+            doc.close()
+    except Exception as exc:
+        logger.warning("Text-layer detection failed (%s) — defaulting to OCR", exc)
+        return False
+
+
+def _resolve_do_ocr(path: Optional[Path]) -> bool:
+    """Adaptive OCR decision (enterprise default: accurate AND fast).
+
+    settings.DOCLING_DO_OCR acts as a master switch:
+      • False → never OCR (force text-layer-only, fastest).
+      • True  → AUTO: OCR only documents that lack a text layer. Text PDFs parse
+        in seconds; scanned PDFs still get full OCR accuracy.
+    """
+    from app.config import settings
+
+    if not settings.DOCLING_DO_OCR:
+        return False
+    if path is not None and _has_text_layer(path):
+        logger.info("%s has a text layer — skipping OCR (fast path)", path.name)
+        return False
+    return True
+
+
+def _make_converter(do_ocr: Optional[bool] = None):
     """Build a Docling converter from settings. Models load once and the
-    converter is reused across page chunks (no per-chunk 1.3 GB reload)."""
+    converter is reused across page chunks (no per-chunk 1.3 GB reload).
+
+    do_ocr overrides the OCR setting per document (see _resolve_do_ocr)."""
     from docling.document_converter import DocumentConverter, PdfFormatOption
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import PdfPipelineOptions
@@ -83,7 +128,7 @@ def _make_converter():
 
     from app.config import settings
     pipeline_options = PdfPipelineOptions(
-        do_ocr=settings.DOCLING_DO_OCR,
+        do_ocr=settings.DOCLING_DO_OCR if do_ocr is None else do_ocr,
         do_table_structure=settings.DOCLING_DO_TABLE_STRUCTURE,
         artifacts_path=artifacts_dir,
         generate_picture_images=True,
@@ -184,7 +229,7 @@ def _docling_metadata(doc) -> dict:
 def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
     """Whole-document pass (single Docling convert). Fallback for the chunked
     path; correct but no progress and unbounded memory on huge PDFs."""
-    converter = _make_converter()
+    converter = _make_converter(do_ocr=_resolve_do_ocr(path))
     doc = converter.convert(str(path)).document
 
     text_blocks, raw_parts, images, image_pages = _extract_items(doc)
@@ -250,7 +295,7 @@ def parse_document_chunked(
     whole-document parse (caveat: a table spanning a chunk boundary splits)."""
     import fitz  # PyMuPDF — page splitting
 
-    converter = _make_converter()
+    converter = _make_converter(do_ocr=_resolve_do_ocr(path))
     src = fitz.open(str(path))
     try:
         total = src.page_count
