@@ -1,4 +1,5 @@
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Optional
 
@@ -96,24 +97,40 @@ def retrieve(
         "image": _query_image_store,
     }
 
+    # Fan out the per-store searches concurrently. They were previously run
+    # sequentially on one connection, so each store's network round-trip to
+    # Supabase (ap-south-1) added up serially. Each store now gets its own pooled
+    # connection (pool maxconn=20, so ≤5 concurrent is safe) and they overlap —
+    # total search latency drops to roughly the slowest single store.
+    active = [(k, fn) for k, fn in store_queries.items() if flags.get(k)]
+
     results: list = []
-    with get_db() as conn:
-        for store_key, query_fn in store_queries.items():
-            if not flags.get(store_key):
-                continue
-            try:
-                results.extend(
-                    query_fn(conn, query_embedding, document_types, document_id, top_k_per_store)
+    if active:
+        with ThreadPoolExecutor(max_workers=len(active)) as ex:
+            futures = [
+                ex.submit(
+                    _run_store_query, k, fn,
+                    query_embedding, document_types, document_id, top_k_per_store,
                 )
-            except Exception as exc:
-                # Isolate per-store failures: a missing column, empty store, or
-                # transient error in one store must not wipe out results from the
-                # others. Roll back so the connection stays usable for the rest.
-                logger.warning("Store '%s' query failed (skipping): %s", store_key, exc)
-                conn.rollback()
+                for k, fn in active
+            ]
+            for f in futures:
+                results.extend(f.result())
 
     results.sort(key=lambda c: c.distance)
     return results
+
+
+def _run_store_query(store_key, query_fn, query_embedding, document_types, document_id, top_k):
+    """Run a single store query on its OWN pooled connection so stores search in
+    parallel. Per-store failures are isolated — one empty/broken store must not
+    wipe out results from the others."""
+    try:
+        with get_db() as conn:
+            return query_fn(conn, query_embedding, document_types, document_id, top_k)
+    except Exception as exc:
+        logger.warning("Store '%s' query failed (skipping): %s", store_key, exc)
+        return []
 
 
 def balanced_pool(results: list, per_store_cap: int = 8) -> list:

@@ -11,6 +11,7 @@ so at most GEMMA4_MAX_CONCURRENT requests run in parallel — excess requests qu
 rather than opening parallel connections that overwhelm the CDAC endpoint.
 """
 import asyncio
+import json as _json
 import logging
 import threading
 import time
@@ -189,3 +190,40 @@ async def chat_async(
     if last_exc:
         raise last_exc
     raise RuntimeError("Gemma async call failed after retries")
+
+
+async def chat_async_stream(
+    messages: list[dict],
+    max_tokens: int,
+    temperature: float = 0.1,
+):
+    """Async streaming Gemma call — yields text delta strings via SSE.
+    Uses the same semaphore as chat_async so GEMMA4_MAX_CONCURRENT is respected.
+    The semaphore slot is held for the full stream duration."""
+    if not settings.GEMMA4_BASE_URL:
+        raise RuntimeError("GEMMA4_BASE_URL not configured")
+
+    url = f"{settings.GEMMA4_BASE_URL.rstrip('/')}/chat/completions"
+    headers = _build_headers()
+    payload = _build_payload(messages, max_tokens, temperature)
+    payload["stream"] = True
+
+    async with _get_semaphore():
+        client = _get_async_client()
+        async with client.stream("POST", url, json=payload, headers=headers) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data: "):
+                    continue
+                data = line[6:].strip()
+                if data == "[DONE]":
+                    return
+                if not data:
+                    continue
+                try:
+                    chunk = _json.loads(data)
+                    delta = chunk["choices"][0]["delta"].get("content", "")
+                    if delta:
+                        yield delta
+                except (ValueError, KeyError, IndexError):
+                    continue

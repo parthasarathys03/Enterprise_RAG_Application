@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     GEMMA4_TIMEOUT_SECONDS: int = 120          # read timeout (model generation)
     GEMMA4_CONNECT_TIMEOUT_SECONDS: int = 10   # fail fast when the endpoint is down
     GEMMA4_MAX_RETRIES: int = 2                # retries on transient 5xx / connect errors
-    GEMMA4_MAX_TOKENS: int = 2048
+    GEMMA4_MAX_TOKENS: int = 800               # 800 tokens covers most RAG answers; 2048 caused ~3× latency
     # Max parallel Gemma calls from the async query path. Excess requests queue
     # rather than flooding the CDAC endpoint with parallel connections.
     GEMMA4_MAX_CONCURRENT: int = 5
@@ -37,10 +37,7 @@ class Settings(BaseSettings):
 
     # ── BGE Embeddings ────────────────────────────────────────
     BGE_MODEL_NAME: str = "BAAI/bge-large-en-v1.5"
-    # MiniLM cross-encoder reranks ~130x faster than bge-reranker-large on CPU
-    # (~0.3s vs ~33s per query) with comparable ranking quality. bge-reranker-large
-    # (560M params) is GPU-oriented and makes CPU query latency unusable.
-    BGE_RERANKER_NAME: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    RERANKER_NAME: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
     EMBEDDING_BATCH_SIZE: int = 32
     EMBEDDING_DEVICE: str = "cpu"
 
