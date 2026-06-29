@@ -39,6 +39,59 @@ const STAGE_ESTIMATES: Record<string, number> = {
   queued: 1, parsing: 45, images: 60, routing: 3, chunking: 3, embedding: 4, storing: 8, graph: 3, done: 0,
 };
 
+// Per-stage colour identity for the COMPLETED state — each stage reads as a
+// distinct hue (light + dark) so the flow looks like a coloured ladder instead
+// of an undifferentiated wall of green. Full literal class strings so Tailwind's
+// scanner picks them up. In-progress stays blue, error stays red, pending gray.
+interface StageColor { border: string; text: string; fill: string; base: string; ring: string; pill: string; }
+const STAGE_COLORS: Record<string, StageColor> = {
+  queued: {
+    border: "border-slate-200 dark:border-slate-700", text: "text-slate-600 dark:text-slate-300",
+    fill: "bg-slate-100 dark:bg-slate-800", base: "bg-slate-50 dark:bg-slate-900/40",
+    ring: "ring-slate-400 dark:ring-slate-600", pill: "bg-slate-200/60 dark:bg-slate-100/10",
+  },
+  parsing: {
+    border: "border-emerald-200 dark:border-emerald-900", text: "text-emerald-700 dark:text-emerald-300",
+    fill: "bg-emerald-100 dark:bg-emerald-950", base: "bg-emerald-50 dark:bg-emerald-950/40",
+    ring: "ring-emerald-400 dark:ring-emerald-700", pill: "bg-emerald-200/50 dark:bg-emerald-400/15",
+  },
+  images: {
+    border: "border-indigo-200 dark:border-indigo-900", text: "text-indigo-700 dark:text-indigo-300",
+    fill: "bg-indigo-100 dark:bg-indigo-950", base: "bg-indigo-50 dark:bg-indigo-950/40",
+    ring: "ring-indigo-400 dark:ring-indigo-700", pill: "bg-indigo-200/50 dark:bg-indigo-400/15",
+  },
+  routing: {
+    border: "border-amber-200 dark:border-amber-900", text: "text-amber-700 dark:text-amber-300",
+    fill: "bg-amber-100 dark:bg-amber-950", base: "bg-amber-50 dark:bg-amber-950/40",
+    ring: "ring-amber-400 dark:ring-amber-700", pill: "bg-amber-200/50 dark:bg-amber-400/15",
+  },
+  chunking: {
+    border: "border-purple-200 dark:border-purple-900", text: "text-purple-700 dark:text-purple-300",
+    fill: "bg-purple-100 dark:bg-purple-950", base: "bg-purple-50 dark:bg-purple-950/40",
+    ring: "ring-purple-400 dark:ring-purple-700", pill: "bg-purple-200/50 dark:bg-purple-400/15",
+  },
+  embedding: {
+    border: "border-cyan-200 dark:border-cyan-900", text: "text-cyan-700 dark:text-cyan-300",
+    fill: "bg-cyan-100 dark:bg-cyan-950", base: "bg-cyan-50 dark:bg-cyan-950/40",
+    ring: "ring-cyan-400 dark:ring-cyan-700", pill: "bg-cyan-200/50 dark:bg-cyan-400/15",
+  },
+  storing: {
+    border: "border-blue-200 dark:border-blue-900", text: "text-blue-700 dark:text-blue-300",
+    fill: "bg-blue-100 dark:bg-blue-950", base: "bg-blue-50 dark:bg-blue-950/40",
+    ring: "ring-blue-400 dark:ring-blue-700", pill: "bg-blue-200/50 dark:bg-blue-400/15",
+  },
+  graph: {
+    border: "border-fuchsia-200 dark:border-fuchsia-900", text: "text-fuchsia-700 dark:text-fuchsia-300",
+    fill: "bg-fuchsia-100 dark:bg-fuchsia-950", base: "bg-fuchsia-50 dark:bg-fuchsia-950/40",
+    ring: "ring-fuchsia-400 dark:ring-fuchsia-700", pill: "bg-fuchsia-200/50 dark:bg-fuchsia-400/15",
+  },
+  done: {
+    border: "border-green-200 dark:border-green-900", text: "text-green-700 dark:text-green-300",
+    fill: "bg-green-100 dark:bg-green-950", base: "bg-green-50 dark:bg-green-950/40",
+    ring: "ring-green-400 dark:ring-green-700", pill: "bg-green-200/50 dark:bg-green-400/15",
+  },
+};
+
 // Adaptive estimate: once the pre-scan workload map is in (page + image
 // counts), parsing/images scale with the REAL workload instead of a flat
 // guess — a 15-image doc no longer reads "~45s" while actually taking ~2min.
@@ -403,6 +456,9 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
 
   const [elapsed, setElapsed] = useState(0);
   const [selectedStage, setSelectedStage] = useState<string | null>(null);
+  // Once the user clicks any card we stop auto-following the live stage so we
+  // never yank their view away from a stage they're inspecting.
+  const userPinnedRef = useRef(false);
 
   // Fetch detail data lazily — only when a stage is opened
   const needsDoc = selectedStage !== null && selectedStage !== "parsing";
@@ -448,9 +504,31 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
 
   const isParsing = doc.current_stage === "parsing" && !isCompleted && !isFailed;
 
+  // Live auto-follow: while the pipeline runs, keep the right-hand detail panel
+  // pointed at the stage that's currently executing — so each stage's result
+  // (and the per-page parsing table) streams in on the right as it happens
+  // instead of only after the user clicks at the end. On completion, settle on
+  // the final "storing" result. Stops the moment the user clicks a card.
+  useEffect(() => {
+    if (userPinnedRef.current) return;
+    if (isFailed) {
+      if (failedStage) setSelectedStage(failedStage);
+      return;
+    }
+    // Completed: keep whatever the live follow last landed on. Don't force a
+    // panel open on historical runs the user opens fresh (prev stays null).
+    if (isCompleted) return;
+    const cur = doc.current_stage;
+    if (cur && cur !== "done" && displayedStages.includes(cur as PipelineStage)) {
+      setSelectedStage(cur);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc.current_stage, isCompleted, isFailed, failedStage]);
+
   // Auto-open parsing panel when actively parsing and user clicks
   const handleCardClick = (stage: string, clickable: boolean) => {
     if (!clickable && !(stage === "parsing" && isParsing)) return;
+    userPinnedRef.current = true;
     setSelectedStage((prev) => (prev === stage ? null : stage));
   };
 
@@ -468,6 +546,7 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
           const isPending = !isDone && !isCurrent && !isError;
           const isClickable = isDone || isError || (stage === "parsing" && isCurrent);
           const isExpanded = selectedStage === stage;
+          const c = STAGE_COLORS[stage] ?? STAGE_COLORS.done;
 
           // Overrun: live stage has blown past its estimate with no real
           // progress signal → show an indeterminate "working" state rather
@@ -505,11 +584,11 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
                 className={cn(
                   "relative overflow-hidden rounded-xl w-full shadow-sm border transition-all",
                   isClickable ? "cursor-pointer hover:shadow-md" : "cursor-default",
-                  isDone && !isError && "border-green-200 dark:border-green-900 text-green-700 dark:text-green-300",
+                  isDone && !isError && cn(c.border, c.text),
                   isCurrent && !isFailed && "border-blue-300 dark:border-blue-900 text-blue-700 dark:text-blue-300",
                   isError && "border-red-200 dark:border-red-900 text-red-700 dark:text-red-300",
                   isPending && "border-gray-200 dark:border-gray-800 text-gray-400 dark:text-gray-500",
-                  isExpanded && isDone && !isError && "ring-2 ring-green-400 dark:ring-green-700",
+                  isExpanded && isDone && !isError && cn("ring-2", c.ring),
                   isExpanded && isCurrent && "ring-2 ring-blue-400 dark:ring-blue-700",
                   isExpanded && isError && "ring-2 ring-red-400 dark:ring-red-700",
                 )}
@@ -520,7 +599,7 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
                 <div
                   className={cn(
                     "absolute inset-0 transition-all duration-500 ease-out",
-                    isDone && !isError && "bg-green-100 dark:bg-green-950",
+                    isDone && !isError && c.fill,
                     isCurrent && !isFailed && "bg-blue-100 dark:bg-blue-950",
                     isCurrent && overrun && "animate-pulse",
                     isError && "bg-red-100 dark:bg-red-950",
@@ -531,8 +610,8 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
                 <div
                   className={cn(
                     "absolute inset-0",
-                    isDone && !isError && "bg-green-50 dark:bg-green-950",
-                    isCurrent && !isFailed && "bg-blue-50/40",
+                    isDone && !isError && c.base,
+                    isCurrent && !isFailed && "bg-blue-50/40 dark:bg-blue-950/30",
                     isError && "bg-red-50 dark:bg-red-950",
                     isPending && "bg-gray-50 dark:bg-gray-800/50",
                   )}
@@ -546,7 +625,10 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
                   </div>
                   <span className="text-sm font-semibold">{STAGE_LABELS[stage]}</span>
                   {resultHint && (
-                    <span className="text-xs font-medium opacity-75 bg-white/60 rounded px-1.5 py-0.5 border border-current/20">
+                    <span className={cn(
+                      "text-xs font-medium rounded px-1.5 py-0.5 border border-current/25",
+                      isDone && !isError ? c.pill : "bg-white/60 dark:bg-white/10"
+                    )}>
                       {resultHint}
                     </span>
                   )}
@@ -569,7 +651,7 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
 
               {dispIdx < displayedStages.length - 1 && (
                 <div className="py-0.5">
-                  <ChevronDown className="h-3.5 w-3.5 text-gray-300" />
+                  <ChevronDown className="h-3.5 w-3.5 text-gray-300 dark:text-gray-600" />
                 </div>
               )}
             </div>

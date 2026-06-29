@@ -1,6 +1,6 @@
 "use client";
 
-import { FileText, Table2, Image as ImageIcon, BookOpen, Languages, Loader2, Layers, CheckCircle2, Clock } from "lucide-react";
+import { FileText, Table2, Image as ImageIcon, BookOpen, Languages, Loader2, Layers, CheckCircle2, Clock, RotateCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { usePageStats } from "@/hooks/useDocuments";
 import type { PipelineDocumentDetail, StageDetailPage } from "@/lib/types";
@@ -36,6 +36,9 @@ interface Props {
   elapsed?: number;
 }
 
+// Extended row type: placeholder slots for pages not yet received from backend
+type PageRow = StageDetailPage & { placeholder?: boolean };
+
 export function ParsingDetail({ doc, live, elapsed }: Props) {
   const parsing = doc.stage_detail?.parsing;
   const pages: StageDetailPage[] = parsing?.pages ?? [];
@@ -52,7 +55,6 @@ export function ParsingDetail({ doc, live, elapsed }: Props) {
                          : donePages.reduce((s, p) => s + wordsOf(p), 0);
   const sumTables = donePages.reduce((s, p) => s + (p.tables ?? 0), 0);
   const sumImages = donePages.reduce((s, p) => s + (p.images ?? 0), 0);
-  const maxWords = pages.reduce((m, p) => Math.max(m, wordsOf(p)), 0);
   const language = pageStats?.language ? pageStats.language.toUpperCase() : "EN";
 
   // ETA from real page rate
@@ -62,10 +64,28 @@ export function ParsingDetail({ doc, live, elapsed }: Props) {
     eta = fmtTime(remaining);
   }
 
-  // fallback table for pre-stage_detail docs
-  const rows: StageDetailPage[] = hasStageDetail
-    ? pages
-    : (pageStats?.pages ?? []).map((p) => ({ page: p.page, images: p.images, tables: p.tables, est_words: undefined, done: true }));
+  // Build rows:
+  // - Live + total known: show ALL page slots immediately (parallel parsing).
+  //   Known pages get real data; unknown slots get placeholder state.
+  // - Non-live with stage_detail: use pages array directly.
+  // - Non-live without stage_detail: fall back to pageStats.
+  let rows: PageRow[];
+  if (live && total > 0) {
+    const pageMap = new Map(pages.map((p) => [p.page, p]));
+    rows = Array.from({ length: total }, (_, i) => {
+      const pg = i + 1;
+      return pageMap.get(pg) ?? { page: pg, images: 0, done: false, placeholder: true };
+    });
+  } else if (hasStageDetail) {
+    rows = pages;
+  } else {
+    rows = (pageStats?.pages ?? []).map((p) => ({
+      page: p.page, images: p.images, tables: p.tables, est_words: p.est_words, done: true,
+    }));
+  }
+
+  // max words from DONE pages only (pending pages have 0 words — don't let them skew scale)
+  const maxWords = rows.filter((p) => p.done).reduce((m, p) => Math.max(m, wordsOf(p)), 0);
 
   return (
     <div className="text-sm">
@@ -109,7 +129,7 @@ export function ParsingDetail({ doc, live, elapsed }: Props) {
         {rows.length === 0 ? (
           <div className="text-xs text-gray-400 dark:text-gray-500 py-2">No per-page data yet…</div>
         ) : (
-          <div className="overflow-y-auto" style={{ maxHeight: "300px" }}>
+          <div className="overflow-y-auto" style={{ maxHeight: "420px" }}>
             <table className="w-full text-xs border-separate" style={{ borderSpacing: 0 }}>
               <thead className="sticky top-0 bg-white dark:bg-gray-900">
                 <tr className="text-[10px] uppercase tracking-wider text-gray-400 dark:text-gray-500 text-left">
@@ -123,29 +143,91 @@ export function ParsingDetail({ doc, live, elapsed }: Props) {
               </thead>
               <tbody>
                 {rows.map((p) => {
+                  const row = p as PageRow;
                   const w = wordsOf(p);
-                  const done = p.done !== false;
-                  const barPct = done ? 100 : 0;
+                  const done = p.done === true;
+                  // placeholder = slot exists but backend hasn't sent data yet (queued)
+                  // inFlight    = backend sent the page object but it's still parsing (done=false, not placeholder)
+                  const isPlaceholder = !done && !!row.placeholder;
+                  const inFlight = !done && !isPlaceholder && live;
+
+                  // bar: done → proportional green (word density vs max page)
+                  //      inFlight → full-width blue pulse
+                  //      placeholder → thin gray stub
+                  const barPct = done && maxWords > 0
+                    ? Math.max(4, Math.round((w / maxWords) * 100))
+                    : 0;
+                  const barPctLabel = done && maxWords > 0
+                    ? `${Math.round((w / maxWords) * 100)}%`
+                    : null;
+
                   return (
-                    <tr key={p.page} className="border-t border-gray-50 dark:border-gray-800/60">
-                      <td className="py-1.5 pr-2 tabular-nums text-gray-500 dark:text-gray-400 font-medium whitespace-nowrap">Pg {p.page}</td>
+                    <tr
+                      key={p.page}
+                      className={cn(
+                        "border-t border-gray-50 dark:border-gray-800/60 transition-all duration-500",
+                        isPlaceholder && "opacity-35",
+                        inFlight && "opacity-70"
+                      )}
+                    >
+                      <td className="py-1.5 pr-2 tabular-nums text-gray-500 dark:text-gray-400 font-medium whitespace-nowrap">
+                        Pg {p.page}
+                      </td>
                       <td className="py-1.5 pr-2">
                         <div className="flex items-center gap-2">
-                          <div className="w-14 h-1.5 rounded bg-gray-100 dark:bg-gray-700 overflow-hidden shrink-0">
-                            <div className={cn("h-full rounded transition-all duration-500", done ? "bg-emerald-400 dark:bg-emerald-600" : "bg-gray-300 dark:bg-gray-600")} style={{ width: `${barPct}%` }} />
+                          {/* progress bar */}
+                          <div className="w-16 h-2 rounded-full bg-gray-100 dark:bg-gray-700 overflow-hidden shrink-0">
+                            {inFlight ? (
+                              <div className="h-full w-full bg-blue-300 dark:bg-blue-800 animate-pulse rounded-full" />
+                            ) : isPlaceholder ? (
+                              <div className="h-full w-[6%] bg-gray-300 dark:bg-gray-600 rounded-full" />
+                            ) : (
+                              <div
+                                className="h-full rounded-full transition-all duration-700 ease-out bg-emerald-400 dark:bg-emerald-500"
+                                style={{ width: `${barPct}%` }}
+                              />
+                            )}
                           </div>
-                          <span className={cn("tabular-nums", done ? "text-gray-600 dark:text-gray-300" : "text-gray-400 dark:text-gray-500")}>{w ? w.toLocaleString() : (done ? "0" : "~?")}</span>
+                          {/* % label — only when done */}
+                          <span className="text-[10px] tabular-nums font-semibold w-8 shrink-0 text-right">
+                            {done && barPctLabel
+                              ? <span className="text-emerald-600 dark:text-emerald-400">{barPctLabel}</span>
+                              : <span className="text-gray-300 dark:text-gray-600">—</span>
+                            }
+                          </span>
+                          {/* word count */}
+                          <span className={cn(
+                            "tabular-nums text-xs",
+                            done ? "text-gray-600 dark:text-gray-300" : "text-gray-400 dark:text-gray-500"
+                          )}>
+                            {done ? (w ? w.toLocaleString() : "0") : (inFlight ? "…" : "—")}
+                          </span>
                         </div>
                       </td>
                       <td className="py-1.5 px-2 text-center">
-                        <span className="inline-flex items-center gap-0.5 justify-center"><Layers className="w-2.5 h-2.5 text-gray-400" /><Count n={done ? (p.blocks ?? 0) : null} /></span>
+                        <span className="inline-flex items-center gap-0.5 justify-center">
+                          <Layers className="w-2.5 h-2.5 text-gray-400" />
+                          <Count n={done ? (p.blocks ?? 0) : null} />
+                        </span>
                       </td>
-                      <td className="py-1.5 px-2 text-center"><Count n={done ? (p.tables ?? 0) : null} /></td>
-                      <td className="py-1.5 px-2 text-center text-indigo-600 dark:text-indigo-300"><Count n={p.images} faint={!done} /></td>
+                      <td className="py-1.5 px-2 text-center">
+                        <Count n={done ? (p.tables ?? 0) : null} />
+                      </td>
+                      <td className="py-1.5 px-2 text-center text-indigo-600 dark:text-indigo-300">
+                        <Count n={done ? p.images : null} faint={!done} />
+                      </td>
                       <td className="py-1.5 pl-2 text-center">
-                        {done
-                          ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 inline" />
-                          : <span className="inline-flex items-center gap-1 text-[10px] text-gray-400 dark:text-gray-500"><Clock className="w-3 h-3" />queued</span>}
+                        {done ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 inline" />
+                        ) : inFlight ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] text-blue-400">
+                            <RotateCw className="w-3 h-3 animate-spin" />parsing
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-[10px] text-gray-400 dark:text-gray-500">
+                            <Clock className="w-3 h-3" />queued
+                          </span>
+                        )}
                       </td>
                     </tr>
                   );

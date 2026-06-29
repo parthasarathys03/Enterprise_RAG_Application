@@ -20,7 +20,16 @@ export function usePipelines(params?: { page?: number; limit?: number }) {
   return useQuery({
     queryKey: ["pipelines", params],
     queryFn: () => apiClient.listPipelines(params),
+    // Poll so the sidebar "running" badge and the list reflect in-flight runs.
+    refetchInterval: 5000,
+    refetchIntervalInBackground: true,
   });
+}
+
+// Count of pipeline runs currently processing — drives the sidebar spinner badge.
+export function useRunningPipelineCount(): number {
+  const { data } = usePipelines({ page: 1, limit: 50 });
+  return (data?.items ?? []).filter((p) => p.status === "running").length;
 }
 
 export function usePipeline(runId: string | null) {
@@ -28,10 +37,14 @@ export function usePipeline(runId: string | null) {
     queryKey: ["pipeline", runId],
     queryFn: () => apiClient.getPipeline(runId!),
     enabled: !!runId,
+    // Poll fast while running so per-page word/table/image counts climb in
+    // near real-time as the worker finishes each page (it writes stage_detail
+    // after every page chunk). Idle once terminal.
     refetchInterval: (query) => {
       const status = query.state.data?.status;
-      return status === "running" ? 3000 : false;
+      return status === "running" ? 1000 : false;
     },
+    refetchIntervalInBackground: true,
   });
 }
 
