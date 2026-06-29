@@ -10,7 +10,7 @@ function applyTheme(t: Theme) {
   document.documentElement.classList.toggle("dark", t === "dark");
 }
 
-export function ThemeToggle() {
+export function ThemeToggle({ compact = false }: { compact?: boolean }) {
   const [theme, setTheme] = useState<Theme>("light");
   const [mounted, setMounted] = useState(false);
 
@@ -34,6 +34,32 @@ export function ThemeToggle() {
 
   // Avoid hydration mismatch — render a stable placeholder until mounted
   const current = mounted ? theme : "light";
+
+  // Compact single-icon toggle for the collapsed sidebar rail.
+  if (compact) {
+    const next: Theme = current === "dark" ? "light" : "dark";
+    return (
+      <button
+        onClick={() => set(next)}
+        aria-label={`Switch to ${next} mode`}
+        title={`Switch to ${next} mode`}
+        className="relative h-9 w-9 flex items-center justify-center rounded-lg bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-gray-200 dark:hover:bg-gray-700 transition-colors active:scale-90"
+      >
+        <Sun
+          className={cn(
+            "absolute h-4 w-4 transition-all duration-300 ease-in-out",
+            current === "dark" ? "opacity-100 rotate-0 scale-100" : "opacity-0 -rotate-90 scale-50"
+          )}
+        />
+        <Moon
+          className={cn(
+            "absolute h-4 w-4 transition-all duration-300 ease-in-out",
+            current === "dark" ? "opacity-0 rotate-90 scale-50" : "opacity-100 rotate-0 scale-100"
+          )}
+        />
+      </button>
+    );
+  }
 
   const Btn = ({ value, icon: Icon, label }: { value: Theme; icon: typeof Sun; label: string }) => (
     <button

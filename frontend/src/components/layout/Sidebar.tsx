@@ -1,8 +1,9 @@
 "use client";
 
+import { useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Upload, FileText, Search, Database, type LucideIcon } from "lucide-react";
+import { Upload, FileText, MessageSquare, Database, Workflow, PanelLeftClose, PanelLeftOpen, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ThemeToggle } from "./ThemeToggle";
 
@@ -15,20 +16,62 @@ interface NavItem {
 
 const navItems: NavItem[] = [
   { href: "/upload", label: "Upload", icon: Upload },
+  { href: "/pipelines", label: "Pipelines", icon: Workflow },
   { href: "/documents", label: "Documents", icon: FileText },
-  { href: "/query", label: "Query", icon: Search },
+  { href: "/query", label: "Query", icon: MessageSquare },
 ];
 
 export function Sidebar() {
   const pathname = usePathname();
+  const [collapsed, setCollapsed] = useState(false);
 
   return (
-    <aside className="w-60 flex-shrink-0 bg-white dark:bg-gray-900 border-r border-gray-200 dark:border-gray-800 flex flex-col">
-      {/* Logo */}
-      <div className="px-5 py-4 border-b border-gray-200 dark:border-gray-800">
-        <div className="flex items-center gap-2">
-          <Database className="h-6 w-6 text-blue-600 dark:text-blue-400" />
-          <div>
+    <aside
+      className={cn(
+        "flex-shrink-0 bg-white dark:bg-gray-900 border-r border-gray-200 dark:border-gray-800 flex flex-col overflow-hidden transition-[width] duration-300 ease-in-out",
+        collapsed ? "w-16" : "w-60"
+      )}
+    >
+      {/* Logo + hamburger toggle */}
+      <div
+        className={cn(
+          "h-[57px] flex-shrink-0 border-b border-gray-200 dark:border-gray-800 flex items-center gap-3",
+          collapsed ? "justify-center px-0" : "px-5"
+        )}
+      >
+        {/* Animated curvy panel toggle */}
+        <button
+          type="button"
+          onClick={() => setCollapsed((c) => !c)}
+          aria-label={collapsed ? "Open sidebar" : "Close sidebar"}
+          title={collapsed ? "Open sidebar" : "Close sidebar"}
+          className="relative h-6 w-6 flex-shrink-0 text-gray-600 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-lg p-0.5 transition-colors active:scale-90"
+        >
+          <PanelLeftOpen
+            className={cn(
+              "absolute inset-0 m-auto h-5 w-5 transition-all duration-300 ease-in-out",
+              collapsed ? "opacity-100 scale-100 rotate-0" : "opacity-0 scale-50 -rotate-90"
+            )}
+          />
+          <PanelLeftClose
+            className={cn(
+              "absolute inset-0 m-auto h-5 w-5 transition-all duration-300 ease-in-out",
+              collapsed ? "opacity-0 scale-50 rotate-90" : "opacity-100 scale-100 rotate-0"
+            )}
+          />
+        </button>
+
+        {/* Logo text — fades out when collapsed */}
+        <div
+          className={cn(
+            "flex items-center gap-2 transition-all duration-200 ease-in-out",
+            collapsed
+              ? "w-0 opacity-0 pointer-events-none"
+              : "w-auto opacity-100 delay-100"
+          )}
+        >
+          <Database className="h-6 w-6 flex-shrink-0 text-blue-600 dark:text-blue-400" />
+          <div className="whitespace-nowrap">
             <p className="text-sm font-bold text-gray-900 dark:text-gray-100">MANTHAN RAG</p>
             <p className="text-xs text-gray-500 dark:text-gray-400">Enterprise Intelligence</p>
           </div>
@@ -43,8 +86,10 @@ export function Sidebar() {
             <Link
               key={href}
               href={comingSoon ? "#" : href}
+              title={collapsed ? label : undefined}
               className={cn(
-                "flex items-center gap-3 px-3 py-2 rounded-md text-sm font-medium transition-colors",
+                "flex items-center px-3 py-2 rounded-md text-sm font-medium transition-colors",
+                collapsed ? "justify-center px-0 gap-0" : "gap-3",
                 active
                   ? "bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-300"
                   : "text-gray-600 dark:text-gray-400 hover:bg-gray-50 dark:hover:bg-gray-800 hover:text-gray-900 dark:hover:text-gray-100",
@@ -52,8 +97,8 @@ export function Sidebar() {
               )}
             >
               <Icon className="h-4 w-4 flex-shrink-0" />
-              <span>{label}</span>
-              {comingSoon && (
+              {!collapsed && <span className="whitespace-nowrap">{label}</span>}
+              {!collapsed && comingSoon && (
                 <span className="ml-auto text-xs bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400 px-1.5 py-0.5 rounded">
                   Soon
                 </span>
@@ -63,16 +108,16 @@ export function Sidebar() {
         })}
       </nav>
 
-      {/* Theme toggle */}
-      <div className="px-3 py-3 border-t border-gray-200 dark:border-gray-800">
-        <ThemeToggle />
+      {/* Theme toggle — full pill when open, single icon when collapsed */}
+      <div
+        className={cn(
+          "py-3 border-t border-gray-200 dark:border-gray-800",
+          collapsed ? "px-0 flex justify-center" : "px-3"
+        )}
+      >
+        <ThemeToggle compact={collapsed} />
       </div>
 
-      {/* Schema info */}
-      <div className="px-4 py-3 border-t border-gray-200 dark:border-gray-800">
-        <p className="text-xs text-gray-400 dark:text-gray-500">Schema</p>
-        <p className="text-xs font-mono text-gray-600 dark:text-gray-400 truncate">manthan_rag_working</p>
-      </div>
     </aside>
   );
 }

@@ -545,6 +545,7 @@ function RecentChatsSidebar({
 interface DocumentChatProps {
   sessionId: string | null;
   initialMessages: ChatMessage[];
+  resetSignal: number;
   onSessionCreated: (id: string, title: string) => void;
   onMessageSaved: () => void;
   onTitleGenerated: (sessionId: string, title: string) => void;
@@ -557,6 +558,7 @@ interface DocumentChatProps {
 function DocumentChat({
   sessionId,
   initialMessages,
+  resetSignal,
   onSessionCreated,
   onMessageSaved,
   onTitleGenerated,
@@ -571,6 +573,32 @@ function DocumentChat({
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
   const [editText, setEditText] = useState("");
+
+  // Switching sessions / starting a new chat used to remount this component via a
+  // React `key`, which destroyed any in-flight query mutation (its onSuccess —
+  // and the DB save inside it — never fired, so the answer was lost). Instead we
+  // stay mounted and resync state when the parent bumps `resetSignal`.
+  const skipFirstReset = useRef(true);
+  useEffect(() => {
+    if (skipFirstReset.current) {
+      skipFirstReset.current = false;
+      return;
+    }
+    setMessages(initialMessages);
+    setInput("");
+    setSaveError(null);
+    setEditingIdx(null);
+    setEditText("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resetSignal]);
+
+  // Live mirror of the active session so the async query result (which may resolve
+  // after the user switched away) only renders into the view if it still belongs
+  // to the session on screen. The DB save runs regardless of which view is active.
+  const sessionIdRef = useRef(sessionId);
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
 
   const copyToClipboard = (text: string, idx: number) => {
     navigator.clipboard.writeText(text).then(() => {
@@ -655,7 +683,10 @@ function DocumentChat({
         totalRetrieved: data.retrieval_stats.total_retrieved,
         notes: data.notes,
       };
-      setMessages((prev) => [...prev, assistantMsg]);
+      // Only render into the view if the user is still looking at this session.
+      if (sid === sessionIdRef.current) {
+        setMessages((prev) => [...prev, assistantMsg]);
+      }
 
       if (sid) {
         const activeSid = sid; // capture as string so async closure sees it non-nullable
@@ -683,7 +714,8 @@ function DocumentChat({
         })();
       }
     },
-    onError: (error) => {
+    onError: (error, { sessionId: sid }) => {
+      if (sid !== sessionIdRef.current) return;
       setMessages((prev) => [
         ...prev,
         {
@@ -1096,7 +1128,7 @@ function DocumentChat({
             placeholder="Ask about your documents… (Enter to send, Shift+Enter for new line)"
             rows={1}
             disabled={isPending}
-            className="flex-1 resize-none text-sm bg-gray-100 dark:bg-gray-800/50 border border-gray-200 dark:border-gray-700/50 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500/50 outline-none disabled:opacity-50 overflow-y-auto leading-relaxed text-gray-900 dark:text-gray-100 placeholder:text-gray-400 dark:placeholder:text-gray-500 transition-all"
+            className="flex-1 resize-none text-sm bg-white dark:bg-gray-800/50 border-2 border-blue-400 dark:border-blue-500/40 shadow-sm rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500/40 focus:border-blue-600 dark:focus:border-blue-400 outline-none disabled:opacity-50 overflow-y-auto leading-relaxed text-gray-900 dark:text-gray-100 placeholder:text-gray-400 dark:placeholder:text-gray-500 transition-all"
             style={{ minHeight: "46px", maxHeight: "128px" }}
           />
           <button
@@ -1233,7 +1265,7 @@ export default function QueryPage() {
       {/* Chat panel */}
       <div className="flex-1 min-w-0">
         <DocumentChat
-          key={newChatKey}
+          resetSignal={newChatKey}
           sessionId={currentSessionId}
           initialMessages={loadedMessages}
           onSessionCreated={handleSessionCreated}
