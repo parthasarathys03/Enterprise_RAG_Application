@@ -68,47 +68,18 @@ def parse_document(
         return _parse_fallback(path, doc_id)
 
 
-def _has_text_layer(path: Path, sample_pages: int = 5, min_chars_per_page: int = 100) -> bool:
-    """True when the PDF already carries an extractable text layer, so OCR can
-    be skipped (parses in seconds instead of ~45-90s/page on CPU).
-
-    Samples the first `sample_pages` pages and treats the doc as text-based when
-    the average extractable text clears `min_chars_per_page`. Scanned / image
-    PDFs (certificates, photos) have ~no text layer → returns False → OCR runs.
-    Conservative on error: returns False so we OCR rather than miss content."""
-    try:
-        import fitz  # PyMuPDF
-
-        doc = fitz.open(str(path))
-        try:
-            n = min(sample_pages, doc.page_count)
-            if n <= 0:
-                return False
-            total_chars = sum(len(doc[i].get_text("text").strip()) for i in range(n))
-            return (total_chars / n) >= min_chars_per_page
-        finally:
-            doc.close()
-    except Exception as exc:
-        logger.warning("Text-layer detection failed (%s) — defaulting to OCR", exc)
-        return False
-
-
 def _resolve_do_ocr(path: Optional[Path]) -> bool:
-    """Adaptive OCR decision (enterprise default: accurate AND fast).
+    """OCR decision. settings.DOCLING_DO_OCR is the master switch.
 
-    settings.DOCLING_DO_OCR acts as a master switch:
-      • False → never OCR (force text-layer-only, fastest).
-      • True  → AUTO: OCR only documents that lack a text layer. Text PDFs parse
-        in seconds; scanned PDFs still get full OCR accuracy.
-    """
+    OCR is honoured whenever enabled — we do NOT skip it based on a text-layer
+    probe. A doc-average "has text layer" heuristic silently dropped real tables:
+    a page whose tables are baked into a rendered graphic (e.g. a designed
+    newsletter) carries enough title/header text to look text-based, yet its
+    table CELLS need OCR. Without it Docling returns 0×0 grids and the tables
+    vanish. Correctness (every table extracted) beats the parse-time saving."""
     from app.config import settings
 
-    if not settings.DOCLING_DO_OCR:
-        return False
-    if path is not None and _has_text_layer(path):
-        logger.info("%s has a text layer — skipping OCR (fast path)", path.name)
-        return False
-    return True
+    return bool(settings.DOCLING_DO_OCR)
 
 
 def _make_converter(do_ocr: Optional[bool] = None):
