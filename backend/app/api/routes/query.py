@@ -1,9 +1,11 @@
 import asyncio
+import json as _json
 import time
 import logging
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.config import settings
@@ -131,7 +133,7 @@ async def query_documents(req: QueryRequest):
             query=req.query,
             document_types=req.document_types,
             document_id=req.document_id,
-            top_k_per_store=15,
+            top_k_per_store=10,
         )
         logger.info("STAGE retrieve: %.2fs (%d chunks)", time.time() - _t, len(retrieved))
     except OSError as e:
@@ -224,3 +226,92 @@ async def query_documents(req: QueryRequest):
         processing_time_seconds=round(time.time() - start, 2),
         notes=synthesis.get("notes"),
     )
+
+
+_SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+
+@router.post("/query/stream")
+async def query_documents_stream(req: QueryRequest):
+    """SSE streaming variant — emits token deltas then a final metadata event.
+    The frontend uses this for real-time display; /query returns a full JSON object."""
+    start = time.time()
+
+    if req.document_types:
+        invalid = set(req.document_types) - _VALID_DOC_TYPES
+        if invalid:
+            raise HTTPException(status_code=400, detail=f"Invalid document_types: {sorted(invalid)}")
+
+    try:
+        retrieved = await asyncio.to_thread(
+            retriever_service.retrieve,
+            query=req.query,
+            document_types=req.document_types,
+            document_id=req.document_id,
+            top_k_per_store=10,
+        )
+    except Exception as e:
+        logger.exception("Retrieval failed (stream)")
+        raise HTTPException(status_code=500, detail=f"Retrieval failed: {e}")
+
+    if not retrieved:
+        async def _no_docs():
+            yield f"data: {_json.dumps({'type': 'token', 'text': 'No relevant documents found. Please upload relevant documents or try a broader query.'})}\n\n"
+            yield f"data: {_json.dumps({'type': 'done', 'citations': [], 'confidence': 0.0, 'retrieval_stats': {'total_retrieved': 0, 'after_reranking': 0, 'stores_searched': []}, 'query': req.query, 'processing_time_seconds': round(time.time() - start, 2)})}\n\n"
+            yield "data: [DONE]\n\n"
+        return StreamingResponse(_no_docs(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+    if not req.document_id:
+        try:
+            extra = await asyncio.to_thread(
+                retriever_service.graph_expanded_chunks,
+                req.query, retrieved,
+                document_types=req.document_types,
+            )
+            if extra:
+                retrieved.extend(extra)
+        except Exception as e:
+            logger.warning("Graph expansion skipped: %s", e)
+
+    final_chunks, pool_size = await asyncio.to_thread(
+        _rank_chunks, req.query, retrieved, req.top_k, req.use_reranker
+    )
+    stores_searched = list({c.store_type for c in retrieved})
+    bucket = settings.SUPABASE_STORAGE_BUCKET
+    citations = [_citation_from_chunk(c, bucket) for c in final_chunks]
+
+    async def _stream():
+        # Python async generators forbid `yield` inside `finally` (SyntaxError).
+        # Use a flag instead so the done event is always sent after try/except.
+        synthesis_ok = True
+        try:
+            async for token in synthesis_service.synthesize_stream(req.query, final_chunks):
+                yield f"data: {_json.dumps({'type': 'token', 'text': token})}\n\n"
+        except Exception:
+            logger.exception("Streaming synthesis error")
+            synthesis_ok = False
+            yield f"data: {_json.dumps({'type': 'token', 'text': 'Answer synthesis failed. Please review the citations below.'})}\n\n"
+
+        # Always send the done event — whether synthesis succeeded or not.
+        confidence = (
+            min(round(sum(c.relevance_score for c in final_chunks) / len(final_chunks), 2), 1.0)
+            if final_chunks else 0.0
+        )
+        done_payload = {
+            "type": "done",
+            "citations": [c.model_dump() for c in citations],
+            "confidence": confidence,
+            "retrieval_stats": {
+                "total_retrieved": len(retrieved),
+                "pool_size": pool_size,
+                "after_reranking": len(final_chunks),
+                "stores_searched": stores_searched,
+            },
+            "query": req.query,
+            "processing_time_seconds": round(time.time() - start, 2),
+            "notes": None if synthesis_ok else "Synthesis error — citations shown below.",
+        }
+        yield f"data: {_json.dumps(done_payload)}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)

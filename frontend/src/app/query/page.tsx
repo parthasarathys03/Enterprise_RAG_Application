@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { useMutation } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
@@ -35,7 +34,6 @@ import type {
   ChatSession,
   ChatMessageRecord,
   DocumentType,
-  QueryResponse,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -588,19 +586,19 @@ const PIPELINE_STAGES: { id: string; label: string; detail: string; estimatedMs:
     id: "embed",
     label: "Embedding query",
     detail: "Converting question to 1024-dim BGE vector",
-    estimatedMs: 500,
+    estimatedMs: 300,
   },
   {
     id: "retrieve",
     label: "Searching documents",
-    detail: "HNSW vector search across knowledge stores",
-    estimatedMs: 2000,
+    detail: "Parallel HNSW vector search across knowledge stores",
+    estimatedMs: 1200,
   },
   {
     id: "rerank",
     label: "Re-ranking results",
-    detail: "Cross-encoder scoring · BGE-Reranker-Large",
-    estimatedMs: 1200,
+    detail: "Cross-encoder scoring · MiniLM-L-6-v2",
+    estimatedMs: 400,
   },
   {
     id: "synthesize",
@@ -738,6 +736,12 @@ function DocumentChat({
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
   const [editText, setEditText] = useState("");
+  const [isPending, setIsPending] = useState(false);
+  const [streamingText, setStreamingText] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  // Abort any in-flight stream on unmount
+  useEffect(() => () => { abortRef.current?.abort(); }, []);
 
   // Switching sessions / starting a new chat used to remount this component via a
   // React `key`, which destroyed any in-flight query mutation (its onSuccess —
@@ -785,7 +789,6 @@ function DocumentChat({
   const submitEdit = async (idx: number) => {
     const trimmed = editText.trim();
     if (!trimmed || isPending) return;
-    // Truncate messages to the edited user message (remove that turn + all after)
     setMessages((prev) => [
       ...prev.slice(0, idx),
       { role: "user" as const, content: trimmed },
@@ -802,7 +805,7 @@ function DocumentChat({
         console.error("[chat] failed to create session:", err);
       }
     }
-    mutate({ query: trimmed, sessionId: sid, isNewSession: false });
+    await executeQuery(trimmed, sid, false);
   };
 
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -825,47 +828,87 @@ function DocumentChat({
     el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
   }, [input]);
 
-  const { mutate, isPending } = useMutation<
-    QueryResponse,
-    Error,
-    { query: string; sessionId: string | null; isNewSession: boolean }
-  >({
-    mutationFn: ({ query }) =>
-      apiClient.submitQuery({
-        query,
-        document_types: selectedTypes.length > 0 ? selectedTypes : undefined,
-        top_k: 5,
-        use_reranker: true,
-      }),
-    onSuccess: (data, { query, sessionId: sid, isNewSession }) => {
+  // Core streaming fetch — called by both send() and submitEdit()
+  const executeQuery = async (q: string, sid: string | null, isNewSession: boolean) => {
+    setIsPending(true);
+    setStreamingText("");
+    abortRef.current = new AbortController();
+
+    let fullText = "";
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let doneData: any = null;
+
+    try {
+      const resp = await fetch("/api/v1/query/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query: q,
+          document_types: selectedTypes.length > 0 ? selectedTypes : undefined,
+          top_k: 3,
+          use_reranker: true,
+        }),
+        signal: abortRef.current.signal,
+      });
+
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+      const reader = resp.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      // eslint-disable-next-line no-constant-condition
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const data = line.slice(6).trim();
+          if (data === "[DONE]") break;
+          if (!data) continue;
+          try {
+            const event = JSON.parse(data);
+            if (event.type === "token") {
+              fullText += event.text;
+              setStreamingText(fullText);
+            } else if (event.type === "done") {
+              doneData = event;
+            }
+          } catch { /* ignore malformed SSE lines */ }
+        }
+      }
+
       const assistantMsg: AssistantMessage = {
         role: "assistant",
-        content: data.answer,
-        confidence: data.confidence,
-        citations: data.citations,
-        processingTime: data.processing_time_seconds,
-        storesSearched: data.retrieval_stats.stores_searched,
-        totalRetrieved: data.retrieval_stats.total_retrieved,
-        notes: data.notes,
+        content: fullText || "No response received.",
+        confidence: doneData?.confidence ?? 0,
+        citations: doneData?.citations ?? [],
+        processingTime: doneData?.processing_time_seconds ?? 0,
+        storesSearched: doneData?.retrieval_stats?.stores_searched ?? [],
+        totalRetrieved: doneData?.retrieval_stats?.total_retrieved ?? 0,
+        notes: doneData?.notes ?? null,
       };
-      // Only render into the view if the user is still looking at this session.
+
       if (sid === sessionIdRef.current) {
         setMessages((prev) => [...prev, assistantMsg]);
       }
 
       if (sid) {
-        const activeSid = sid; // capture as string so async closure sees it non-nullable
-        ;(async () => {
+        const activeSid = sid;
+        (async () => {
           try {
-            await apiClient.addChatMessage(activeSid, { role: "user", content: query });
+            await apiClient.addChatMessage(activeSid, { role: "user", content: q });
             await apiClient.addChatMessage(activeSid, {
               role: "assistant",
-              content: data.answer,
-              confidence: data.confidence,
-              processing_time: data.processing_time_seconds,
-              stores_searched: data.retrieval_stats.stores_searched,
-              notes: data.notes ?? undefined,
-              citations: data.citations,
+              content: assistantMsg.content,
+              confidence: assistantMsg.confidence,
+              processing_time: assistantMsg.processingTime,
+              stores_searched: assistantMsg.storesSearched,
+              notes: assistantMsg.notes ?? undefined,
+              citations: assistantMsg.citations,
             });
             onMessageSaved();
             if (isNewSession) {
@@ -874,29 +917,33 @@ function DocumentChat({
                 .catch(console.error);
             }
           } catch (err) {
-            console.error("[chat] failed to save messages to session:", err);
+            console.error("[chat] failed to save messages:", err);
           }
         })();
       }
-    },
-    onError: (error, { sessionId: sid }) => {
-      if (sid !== sessionIdRef.current) return;
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content: "Sorry, something went wrong. Please try again.",
-          confidence: 0,
-          citations: [],
-          processingTime: 0,
-          storesSearched: [],
-          totalRetrieved: 0,
-          notes: error.message,
-          isError: true,
-        },
-      ]);
-    },
-  });
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (sid === sessionIdRef.current) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "assistant",
+            content: "Sorry, something went wrong. Please try again.",
+            confidence: 0,
+            citations: [],
+            processingTime: 0,
+            storesSearched: [],
+            totalRetrieved: 0,
+            notes: err instanceof Error ? err.message : String(err),
+            isError: true,
+          },
+        ]);
+      }
+    } finally {
+      setStreamingText(null);
+      setIsPending(false);
+    }
+  };
 
   const send = async (query: string) => {
     const q = query.trim();
@@ -919,7 +966,7 @@ function DocumentChat({
       }
     }
 
-    mutate({ query: q, sessionId: sid, isNewSession });
+    await executeQuery(q, sid, isNewSession);
   };
 
   const currentText = () => textareaRef.current?.value || input;
@@ -1250,14 +1297,23 @@ function DocumentChat({
           )
         )}
 
-        {/* Query pipeline timeline */}
-        {isPending && (
+        {/* Streaming bubble: QueryTimeline while retrieving, live markdown once tokens arrive */}
+        {streamingText !== null && (
           <div className="flex items-start gap-2.5">
             <div className="flex-shrink-0 w-8 h-8 bg-gradient-to-br from-blue-500 to-indigo-600 rounded-xl flex items-center justify-center shadow-lg shadow-blue-500/20">
               <Bot className="h-4 w-4 text-white" />
             </div>
-            <div className="bg-gray-50 dark:bg-gray-800/40 border border-gray-200 dark:border-gray-700/40 rounded-2xl rounded-tl-md px-5 py-4">
-              <QueryTimeline />
+            <div className="max-w-[80%] min-w-[300px]">
+              <div className="bg-gray-50 dark:bg-gray-800/40 border border-gray-200 dark:border-gray-700/40 rounded-2xl rounded-tl-md overflow-hidden backdrop-blur-sm px-5 py-4">
+                {streamingText.length > 0 ? (
+                  <>
+                    <RenderedAnswer content={streamingText} />
+                    <span className="inline-block w-1.5 h-4 bg-blue-400 animate-pulse ml-0.5 rounded-sm align-middle" />
+                  </>
+                ) : (
+                  <QueryTimeline />
+                )}
+              </div>
             </div>
           </div>
         )}

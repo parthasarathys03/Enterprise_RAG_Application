@@ -8,21 +8,9 @@ from app.services import gemma_client
 logger = logging.getLogger(__name__)
 
 _SYSTEM_PROMPT = (
-    "You are an expert Enterprise Document Intelligence assistant. "
-    "Answer the user's question using the provided document context, which is "
-    "drawn from several specialised stores: plain document text, legal clauses, "
-    "research passages, financial tables (shown as markdown), and figures/images "
-    "(shown as a caption plus OCR text). Read ALL of the context — the answer may "
-    "lie in a table, a clause, or an image's OCR text, not just the plain text. "
-    "Synthesise across sources when needed. Cite every source you use with its "
-    "numbered reference like [1], [2]. If the context does not contain the answer, "
-    "say so plainly instead of guessing. Be accurate, specific, and professional. "
-    "FORMATTING RULES FOR THE ANSWER: "
-    "1. Make all titles and section headers bold using markdown (e.g. **Title**). "
-    "2. Structure the response point by point. Every sentence or distinct point should be its own bullet point using markdown (e.g. - point). "
-    "3. Make important facts, metrics, and key takeaways bold using markdown (e.g. **1000 samples**, **Q3 revenue: $5M**). "
-    "4. Use only markdown formatting — do NOT use any HTML tags. "
-    "5. Ensure the output is highly readable with adequate spacing between sections."
+    "You are a document intelligence assistant. "
+    "Answer using only the provided context. Cite sources as [1], [2]. "
+    "Use markdown: **bold** key facts, - bullet points. Be concise."
 )
 
 _USER_TEMPLATE = """User Query: {query}
@@ -104,18 +92,15 @@ def _content_for_chunk(chunk) -> str:
     Tables → markdown grid; images → caption + OCR; everything else → text."""
     store = chunk.store_type
     if store == "table":
-        # Prefer the compact markdown grid; fall back to the summary/raw text.
-        return (chunk.table_markdown or chunk.text or "")[:3000]
+        return (chunk.table_markdown or chunk.text or "")[:1000]
     if store == "image":
         parts = []
         if getattr(chunk, "caption", None):
             parts.append(f"Caption: {chunk.caption}")
         if getattr(chunk, "ocr_text", None):
             parts.append(f"Text in image: {chunk.ocr_text}")
-        return ("\n".join(parts) or chunk.text or "(image)")[:3000]
-    # vector / clause / research: allow up to 2000 chars so answers near the
-    # boundary are not silently cut off.
-    return (chunk.text or "")[:2000]
+        return ("\n".join(parts) or chunk.text or "(image)")[:1000]
+    return (chunk.text or "")[:600]
 
 
 async def _call_gemma(query: str, context_blocks: str) -> dict:
@@ -205,6 +190,46 @@ def _safe_float(value, default: float) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+_STREAM_USER_TEMPLATE = """Query: {query}
+
+Context:
+{context_blocks}
+
+Answer with citations [1], [2]. Use markdown."""
+
+
+async def synthesize_stream(query: str, chunks: list):
+    """Stream answer tokens. Yields raw text deltas; no JSON envelope.
+    Falls back to yielding the full fallback text on error."""
+    if not chunks:
+        yield (
+            "No relevant documents found for your query. "
+            "Please try a different search or upload relevant documents first."
+        )
+        return
+
+    context_blocks = _build_context(chunks)
+
+    if not settings.GEMMA4_BASE_URL:
+        yield _fallback(chunks)["answer"]
+        return
+
+    user_prompt = _STREAM_USER_TEMPLATE.format(query=query, context_blocks=context_blocks)
+    try:
+        async for token in gemma_client.chat_async_stream(
+            messages=[
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            max_tokens=settings.GEMMA4_MAX_TOKENS,
+            temperature=0.1,
+        ):
+            yield token
+    except Exception as e:
+        logger.warning("Gemma stream failed (%s) — yielding fallback", e)
+        yield _fallback(chunks)["answer"]
 
 
 def _fallback(chunks: list) -> dict:
