@@ -223,13 +223,15 @@ def get_page_stats(document_id: str):
 
 @router.get("/{document_id}/images")
 def get_document_images(document_id: str):
-    """All extracted images for a document with signed URLs + caption/OCR.
-    Powers the Images stage detail panel (thumbnails the user can inspect)."""
+    """All extracted images for a document with signed URLs + structured_content/OCR.
+    Powers the Images stage detail panel (thumbnails the user can inspect).
+    structured_content is the primary knowledge column (replaces the old caption column);
+    caption key is kept in the response for frontend backward-compatibility."""
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """SELECT image_index, page_number, bbox, storage_path, storage_bucket,
-                          width, height, caption, ocr_text
+                          width, height, structured_content, ocr_text, vlm_ocr_text
                    FROM manthan_rag_working.image_store
                    WHERE document_id = %s ORDER BY image_index""",
                 (document_id,),
@@ -248,7 +250,9 @@ def get_document_images(document_id: str):
         items.append({
             "image_index": r[0], "page_number": r[1], "bbox": r[2],
             "width": r[5], "height": r[6], "caption": r[7] or "",
-            "ocr_text": r[8] or "", "image_url": image_url,
+            "structured_content": r[7] or "",
+            "ocr_text": r[8] or "", "vlm_ocr_text": r[9] or "",
+            "image_url": image_url,
         })
     return {"items": items, "total": len(items)}
 

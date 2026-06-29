@@ -298,21 +298,23 @@ def _image_rows(document_id: str, records: list[dict], embeddings) -> list[tuple
     for rec, emb in zip(records, embeddings):
         bbox_json = json.dumps(rec["bbox"]) if rec.get("bbox") else None
         rows.append((
-            document_id,
-            rec["image_index"],
-            rec.get("page_number"),
-            bbox_json,
-            rec["storage_path"],
-            rec["storage_bucket"],
-            rec.get("mime_type", "image/png"),
-            rec.get("width"),
-            rec.get("height"),
-            rec.get("caption"),
-            rec.get("ocr_text"),
-            emb.tolist(),
-            json.dumps(rec.get("image_metadata", {})),
-            rec.get("content_type", "figure"),
-            "image_store",  # stored_in updated to final value in store_image_derived_chunks()
+            document_id,                                    # document_id
+            rec["image_index"],                             # image_index
+            rec.get("page_number"),                         # page_number
+            bbox_json,                                      # bbox (::jsonb)
+            rec["storage_path"],                            # storage_path
+            rec["storage_bucket"],                          # storage_bucket
+            rec.get("mime_type", "image/png"),              # mime_type
+            rec.get("width"),                               # width
+            rec.get("height"),                              # height
+            rec.get("ocr_text"),                            # ocr_text (raw OCR, plain TEXT)
+            rec.get("vlm_ocr_text"),                         # vlm_ocr_text (VLM transcription, plain TEXT)
+            rec.get("structured_content"),                  # structured_content (plain TEXT)
+            emb.tolist(),                                   # embedding (::vector)
+            json.dumps(rec.get("image_metadata", {})),      # image_metadata (::jsonb)
+            rec.get("content_type", "figure"),              # content_type
+            rec.get("detected_store", "image_store"),       # detected_store (plain TEXT)
+            "image_store",                                  # stored_in (updated later by routing)
         ))
     return rows
 
@@ -339,9 +341,10 @@ def store_images(document_id: str, records: list[dict], embeddings) -> None:
 def store_image_derived_chunks(document_id: str) -> None:
     """Cross-store step run after store_chunks().
 
-    For every image_store row whose content_type is 'table' or 'text', this
-    function writes the OCR data into the appropriate content store and then
-    updates image_store.stored_in so callers can discover where the data lives.
+    For every image_store row whose detected_store is 'table_store', 'vector_store',
+    or 'clause_store', this function writes the extracted content into the appropriate
+    content store and then updates image_store.stored_in so callers can discover where
+    the data lives. Rows with detected_store='image_store' (figures) are left as-is.
 
     Must run AFTER store_chunks() so the regular-chunk clear does not wipe the
     rows this function inserts.
@@ -350,9 +353,10 @@ def store_image_derived_chunks(document_id: str) -> None:
         with conn.cursor() as cur:
             cur.execute(
                 """SELECT id, image_index, page_number, bbox,
-                          caption, ocr_text, embedding, content_type
+                          ocr_text, structured_content, embedding, detected_store
                    FROM manthan_rag_working.image_store
-                   WHERE document_id = %s AND content_type IN ('table', 'text')
+                   WHERE document_id = %s
+                     AND detected_store IN ('table_store', 'vector_store', 'clause_store')
                    ORDER BY image_index""",
                 (document_id,),
             )
@@ -361,14 +365,14 @@ def store_image_derived_chunks(document_id: str) -> None:
     if not rows:
         return
 
-    for img_id, img_idx, page_num, bbox_raw, caption, ocr_text, embedding, content_type in rows:
+    for img_id, img_idx, page_num, bbox_raw, ocr_text, structured_content, embedding, detected_store in rows:
         # psycopg2 returns JSONB columns as Python dicts; serialise back for insert helpers
         bbox_json = json.dumps(bbox_raw) if isinstance(bbox_raw, dict) else bbox_raw
-        content_text = (ocr_text or caption or "").strip()
+        content_text = (structured_content or ocr_text or "").strip()
         if not content_text:
             logger.debug(
-                "image %s (doc %s) has content_type=%s but no OCR/caption — skipping cross-store",
-                img_idx, document_id, content_type,
+                "image %s (doc %s) has detected_store=%s but no content — skipping cross-store",
+                img_idx, document_id, detected_store,
             )
             continue
 
@@ -377,14 +381,18 @@ def store_image_derived_chunks(document_id: str) -> None:
             logger.debug("image %s (doc %s) has no embedding — skipping cross-store", img_idx, document_id)
             continue
 
-        if content_type == "table":
-            _store_image_as_table(document_id, img_idx, page_num, bbox_json, caption, ocr_text, emb_list)
+        if detected_store == "table_store":
+            _store_image_as_table(document_id, img_idx, page_num, bbox_json, structured_content, ocr_text, emb_list)
             _update_image_stored_in(img_id, "table_store")
             logger.debug("image %s stored in table_store", img_idx)
-        elif content_type == "text":
+        elif detected_store == "vector_store":
             _store_image_as_text_chunk(document_id, img_idx, page_num, bbox_json, content_text, emb_list)
             _update_image_stored_in(img_id, "vector_store")
             logger.debug("image %s stored in vector_store", img_idx)
+        elif detected_store == "clause_store":
+            _store_image_as_clause(document_id, img_idx, page_num, bbox_json, content_text, emb_list)
+            _update_image_stored_in(img_id, "clause_store")
+            logger.debug("image %s stored in clause_store", img_idx)
 
     logger.info("store_image_derived_chunks: processed %d images for document %s", len(rows), document_id)
 
@@ -418,22 +426,29 @@ def store_table_crop_images(document_id: str, records: list[dict], embeddings) -
         bbox_json = json.dumps(rec["bbox"]) if isinstance(rec.get("bbox"), dict) else rec.get("bbox")
         emb_list = emb.tolist()
 
+        # Table crops have no VLM extraction; use their OCR/caption text as structured_content
+        # so the column is populated. Fall back through ocr_text -> caption -> "".
+        ocr_text = rec.get("ocr_text")
+        structured_content = rec.get("ocr_text") or rec.get("caption") or ""
+
         img_rows.append((
-            document_id,
-            _TABLE_CROP_IMAGE_STORE_OFFSET + rec["table_index"],
-            rec.get("page_number"),
-            bbox_json,
-            rec["storage_path"],
-            rec["storage_bucket"],
-            "image/png",
-            None,   # width — not available for table crops
-            None,   # height
-            rec.get("caption"),
-            rec.get("ocr_text"),
-            emb_list,
-            json.dumps({"source": "table_crop", "table_index": rec["table_index"]}),
-            "table",        # content_type
-            "table_store",  # stored_in
+            document_id,                                                           # document_id
+            _TABLE_CROP_IMAGE_STORE_OFFSET + rec["table_index"],                   # image_index
+            rec.get("page_number"),                                                # page_number
+            bbox_json,                                                             # bbox (::jsonb)
+            rec["storage_path"],                                                   # storage_path
+            rec["storage_bucket"],                                                 # storage_bucket
+            "image/png",                                                           # mime_type
+            None,                                                                  # width
+            None,                                                                  # height
+            ocr_text,                                                              # ocr_text
+            ocr_text,                                                              # vlm_ocr_text (no VLM for crops; mirror OCR)
+            structured_content,                                                    # structured_content
+            emb_list,                                                              # embedding (::vector)
+            json.dumps({"source": "table_crop", "table_index": rec["table_index"]}),  # image_metadata (::jsonb)
+            "table",                                                               # content_type
+            "table_store",                                                         # detected_store
+            "table_store",                                                         # stored_in
         ))
 
         # Write OCR to table_store if not already there.
@@ -555,6 +570,46 @@ def _store_image_as_table(
             template=(
                 "(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s,"
                 " %s, %s, %s, %s, %s, %s::vector, %s::jsonb)"
+            ),
+        )
+
+
+def _store_image_as_clause(
+    document_id: str,
+    img_idx: int,
+    page_num: int | None,
+    bbox_json: str | None,
+    content_text: str,
+    embedding: list,
+) -> None:
+    """Insert an image-derived clause row into clause_store."""
+    with get_db() as conn:
+        psycopg2.extras.execute_values(
+            conn.cursor(),
+            """
+            INSERT INTO manthan_rag_working.clause_store
+                (document_id, clause_index, clause_text, clause_word_count,
+                 clause_type, page_number, page_numbers, section_path,
+                 embedding, clause_metadata)
+            VALUES %s
+            ON CONFLICT DO NOTHING
+            """,
+            [(
+                document_id,
+                _IMAGE_CHUNK_INDEX_OFFSET + img_idx,
+                content_text,
+                len(content_text.split()),
+                "general",
+                page_num,
+                [page_num] if page_num else [],
+                [],
+                embedding,
+                json.dumps({"source": "image", "image_index": img_idx}),
+            )],
+            template=(
+                "(%s, %s, %s, %s,"
+                " %s, %s, %s::int[], %s::text[],"
+                " %s::vector, %s::jsonb)"
             ),
         )
 
