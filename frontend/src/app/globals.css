@@ -82,4 +82,23 @@
     width: 0;
     height: 0;
   }
+
+  /* ── Light-mode elevation ──────────────────────────────────────────────
+     Give white, rounded card surfaces a soft shadow + crisper border so they
+     lift off the gray page background. Light mode only (html without .dark);
+     dark mode keeps its flat, border-defined look. */
+  html:not(.dark) .bg-white.rounded-lg,
+  html:not(.dark) .bg-white.rounded-xl,
+  html:not(.dark) .bg-white.rounded-2xl {
+    box-shadow:
+      0 1px 2px 0 rgba(16, 24, 40, 0.04),
+      0 2px 6px -1px rgba(16, 24, 40, 0.08);
+    border-color: rgba(16, 24, 40, 0.08);
+  }
+
+  /* Structural chrome — sidebar + header get a subtle edge shadow in light mode */
+  html:not(.dark) aside,
+  html:not(.dark) header {
+    box-shadow: 0 1px 3px 0 rgba(16, 24, 40, 0.06);
+  }
 }
