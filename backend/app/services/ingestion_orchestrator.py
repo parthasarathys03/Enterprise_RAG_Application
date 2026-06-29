@@ -44,6 +44,15 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
     temp_file: Path | None = None
 
     try:
+        # ── Clean up previous run's image data ───────────────
+        # Delete old bucket files (images/ and tables/ paths) and image_store rows
+        # so reprocessing always starts from a clean slate. No-op on first ingestion.
+        from app.services.storage_service import delete_document_images
+        try:
+            delete_document_images(document_id)
+        except Exception as _cleanup_exc:
+            logger.warning("[%s] Pre-ingest image cleanup failed (non-fatal): %s", document_id, _cleanup_exc)
+
         # ── Download from Supabase Storage ───────────────────
         from app.config import settings
         from app.services.supabase_storage import download_file
