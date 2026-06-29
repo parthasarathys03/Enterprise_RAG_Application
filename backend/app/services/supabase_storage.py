@@ -1,7 +1,11 @@
 import logging
+import time
+
 from supabase import create_client
 
 logger = logging.getLogger(__name__)
+
+_UPLOAD_MAX_ATTEMPTS = 4
 
 
 def _client():
@@ -14,14 +18,35 @@ def upload_file(bucket: str, path: str, content: bytes, content_type: str = "app
 
     Uses upsert so re-ingestion / reprocessing of the same document_id (which
     yields deterministic paths like images/<doc_id>/<idx>.png) overwrites the
-    existing object instead of failing with a 409 "already exists"."""
-    _client().storage.from_(bucket).upload(
-        path=path,
-        file=content,
-        file_options={"content-type": content_type, "upsert": "true"},
-    )
-    logger.info("Uploaded to storage: %s/%s", bucket, path)
-    return path
+    existing object instead of failing with a 409 "already exists".
+
+    Retries on transient failures. The storage3 SDK has a latent bug: a network
+    hiccup during the request (httpx ConnectError/ReadTimeout — both subclasses
+    of HTTPError) lands in its `except HTTPError` branch, which references an
+    unassigned `response` and raises `UnboundLocalError: ... 'response' ...`,
+    masking the real transient error. Under rapid sequential uploads (per-image
+    and per-table-crop) this intermittently dropped objects, leaving NULL
+    storage paths. A fresh retry re-issues the request and almost always
+    succeeds, so we retry with linear backoff before giving up."""
+    last_exc: Exception | None = None
+    for attempt in range(1, _UPLOAD_MAX_ATTEMPTS + 1):
+        try:
+            _client().storage.from_(bucket).upload(
+                path=path,
+                file=content,
+                file_options={"content-type": content_type, "upsert": "true"},
+            )
+            logger.info("Uploaded to storage: %s/%s", bucket, path)
+            return path
+        except Exception as exc:  # incl. the SDK's UnboundLocalError on a transient HTTPError
+            last_exc = exc
+            if attempt < _UPLOAD_MAX_ATTEMPTS:
+                logger.warning(
+                    "upload %s/%s failed (attempt %d/%d): %s — retrying",
+                    bucket, path, attempt, _UPLOAD_MAX_ATTEMPTS, exc,
+                )
+                time.sleep(0.5 * attempt)
+    raise RuntimeError(f"upload failed after {_UPLOAD_MAX_ATTEMPTS} attempts: {bucket}/{path}") from last_exc
 
 
 def download_file(bucket: str, path: str) -> bytes:
