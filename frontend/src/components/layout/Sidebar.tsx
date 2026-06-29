@@ -3,9 +3,10 @@
 import { useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Upload, FileText, MessageSquare, Database, Workflow, PanelLeftClose, PanelLeftOpen, type LucideIcon } from "lucide-react";
+import { Upload, FileText, MessageSquare, Database, Workflow, PanelLeftClose, PanelLeftOpen, Loader2, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ThemeToggle } from "./ThemeToggle";
+import { useRunningPipelineCount } from "@/hooks/useDocuments";
 
 interface NavItem {
   href: string;
@@ -24,6 +25,7 @@ const navItems: NavItem[] = [
 export function Sidebar() {
   const pathname = usePathname();
   const [collapsed, setCollapsed] = useState(false);
+  const runningPipelines = useRunningPipelineCount();
 
   return (
     <aside
@@ -85,13 +87,15 @@ export function Sidebar() {
       <nav className="flex-1 px-3 py-4 space-y-1">
         {navItems.map(({ href, label, icon: Icon, comingSoon }) => {
           const active = pathname === href || pathname.startsWith(href + "/");
+          // Live "running" badge — only on Pipelines, only when ≥1 run is in flight.
+          const running = href === "/pipelines" ? runningPipelines : 0;
           return (
             <Link
               key={href}
               href={comingSoon ? "#" : href}
-              title={collapsed ? label : undefined}
+              title={collapsed ? (running > 0 ? `${label} — ${running} running` : label) : undefined}
               className={cn(
-                "flex items-center px-3 py-2 rounded-md text-sm font-medium transition-colors",
+                "relative flex items-center px-3 py-2 rounded-md text-sm font-medium transition-colors",
                 collapsed ? "justify-center px-0 gap-0" : "gap-3",
                 active
                   ? "bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-300"
@@ -100,10 +104,23 @@ export function Sidebar() {
               )}
             >
               <Icon className="h-4 w-4 flex-shrink-0" />
+              {/* Collapsed: spinner+count overlay on the icon corner */}
+              {collapsed && running > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full bg-blue-600 text-white text-[10px] font-bold tabular-nums shadow ring-2 ring-white dark:ring-gray-900">
+                  {running}
+                </span>
+              )}
               {!collapsed && <span className="whitespace-nowrap">{label}</span>}
               {!collapsed && comingSoon && (
                 <span className="ml-auto text-xs bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400 px-1.5 py-0.5 rounded">
                   Soon
+                </span>
+              )}
+              {/* Open: spinning loader + count pill on the right */}
+              {!collapsed && running > 0 && (
+                <span className="ml-auto flex items-center gap-1.5 rounded-full bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-300 pl-1.5 pr-2 py-0.5 text-xs font-semibold tabular-nums">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  {running}
                 </span>
               )}
             </Link>

@@ -125,6 +125,42 @@ function formatSessionDate(iso: string) {
   return d.toLocaleDateString("en-IN", { month: "short", day: "numeric", ...IST });
 }
 
+// ── Markdown → plain text (for Copy) ───────────────────────────────────────────
+// The chat answer is stored as markdown with [n] citation markers. The Copy
+// button should yield clean prose: no **, #, `, list/table syntax, and no [n]
+// citation numbers — just what the user reads, paste-ready.
+function markdownToPlainText(md: string): string {
+  let t = md;
+  // citation markers: [2], [12], runs like [1][2] — in a RAG answer [n] is
+  // always a source ref, so strip every one (with any leading space).
+  t = t.replace(/[ \t]*\[\d+\]/g, "");
+  // fenced code blocks → keep inner text
+  t = t.replace(/```[a-zA-Z0-9]*\n?([\s\S]*?)```/g, "$1");
+  // images ![alt](url) → alt ; links [text](url) → text
+  t = t.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+  t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+  // headings: drop leading #'s
+  t = t.replace(/^#{1,6}\s+/gm, "");
+  // blockquote markers
+  t = t.replace(/^\s*>\s?/gm, "");
+  // bold/italic/strikethrough markers
+  t = t.replace(/(\*\*|__)(.*?)\1/g, "$2");
+  t = t.replace(/(\*|_)(.*?)\1/g, "$2");
+  t = t.replace(/~~(.*?)~~/g, "$1");
+  // inline code backticks
+  t = t.replace(/`([^`]*)`/g, "$1");
+  // unordered list markers → bullet
+  t = t.replace(/^\s*[-*+]\s+/gm, "• ");
+  // table separator rows (|---|---|)
+  t = t.replace(/^\s*\|?[\s:|-]+\|?\s*$/gm, "");
+  // table cell pipes → spaced
+  t = t.replace(/^\s*\|(.+)\|\s*$/gm, (_m, row) =>
+    row.split("|").map((c: string) => c.trim()).filter(Boolean).join("  "));
+  // collapse 3+ blank lines
+  t = t.replace(/\n{3,}/g, "\n\n");
+  return t.trim();
+}
+
 // ── Markdown: answer ───────────────────────────────────────────────────────────
 
 function highlightCitations(children: ReactNode): ReactNode {
@@ -730,7 +766,7 @@ function DocumentChat({
   }, [sessionId]);
 
   const copyToClipboard = (text: string, idx: number) => {
-    navigator.clipboard.writeText(text).then(() => {
+    navigator.clipboard.writeText(markdownToPlainText(text)).then(() => {
       setCopiedIdx(idx);
       setTimeout(() => setCopiedIdx(null), 2000);
     });

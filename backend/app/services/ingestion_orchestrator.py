@@ -81,7 +81,11 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                                           "pages_done": 0, "phase": "parsing"}},
             )
         except Exception as _ps_exc:
-            logger.debug("[%s] page pre-scan skipped: %s", document_id, _ps_exc)
+            # warning (not debug): a failed pre-scan means NO live per-page UI
+            # during parsing — usually a missing PyMuPDF (fitz) install. Surface
+            # it so a silent dependency gap doesn't masquerade as "parse is slow".
+            logger.warning("[%s] page pre-scan skipped (live parsing UI will be blank): %s",
+                           document_id, _ps_exc)
 
         # Live per-page progress: the chunked parser calls this after every page
         # chunk so the frontend can show "X of N pages done" with real counts.
