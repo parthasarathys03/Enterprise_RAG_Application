@@ -380,12 +380,12 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
 def _rows_to_image_chunks(rows: list) -> list:
     out = []
     for r in rows:
-        caption = r[2] or ""
+        structured = r[2] or ""
         ocr = r[3] or ""
         out.append(RetrievedChunk(
             chunk_id=r[0], document_id=r[1],
-            text=(caption + ("\n" + ocr if ocr else "")).strip() or "(image)",
-            caption=caption or None, ocr_text=ocr or None,
+            text=(structured + ("\n" + ocr if ocr else "")).strip() or "(image)",
+            caption=None, ocr_text=ocr or None,
             page_number=r[4], image_storage_path=r[5],
             distance=float(r[6]),
             document_filename=r[7], document_type=r[8],
@@ -401,7 +401,7 @@ def _query_image_store(conn, embedding: np.ndarray, document_types, document_id,
     emb = _emb_str(embedding)
     sql = f"""
         SELECT
-            img.id::text, img.document_id::text, img.caption, img.ocr_text,
+            img.id::text, img.document_id::text, img.structured_content, img.ocr_text,
             img.page_number, img.storage_path,
             (img.embedding <=> %s::vector) AS distance,
             dr.original_filename, dr.document_type,

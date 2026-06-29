@@ -120,7 +120,7 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                     document_id, parsed_doc.page_count,
                     len(parsed_doc.text_blocks), len(parsed_doc.tables))
 
-        # ── Stage 1b: IMAGES (extract → caption → upload → embed → store) ──
+        # ── Stage 1b: IMAGES (extract → OCR + VLM extraction → upload → embed → store) ──
         if parsed_doc.images:
             job_repo.update_job(job_id, "images", progress=0)
             t0 = time.monotonic()
@@ -504,37 +504,80 @@ def _build_graph_inputs(parsed_doc, document_id: str, filename: str, doc_type: s
 
 
 def _build_image_records(parsed_doc, document_id: str, bucket: str) -> tuple[list, list]:
-    """Caption + upload each extracted image. Returns (records, embed_texts).
-    Failures for an individual image are skipped (non-fatal)."""
-    from app.services.image_analysis_service import describe_image
+    """OCR + VLM extraction + upload each extracted image. Returns (records, embed_texts).
+
+    For each image:
+    1. Raw OCR via ocr_service.ocr_image()
+    2. VLM analysis via image_analysis_service.analyze_image(png_bytes, raw_ocr)
+    3. Upload PNG to Supabase Storage (skip image on failure)
+    4. Build record dict with new column contract (no caption; structured_content + detected_store)
+
+    Failures for an individual image are skipped (non-fatal).
+    """
+    from app.services.ocr_service import ocr_image
+    from app.services.image_analysis_service import analyze_image
 
     records: list = []
     embed_texts: list = []
     for img in parsed_doc.images:
+        # Step 1: raw OCR
         try:
-            desc = describe_image(img.png_bytes)
+            raw_ocr = ocr_image(img.png_bytes)
         except Exception as exc:
-            logger.warning("[%s] describe_image failed (img %d): %s", document_id, img.image_index, exc)
-            desc = {"caption": "", "ocr_text": "", "metadata": {}}
+            logger.warning("[%s] ocr_image failed (img %d): %s", document_id, img.image_index, exc)
+            raw_ocr = ""
+
+        # Step 2: VLM analysis
+        try:
+            analysis = analyze_image(img.png_bytes, raw_ocr)
+        except Exception as exc:
+            logger.warning("[%s] analyze_image failed (img %d): %s", document_id, img.image_index, exc)
+            analysis = {
+                "structured_content": raw_ocr,
+                "vlm_ocr_text": "",
+                "detected_store": "image_store",
+                "confidence": 0.0,
+                "reason_for_store_selection": "analyze failed",
+                "content_type": "figure",
+            }
+
+        # Step 3: upload PNG
         path = f"images/{document_id}/{img.image_index}.png"
         try:
             upload_file(bucket, path, img.png_bytes, "image/png")
         except Exception as exc:
             logger.warning("[%s] image upload failed (img %d): %s", document_id, img.image_index, exc)
             continue
+
+        # Step 4: build record
         bbox = None
         if img.bbox:
             bbox = {"x1": img.bbox.x1, "y1": img.bbox.y1, "x2": img.bbox.x2, "y2": img.bbox.y2}
-        caption = desc.get("caption", "") or ""
-        ocr = desc.get("ocr_text", "") or ""
+
+        structured_content = analysis["structured_content"]
         records.append({
-            "image_index": img.image_index, "page_number": img.page_number, "bbox": bbox,
-            "storage_path": path, "storage_bucket": bucket, "mime_type": "image/png",
-            "width": img.width, "height": img.height, "caption": caption, "ocr_text": ocr,
-            "image_metadata": {},
-            "content_type": desc.get("content_type", "figure"),
+            "image_index": img.image_index,
+            "page_number": img.page_number,
+            "bbox": bbox,
+            "storage_path": path,
+            "storage_bucket": bucket,
+            "mime_type": "image/png",
+            "width": img.width,
+            "height": img.height,
+            "ocr_text": raw_ocr,
+            "vlm_ocr_text": analysis.get("vlm_ocr_text", ""),
+            "structured_content": structured_content,
+            "content_type": analysis["content_type"],
+            "detected_store": analysis["detected_store"],
+            "image_metadata": {
+                "confidence": analysis["confidence"],
+                "reason_for_store_selection": analysis["reason_for_store_selection"],
+            },
         })
-        embed_texts.append((caption + ("\n" + ocr if ocr else "")).strip() or f"image page {img.page_number}")
+        embed_texts.append(
+            (structured_content or raw_ocr or f"image page {img.page_number}").strip()
+            or f"image page {img.page_number}"
+        )
     return records, embed_texts
 
 
