@@ -390,8 +390,9 @@ class TableStoreHandler(StoreHandler):
         raw_text, markdown_text, json_data, csv_data, row_count, col_count,
         has_numeric_data, has_currency, has_percentages, detected_units,
         fiscal_year, reporting_period, currency, table_category,
-        image_storage_path, table_summary, embedding, table_metadata,
-        from_image_store.
+        context_before (NULL — a crop has no preceding page text), context_after
+        (VLM notes/footnotes), image_storage_path, table_summary, embedding,
+        table_metadata, from_image_store.
         """
         headers = parsed.get("headers") or []
         rows = parsed.get("rows") or []
@@ -431,6 +432,7 @@ class TableStoreHandler(StoreHandler):
                  has_numeric_data, has_currency, has_percentages,
                  detected_units,
                  fiscal_year, reporting_period, currency, table_category,
+                 context_before, context_after,
                  image_storage_path,
                  table_summary,
                  embedding,
@@ -443,6 +445,7 @@ class TableStoreHandler(StoreHandler):
                 %s, %s, %s,
                 %s::text[],
                 %s, %s, %s, %s,
+                %s, %s,
                 %s,
                 %s,
                 %s::vector,
@@ -470,6 +473,8 @@ class TableStoreHandler(StoreHandler):
                 parsed.get("reporting_period"),
                 parsed.get("currency"),
                 parsed.get("table_category"),
+                None,                  # context_before — a crop has no preceding page text
+                parsed.get("notes"),   # context_after — VLM footnotes/caveats (else NULL)
                 ctx.storage_path,
                 table_summary,
                 embedding,
@@ -541,6 +546,8 @@ class ClauseStoreHandler(StoreHandler):
     schema_hint = (
         "Return a JSON object with keys: "
         '"clause_title" (string, short title of this clause), '
+        '"clause_number" (string clause/article number like "12.3.1" or "Article III", or null), '
+        '"clause_subtype" (string, finer-grained category of the clause, or null), '
         '"clause_text" (string, full verbatim text of the clause), '
         '"clause_type" (one of: obligation, prohibition, right, definition, liability, '
         'indemnification, termination, confidentiality, dispute_resolution, force_majeure, '
@@ -561,6 +568,8 @@ class ClauseStoreHandler(StoreHandler):
         if data is not None:
             return {
                 "clause_title": data.get("clause_title") or None,
+                "clause_number": data.get("clause_number") or None,
+                "clause_subtype": data.get("clause_subtype") or None,
                 "clause_text": data.get("clause_text") or (ctx.ocr_text or ""),
                 "clause_type": data.get("clause_type") or "general",
                 "parties": data.get("parties") or [],
@@ -576,6 +585,8 @@ class ClauseStoreHandler(StoreHandler):
         text = (structured_raw or ctx.ocr_text or "").strip()
         return {
             "clause_title": None,
+            "clause_number": None,
+            "clause_subtype": None,
             "clause_text": text,
             "clause_type": "general",
             "parties": [],
@@ -614,8 +625,8 @@ class ClauseStoreHandler(StoreHandler):
             """
             INSERT INTO manthan_rag_working.clause_store
                 (document_id, clause_index,
-                 clause_title, clause_text, clause_word_count,
-                 clause_type, risk_level, risk_rationale,
+                 clause_number, clause_title, clause_text, clause_word_count,
+                 clause_type, clause_subtype, risk_level, risk_rationale,
                  obligor, obligee, parties_mentioned,
                  key_dates, monetary_values,
                  conditions,
@@ -625,8 +636,8 @@ class ClauseStoreHandler(StoreHandler):
                  from_image_store)
             VALUES (
                 %s, %s,
-                %s, %s, %s,
-                %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
                 %s, %s, %s::text[],
                 %s::jsonb, %s::jsonb,
                 %s::text[],
@@ -639,10 +650,12 @@ class ClauseStoreHandler(StoreHandler):
             (
                 ctx.document_id,
                 clause_index,
+                parsed.get("clause_number"),
                 parsed.get("clause_title"),
                 clause_text,
                 len(clause_text.split()),
                 parsed.get("clause_type") or "general",
+                parsed.get("clause_subtype"),
                 parsed.get("risk_level"),
                 parsed.get("risk_rationale"),
                 parsed.get("obligor"),
@@ -880,7 +893,10 @@ class DocumentStoreHandler(StoreHandler):
         '"section_title" (string, section heading or null), '
         '"citation" (object with keys: key, title, authors (array), year (int), doi, url, '
         'journal, confidence (float 0-1)), '
-        '"entities" (array of named-entity strings such as chemicals, genes, organisations).'
+        '"entities" (array of named-entity strings such as chemicals, genes, organisations), '
+        '"contains_hypothesis" (boolean, true if the passage states a hypothesis), '
+        '"contains_finding" (boolean, true if it reports a finding or result), '
+        '"contains_method" (boolean, true if it describes a method or procedure).'
     )
 
     def parse(self, structured_raw: str, ctx: ImageCtx) -> dict:
@@ -901,6 +917,9 @@ class DocumentStoreHandler(StoreHandler):
                 "source_journal": citation.get("journal") or None,
                 "source_confidence": citation.get("confidence") or None,
                 "entities": data.get("entities") or [],
+                "contains_hypothesis": bool(data.get("contains_hypothesis", False)),
+                "contains_finding": bool(data.get("contains_finding", False)),
+                "contains_method": bool(data.get("contains_method", False)),
             }
         # Plain-text fallback
         text = (structured_raw or ctx.ocr_text or "").strip()
@@ -917,6 +936,9 @@ class DocumentStoreHandler(StoreHandler):
             "source_journal": None,
             "source_confidence": None,
             "entities": [],
+            "contains_hypothesis": False,
+            "contains_finding": False,
+            "contains_method": False,
         }
 
     def canonical_text(self, parsed: dict, ctx: ImageCtx) -> str:
@@ -929,8 +951,9 @@ class DocumentStoreHandler(StoreHandler):
         Populates: document_id, chunk_index, chunk_text, chunk_type,
         citation_key, source_title, source_authors, source_year, source_doi,
         source_url, source_journal, source_confidence, page_number,
-        section_title, section_type, entities_mentioned, embedding,
-        chunk_metadata, from_image_store.
+        section_title, section_type, contains_hypothesis, contains_finding,
+        contains_method, entities_mentioned, embedding, chunk_metadata,
+        from_image_store.
 
         Requires migration 007 to be extended with::
 
@@ -952,6 +975,7 @@ class DocumentStoreHandler(StoreHandler):
                  citation_key, source_title, source_authors, source_year,
                  source_doi, source_url, source_journal, source_confidence,
                  page_number, section_title, section_type,
+                 contains_hypothesis, contains_finding, contains_method,
                  entities_mentioned,
                  embedding,
                  chunk_metadata,
@@ -961,6 +985,7 @@ class DocumentStoreHandler(StoreHandler):
                 %s, %s,
                 %s, %s, %s::text[], %s,
                 %s, %s, %s, %s,
+                %s, %s, %s,
                 %s, %s, %s,
                 %s::text[],
                 %s::vector,
@@ -984,6 +1009,9 @@ class DocumentStoreHandler(StoreHandler):
                 ctx.page_number,
                 parsed.get("section_title"),
                 parsed.get("chunk_type") or "body",  # section_type mirrors chunk_type
+                parsed.get("contains_hypothesis", False),
+                parsed.get("contains_finding", False),
+                parsed.get("contains_method", False),
                 entities,
                 embedding,
                 json.dumps(metadata),
