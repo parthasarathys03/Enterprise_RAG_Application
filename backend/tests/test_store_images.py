@@ -48,7 +48,7 @@ def test_image_rows_shapes_and_serialization():
     assert '"confidence"' in row[12]  # image_metadata JSON (index 12)
     assert row[13] == "table"         # content_type (index 13)
     assert row[14] == "table_store"   # detected_store (index 14)
-    assert row[15] == "image_store"   # stored_in (index 15)
+    assert row[15] is None            # stored_in — NULL until a destination row is created
 
 
 def test_image_rows_no_caption_key():

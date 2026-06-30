@@ -316,7 +316,7 @@ def _image_rows(document_id: str, records: list[dict]) -> list[tuple]:
             json.dumps(rec.get("image_metadata", {})),      # image_metadata (::jsonb)
             rec.get("content_type", "figure"),              # content_type
             rec.get("detected_store", "image_store"),       # detected_store (plain TEXT)
-            "image_store",                                  # stored_in (updated later by routing)
+            None,                                           # stored_in (NULL until a destination row is created)
         ))
     return rows
 
@@ -423,8 +423,9 @@ def store_image_derived_chunks(document_id: str) -> None:
     Per-image atomicity: the cross-store INSERT, the validate() call, and the stored_in
     UPDATE all share a single get_db() context so they commit together or roll back
     together.  One image's failure is caught, logged, and the loop continues so the rest
-    of the batch is unaffected.  stored_in therefore always reflects reality: on success
-    it is updated to detected_store; on any failure it remains 'image_store' (honest).
+    of the batch is unaffected.  stored_in therefore always reflects reality: it starts
+    NULL at extraction and is set to detected_store ONLY after the destination row is
+    inserted + validated; on skip/failure it stays NULL (no destination row exists).
     """
     from app.services.store_router import ImageCtx, get_handler  # local import — avoids circular deps
 
@@ -538,7 +539,7 @@ def store_image_derived_chunks(document_id: str) -> None:
             logger.debug("image %s stored in %s", img_idx, detected_store)
             succeeded += 1
         except Exception as exc:
-            # stored_in remains 'image_store' (the get_db() context rolled back the
+            # stored_in stays NULL (the get_db() context rolled back the
             # partially-executed INSERT + validate + UPDATE). Log and continue.
             logger.error(
                 "image %s (doc %s) cross-store write to %s failed — stored_in unchanged: %s",
