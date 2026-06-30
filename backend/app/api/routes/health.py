@@ -72,4 +72,7 @@ def health_check():
         gemma_endpoint=gemma_status,
         neo4j=neo4j_status,
         timestamp=datetime.now(timezone.utc),
+        embedding_model=settings.BGE_MODEL_NAME.split("/")[-1],
+        reranker_name=settings.RERANKER_NAME.split("/")[-1],
+        gemma_model=settings.GEMMA4_MODEL_NAME,
     )

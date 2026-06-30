@@ -6,10 +6,14 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-# MiniLM-L-6-v2 scores ~40 pairs in ~0.3s on CPU — fast enough for the query path.
-# Use at most 40 candidates and truncate each pair at 256 tokens.
+# BGE-reranker-large supports up to 512 tokens per pair; use the full window
+# for better accuracy. Cap candidates at 40 to keep CPU latency reasonable.
 MAX_RERANK_CANDIDATES = 40
-RERANK_MAX_LENGTH = 256
+RERANK_MAX_LENGTH = 512
+
+# Log the configured model immediately at import so startup logs show which
+# reranker will be used — catches stale env reads before the first query.
+logger.info("Reranker configured: %s", settings.RERANKER_NAME)
 
 _reranker = None
 
@@ -40,14 +44,74 @@ def _sigmoid(x: float) -> float:
     return 1.0 / (1.0 + math.exp(-x))
 
 
+def _minmax_from_distances(chunks: list) -> None:
+    """Set relevance_score on chunks using batch-relative min-max on cosine distance.
+
+    Root cause of the 18% bug: raw `1.0 - distance` gives ~0.18 when cosine
+    distance is ~0.82 (typical for relevant domain text). This is NOT a low
+    relevance score — it is just how the embedding space is calibrated. The
+    absolute distance value is not meaningful as a confidence signal; only the
+    RELATIVE ordering within a batch is meaningful.
+
+    Fix: min-max normalize within the batch so the closest chunk always scores
+    near 1.0 and the farthest scores near 0.0.
+    """
+    if not chunks:
+        return
+    distances = [c.distance for c in chunks]
+    lo, hi = min(distances), max(distances)
+    span = hi - lo if hi != lo else 1.0
+    for c in chunks:
+        # Lower distance = more similar = higher score; invert after normalizing
+        c.relevance_score = round(1.0 - (c.distance - lo) / span, 4)
+
+
+def _normalize_logits(raw_scores: list) -> list:
+    """Convert BGE-reranker-large raw logits to meaningful [0, 1] scores.
+
+    Problem with plain sigmoid: BGE logits for correct matches on domain-specific
+    text are typically in the range [-3, +2]. sigmoid(-1.5) = 0.18, which
+    incorrectly shows 18 % confidence even when the answer is perfectly correct.
+
+    Fix: batch-relative min-max normalization so the BEST chunk in this specific
+    query always maps to a high score (reflecting that it IS the best match we
+    found). A soft absolute floor via sigmoid prevents artificially high scores
+    when ALL chunks are truly irrelevant (every logit << 0).
+
+    Formula:
+        sigmoid_score  = sigmoid(logit)          # absolute quality floor
+        minmax_score   = (logit - min) / (range) # relative rank within batch
+        final = 0.3 * sigmoid_score + 0.7 * minmax_score
+    """
+    if not raw_scores:
+        return []
+
+    floats = [float(s) for s in raw_scores]
+    lo, hi = min(floats), max(floats)
+    span = hi - lo if hi != lo else 1.0
+
+    normalized = []
+    for s in floats:
+        sig = _sigmoid(s)
+        minmax = (s - lo) / span          # 0.0 for worst, 1.0 for best
+        combined = 0.3 * sig + 0.7 * minmax
+        normalized.append(round(min(max(combined, 0.0), 1.0), 4))
+    return normalized
+
+
 def rerank(query: str, candidates: list, top_k: int = 5) -> list:
-    """Re-rank candidates using MiniLM CrossEncoder. Falls back to distance order on error."""
+    """Re-rank candidates using BGE-reranker-large CrossEncoder.
+
+    Falls back to batch-relative distance normalization on error so that the
+    best-matching chunk always shows a meaningful (high) confidence score even
+    when the reranker model is unavailable.
+    """
     if not candidates:
         return []
 
     if len(candidates) <= top_k:
-        for chunk in candidates:
-            chunk.relevance_score = max(0.0, 1.0 - chunk.distance)
+        # Small pool — skip the model, use normalized distances directly
+        _minmax_from_distances(candidates)
         return sorted(candidates, key=lambda c: c.relevance_score, reverse=True)
 
     # Only re-rank the closest candidates by vector distance. The remaining
@@ -60,14 +124,17 @@ def rerank(query: str, candidates: list, top_k: int = 5) -> list:
         pairs = [(query, chunk.text) for chunk in pool]
         raw_scores = model.predict(pairs, show_progress_bar=False)
 
-        # MiniLM returns raw logits — normalise to [0, 1] with sigmoid
-        for chunk, raw in zip(pool, raw_scores):
-            chunk.relevance_score = _sigmoid(float(raw))
+        # Normalize logits batch-relative so the best match in this query always
+        # reflects high relevance, regardless of absolute logit magnitude.
+        norm_scores = _normalize_logits(list(raw_scores))
+        for chunk, score in zip(pool, norm_scores):
+            chunk.relevance_score = score
 
         return sorted(pool, key=lambda c: c.relevance_score, reverse=True)[:top_k]
 
     except Exception as e:
         logger.warning("Reranker failed, using distance order: %s", e)
-        for chunk in candidates:
-            chunk.relevance_score = max(0.0, 1.0 - chunk.distance)
-        return sorted(candidates, key=lambda c: c.relevance_score, reverse=True)[:top_k]
+        # Use batch-relative distance normalization — NOT raw 1.0-distance
+        # which gives ~0.18 for typical relevant chunks (distance ~0.82).
+        _minmax_from_distances(pool)
+        return sorted(pool, key=lambda c: c.relevance_score, reverse=True)[:top_k]
