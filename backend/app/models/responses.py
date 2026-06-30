@@ -163,3 +163,6 @@ class HealthResponse(BaseModel):
     gemma_endpoint: str
     neo4j: str = "disabled"
     timestamp: datetime
+    embedding_model: str = ""
+    reranker_name: str = ""
+    gemma_model: str = ""
