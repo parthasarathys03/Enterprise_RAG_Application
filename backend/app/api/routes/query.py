@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.services import retriever_service, reranker_service, synthesis_service
+from app.services.synthesis_service import retrieval_confidence as _retrieval_confidence
 from app.services.supabase_storage import create_signed_url
 
 logger = logging.getLogger(__name__)
@@ -284,6 +285,9 @@ async def query_documents_stream(req: QueryRequest):
         # Python async generators forbid `yield` inside `finally` (SyntaxError).
         # Use a flag instead so the done event is always sent after try/except.
         synthesis_ok = True
+        # Announce synthesis start so the frontend can display model metadata
+        # before the first token arrives.
+        yield f"data: {_json.dumps({'type': 'synthesis_start', 'model': settings.GEMMA4_MODEL_NAME, 'max_tokens': settings.GEMMA4_MAX_TOKENS, 'chunks_used': len(final_chunks), 'stores_searched': stores_searched})}\n\n"
         try:
             async for token in synthesis_service.synthesize_stream(req.query, final_chunks):
                 yield f"data: {_json.dumps({'type': 'token', 'text': token})}\n\n"
@@ -293,10 +297,7 @@ async def query_documents_stream(req: QueryRequest):
             yield f"data: {_json.dumps({'type': 'token', 'text': 'Answer synthesis failed. Please review the citations below.'})}\n\n"
 
         # Always send the done event — whether synthesis succeeded or not.
-        confidence = (
-            min(round(sum(c.relevance_score for c in final_chunks) / len(final_chunks), 2), 1.0)
-            if final_chunks else 0.0
-        )
+        confidence = _retrieval_confidence(final_chunks)
         done_payload = {
             "type": "done",
             "citations": [c.model_dump() for c in citations],
