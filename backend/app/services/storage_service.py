@@ -409,6 +409,12 @@ def store_image_derived_chunks(document_id: str) -> None:
 
     Must run AFTER store_chunks() so the regular-chunk clear does not wipe the
     rows this function inserts.
+
+    Per-image atomicity: the cross-store INSERT and the stored_in UPDATE share a
+    single DB connection/transaction so they commit together or roll back together.
+    One image's failure is caught, logged, and the loop continues so the rest of the
+    batch is unaffected. stored_in therefore always reflects reality: on success it is
+    updated to detected_store; on any failure it remains 'image_store' (honest).
     """
     with get_db() as conn:
         with conn.cursor() as cur:
@@ -426,6 +432,10 @@ def store_image_derived_chunks(document_id: str) -> None:
     if not rows:
         return
 
+    succeeded = 0
+    skipped = 0
+    failed = 0
+
     for img_id, img_idx, page_num, bbox_raw, ocr_text, structured_content, embedding, detected_store in rows:
         # psycopg2 returns JSONB columns as Python dicts; serialise back for insert helpers
         bbox_json = json.dumps(bbox_raw) if isinstance(bbox_raw, dict) else bbox_raw
@@ -435,27 +445,48 @@ def store_image_derived_chunks(document_id: str) -> None:
                 "image %s (doc %s) has detected_store=%s but no content — skipping cross-store",
                 img_idx, document_id, detected_store,
             )
+            skipped += 1
             continue
 
         emb_list = _normalise_vector(embedding)
         if emb_list is None:
             logger.debug("image %s (doc %s) has no embedding — skipping cross-store", img_idx, document_id)
+            skipped += 1
             continue
 
-        if detected_store == "table_store":
-            _store_image_as_table(document_id, img_idx, page_num, bbox_json, structured_content, ocr_text, emb_list)
-            _update_image_stored_in(img_id, "table_store")
-            logger.debug("image %s stored in table_store", img_idx)
-        elif detected_store == "vector_store":
-            _store_image_as_text_chunk(document_id, img_idx, page_num, bbox_json, content_text, emb_list)
-            _update_image_stored_in(img_id, "vector_store")
-            logger.debug("image %s stored in vector_store", img_idx)
-        elif detected_store == "clause_store":
-            _store_image_as_clause(document_id, img_idx, page_num, bbox_json, content_text, emb_list)
-            _update_image_stored_in(img_id, "clause_store")
-            logger.debug("image %s stored in clause_store", img_idx)
+        # Both the cross-store INSERT and the stored_in UPDATE run inside a single
+        # get_db() context so they share one connection and commit atomically.
+        # A failed INSERT rolls back the whole mini-transaction: stored_in is NOT
+        # updated, so it stays 'image_store' (honest). Any exception is caught so
+        # one bad image never aborts the remaining images in the batch.
+        try:
+            with get_db() as conn:
+                if detected_store == "table_store":
+                    _store_image_as_table_conn(conn, document_id, img_idx, page_num, bbox_json,
+                                               structured_content, ocr_text, emb_list)
+                elif detected_store == "vector_store":
+                    _store_image_as_text_chunk_conn(conn, document_id, img_idx, page_num, bbox_json,
+                                                    content_text, emb_list)
+                elif detected_store == "clause_store":
+                    _store_image_as_clause_conn(conn, document_id, img_idx, page_num, bbox_json,
+                                                content_text, emb_list)
+                # Update stored_in on the same connection so both writes commit together
+                _update_image_stored_in_conn(conn, img_id, detected_store)
+            logger.debug("image %s stored in %s", img_idx, detected_store)
+            succeeded += 1
+        except Exception as exc:
+            # stored_in remains 'image_store' (the get_db() context rolled back the
+            # partially-executed INSERT + UPDATE). Log and continue with next image.
+            logger.error(
+                "image %s (doc %s) cross-store write to %s failed — stored_in unchanged: %s",
+                img_idx, document_id, detected_store, exc,
+            )
+            failed += 1
 
-    logger.info("store_image_derived_chunks: processed %d images for document %s", len(rows), document_id)
+    logger.info(
+        "store_image_derived_chunks: doc %s — %d succeeded, %d skipped, %d failed",
+        document_id, succeeded, skipped, failed,
+    )
 
 
 def store_table_crop_images(document_id: str, records: list[dict], embeddings) -> None:
@@ -529,7 +560,9 @@ def _ensure_table_crop_ocr_in_table_store(
 ) -> None:
     """Insert table crop OCR into table_store only if that (document_id, table_index)
     row doesn't already exist — avoids duplicates for financial docs where
-    _store_tables() already wrote the row."""
+    _store_tables() already wrote the row.
+
+    Sets from_image_store=TRUE because this row originates from an image crop."""
     raw = (rec.get("ocr_text") or "").strip()
     if not raw:
         return
@@ -548,10 +581,10 @@ def _ensure_table_crop_ocr_in_table_store(
                     (document_id, table_index, table_title, page_number, bbox,
                      raw_text, markdown_text, json_data, csv_data,
                      row_count, col_count, has_numeric_data, has_currency,
-                     has_percentages, embedding, table_metadata)
+                     has_percentages, embedding, table_metadata, from_image_store)
                 SELECT %s, %s, %s, %s, %s::jsonb,
                        %s, %s, %s::jsonb, %s,
-                       0, 0, %s, %s, %s, %s::vector, %s::jsonb
+                       0, 0, %s, %s, %s, %s::vector, %s::jsonb, TRUE
                 WHERE NOT EXISTS (
                     SELECT 1 FROM manthan_rag_working.table_store
                     WHERE document_id = %s AND table_index = %s
@@ -579,7 +612,8 @@ _IMAGE_TABLE_INDEX_OFFSET = 50_000
 _IMAGE_CHUNK_INDEX_OFFSET = 50_000
 
 
-def _store_image_as_table(
+def _store_image_as_table_conn(
+    conn,
     document_id: str,
     img_idx: int,
     page_num: int | None,
@@ -588,7 +622,11 @@ def _store_image_as_table(
     ocr_text: str | None,
     embedding: list,
 ) -> None:
-    """Insert an image-derived table row into table_store."""
+    """Insert an image-derived table row into table_store using the supplied connection.
+
+    Sets from_image_store=TRUE to mark this row as originating from an image.
+    Callers must own the connection's transaction (i.e. commit/rollback externally).
+    """
     raw = ocr_text or ""
     title = caption or f"Image table (page {page_num})"
     json_data = json.dumps({"headers": [], "rows": []})
@@ -598,41 +636,105 @@ def _store_image_as_table(
     has_pct = "%" in raw
     has_numeric = any(_is_numeric(tok) for tok in raw.split() if tok)
 
+    psycopg2.extras.execute_values(
+        conn.cursor(),
+        """
+        INSERT INTO manthan_rag_working.table_store
+            (document_id, table_index, table_title, page_number, bbox,
+             raw_text, markdown_text, json_data, csv_data,
+             row_count, col_count, has_numeric_data, has_currency,
+             has_percentages, embedding, table_metadata, from_image_store)
+        VALUES %s
+        ON CONFLICT DO NOTHING
+        """,
+        [(
+            document_id,
+            _IMAGE_TABLE_INDEX_OFFSET + img_idx,
+            title,
+            page_num,
+            bbox_json,
+            raw,
+            raw,
+            json_data,
+            csv_data,
+            0,
+            0,
+            has_numeric,
+            has_currency,
+            has_pct,
+            embedding,
+            json.dumps({"source": "image", "image_index": img_idx}),
+            True,
+        )],
+        template=(
+            "(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s,"
+            " %s, %s, %s, %s, %s, %s::vector, %s::jsonb, %s)"
+        ),
+    )
+
+
+def _store_image_as_table(
+    document_id: str,
+    img_idx: int,
+    page_num: int | None,
+    bbox_json: str | None,
+    caption: str | None,
+    ocr_text: str | None,
+    embedding: list,
+) -> None:
+    """Insert an image-derived table row into table_store (opens its own connection).
+
+    Thin wrapper around _store_image_as_table_conn for callers that do not hold
+    an existing connection. Sets from_image_store=TRUE.
+    """
     with get_db() as conn:
-        psycopg2.extras.execute_values(
-            conn.cursor(),
-            """
-            INSERT INTO manthan_rag_working.table_store
-                (document_id, table_index, table_title, page_number, bbox,
-                 raw_text, markdown_text, json_data, csv_data,
-                 row_count, col_count, has_numeric_data, has_currency,
-                 has_percentages, embedding, table_metadata)
-            VALUES %s
-            ON CONFLICT DO NOTHING
-            """,
-            [(
-                document_id,
-                _IMAGE_TABLE_INDEX_OFFSET + img_idx,
-                title,
-                page_num,
-                bbox_json,
-                raw,
-                raw,
-                json_data,
-                csv_data,
-                0,
-                0,
-                has_numeric,
-                has_currency,
-                has_pct,
-                embedding,
-                json.dumps({"source": "image", "image_index": img_idx}),
-            )],
-            template=(
-                "(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s,"
-                " %s, %s, %s, %s, %s, %s::vector, %s::jsonb)"
-            ),
-        )
+        _store_image_as_table_conn(conn, document_id, img_idx, page_num, bbox_json,
+                                   caption, ocr_text, embedding)
+
+
+def _store_image_as_clause_conn(
+    conn,
+    document_id: str,
+    img_idx: int,
+    page_num: int | None,
+    bbox_json: str | None,
+    content_text: str,
+    embedding: list,
+) -> None:
+    """Insert an image-derived clause row into clause_store using the supplied connection.
+
+    Sets from_image_store=TRUE to mark this row as originating from an image.
+    Callers must own the connection's transaction (i.e. commit/rollback externally).
+    """
+    psycopg2.extras.execute_values(
+        conn.cursor(),
+        """
+        INSERT INTO manthan_rag_working.clause_store
+            (document_id, clause_index, clause_text, clause_word_count,
+             clause_type, page_number, page_numbers, section_path,
+             embedding, clause_metadata, from_image_store)
+        VALUES %s
+        ON CONFLICT DO NOTHING
+        """,
+        [(
+            document_id,
+            _IMAGE_CHUNK_INDEX_OFFSET + img_idx,
+            content_text,
+            len(content_text.split()),
+            "general",
+            page_num,
+            [page_num] if page_num else [],
+            [],
+            embedding,
+            json.dumps({"source": "image", "image_index": img_idx}),
+            True,
+        )],
+        template=(
+            "(%s, %s, %s, %s,"
+            " %s, %s, %s::int[], %s::text[],"
+            " %s::vector, %s::jsonb, %s)"
+        ),
+    )
 
 
 def _store_image_as_clause(
@@ -643,36 +745,62 @@ def _store_image_as_clause(
     content_text: str,
     embedding: list,
 ) -> None:
-    """Insert an image-derived clause row into clause_store."""
+    """Insert an image-derived clause row into clause_store (opens its own connection).
+
+    Thin wrapper around _store_image_as_clause_conn for callers that do not hold
+    an existing connection. Sets from_image_store=TRUE.
+    """
     with get_db() as conn:
-        psycopg2.extras.execute_values(
-            conn.cursor(),
-            """
-            INSERT INTO manthan_rag_working.clause_store
-                (document_id, clause_index, clause_text, clause_word_count,
-                 clause_type, page_number, page_numbers, section_path,
-                 embedding, clause_metadata)
-            VALUES %s
-            ON CONFLICT DO NOTHING
-            """,
-            [(
-                document_id,
-                _IMAGE_CHUNK_INDEX_OFFSET + img_idx,
-                content_text,
-                len(content_text.split()),
-                "general",
-                page_num,
-                [page_num] if page_num else [],
-                [],
-                embedding,
-                json.dumps({"source": "image", "image_index": img_idx}),
-            )],
-            template=(
-                "(%s, %s, %s, %s,"
-                " %s, %s, %s::int[], %s::text[],"
-                " %s::vector, %s::jsonb)"
-            ),
-        )
+        _store_image_as_clause_conn(conn, document_id, img_idx, page_num, bbox_json,
+                                    content_text, embedding)
+
+
+def _store_image_as_text_chunk_conn(
+    conn,
+    document_id: str,
+    img_idx: int,
+    page_num: int | None,
+    bbox_json: str | None,
+    text: str,
+    embedding: list,
+) -> None:
+    """Insert an image-derived text chunk into vector_store using the supplied connection.
+
+    Sets from_image_store=TRUE to mark this row as originating from an image.
+    Callers must own the connection's transaction (i.e. commit/rollback externally).
+    """
+    psycopg2.extras.execute_values(
+        conn.cursor(),
+        """
+        INSERT INTO manthan_rag_working.vector_store
+            (document_id, chunk_index, chunk_text, chunk_word_count, chunk_char_count,
+             page_number, page_numbers, bbox, section_title, section_level,
+             semantic_type, keywords, embedding, chunk_metadata, from_image_store)
+        VALUES %s
+        ON CONFLICT DO NOTHING
+        """,
+        [(
+            document_id,
+            _IMAGE_CHUNK_INDEX_OFFSET + img_idx,
+            text,
+            len(text.split()),
+            len(text),
+            page_num,
+            [page_num] if page_num else [],
+            bbox_json,
+            None,
+            None,
+            "image_text",
+            [],
+            embedding,
+            json.dumps({"source": "image", "image_index": img_idx}),
+            True,
+        )],
+        template=(
+            "(%s, %s, %s, %s, %s, %s, %s::int[], %s::jsonb, %s, %s,"
+            " %s, %s::text[], %s::vector, %s::jsonb, %s)"
+        ),
+    )
 
 
 def _store_image_as_text_chunk(
@@ -683,48 +811,37 @@ def _store_image_as_text_chunk(
     text: str,
     embedding: list,
 ) -> None:
-    """Insert an image-derived text chunk into vector_store."""
+    """Insert an image-derived text chunk into vector_store (opens its own connection).
+
+    Thin wrapper around _store_image_as_text_chunk_conn for callers that do not hold
+    an existing connection. Sets from_image_store=TRUE.
+    """
     with get_db() as conn:
-        psycopg2.extras.execute_values(
-            conn.cursor(),
-            """
-            INSERT INTO manthan_rag_working.vector_store
-                (document_id, chunk_index, chunk_text, chunk_word_count, chunk_char_count,
-                 page_number, page_numbers, bbox, section_title, section_level,
-                 semantic_type, keywords, embedding, chunk_metadata)
-            VALUES %s
-            ON CONFLICT DO NOTHING
-            """,
-            [(
-                document_id,
-                _IMAGE_CHUNK_INDEX_OFFSET + img_idx,
-                text,
-                len(text.split()),
-                len(text),
-                page_num,
-                [page_num] if page_num else [],
-                bbox_json,
-                None,
-                None,
-                "image_text",
-                [],
-                embedding,
-                json.dumps({"source": "image", "image_index": img_idx}),
-            )],
-            template=(
-                "(%s, %s, %s, %s, %s, %s, %s::int[], %s::jsonb, %s, %s,"
-                " %s, %s::text[], %s::vector, %s::jsonb)"
-            ),
+        _store_image_as_text_chunk_conn(conn, document_id, img_idx, page_num, bbox_json,
+                                        text, embedding)
+
+
+def _update_image_stored_in_conn(conn, image_id: str, stored_in: str) -> None:
+    """Update image_store.stored_in using the supplied connection.
+
+    Must be called on the same connection as the cross-store INSERT so that
+    both writes commit (or roll back) atomically.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE manthan_rag_working.image_store SET stored_in = %s WHERE id = %s",
+            (stored_in, image_id),
         )
 
 
 def _update_image_stored_in(image_id: str, stored_in: str) -> None:
+    """Update image_store.stored_in (opens its own connection).
+
+    Thin wrapper around _update_image_stored_in_conn for callers that do not
+    already hold an open connection (e.g. standalone correction scripts).
+    """
     with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE manthan_rag_working.image_store SET stored_in = %s WHERE id = %s",
-                (stored_in, image_id),
-            )
+        _update_image_stored_in_conn(conn, image_id, stored_in)
 
 
 def _normalise_vector(value) -> list | None:

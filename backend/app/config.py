@@ -61,8 +61,22 @@ class Settings(BaseSettings):
 
     # ── Chunking ──────────────────────────────────────────────
     CHUNK_SIZE_TOKENS: int = 512
-    CHUNK_OVERLAP_TOKENS: int = 64
+    CHUNK_OVERLAP_TOKENS: int = 64       # retained; used only on the legacy fixed-size path
     MIN_CHUNK_SIZE_TOKENS: int = 50
+
+    # ── Semantic chunking (LlamaIndex-style breakpoint detection) ─────────────
+    # Master toggle — False restores the old fixed-size sentence-overlap path.
+    # Defaults MUST be present so a missing .env key never kills worker boot.
+    CHUNK_USE_SEMANTIC: bool = True
+    # Cosine-distance percentile above which a sentence boundary becomes a chunk
+    # break.  95 = cut only the top 5 % most dissimilar consecutive sentences.
+    CHUNK_SEMANTIC_BREAKPOINT_PERCENTILE: int = 95
+    # Hard ceiling on chunk size (tokens).  Chunks that exceed this are
+    # force-split at the next-best interior breakpoint.
+    CHUNK_MAX_TOKENS: int = 1024
+    # How many chunks to send to Gemma per enrichment call.  Larger batches
+    # reduce API round-trips; smaller batches lower per-call latency variance.
+    CHUNK_ENRICH_BATCH_SIZE: int = 8
 
     # ── Docling parsing ───────────────────────────────────────
     # OCR is the dominant parsing cost (~180s for a 5-page image/table-heavy
