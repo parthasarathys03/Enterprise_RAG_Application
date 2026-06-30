@@ -8,12 +8,14 @@ stores), and stored_in is nullable (NULL until a destination row is created).
 import pytest
 from app.db.connection import get_db
 
-# Required columns in the pure-repository schema (no embedding).
+# Required columns in the pure-repository schema (no embedding) + prefilter
+# tracking columns (migration 010).
 REQUIRED = {
     "id", "document_id", "image_index", "page_number", "bbox",
     "storage_path", "storage_bucket", "mime_type", "width", "height",
     "ocr_text", "vlm_ocr_text", "structured_content", "detected_store",
     "image_metadata", "content_type", "stored_in", "created_at",
+    "processing_status", "skip_reason", "filter_stage", "image_type",
 }
 
 # caption (schema rework), embedding + from_image_store (migration 008) removed.

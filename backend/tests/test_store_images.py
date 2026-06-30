@@ -32,7 +32,7 @@ def test_image_rows_shapes_and_serialization():
     assert len(rows) == 1
     row = rows[0]
 
-    assert len(row) == 16              # NO embedding column
+    assert len(row) == 20              # NO embedding; +4 prefilter tracking cols
     assert row[0] == "doc1"           # document_id
     assert row[1] == 0                 # image_index
     assert row[2] == 3                 # page_number
@@ -49,6 +49,11 @@ def test_image_rows_shapes_and_serialization():
     assert row[13] == "table"         # content_type (index 13)
     assert row[14] == "table_store"   # detected_store (index 14)
     assert row[15] is None            # stored_in — NULL until a destination row is created
+    # ── prefilter tracking columns (default when record omits them) ──
+    assert row[16] == "VLM_PROCESSED"  # processing_status (default)
+    assert row[17] is None            # skip_reason
+    assert row[18] is None            # filter_stage
+    assert row[19] is None            # image_type
 
 
 def test_image_rows_no_caption_key():
@@ -68,7 +73,7 @@ def test_image_rows_no_caption_key():
     rows = _image_rows("doc2", records)
     assert len(rows) == 1
     row = rows[0]
-    assert len(row) == 16
+    assert len(row) == 20
     assert row[14] == "vector_store"          # detected_store
     assert row[11] == "Policy text about data governance"  # structured_content
 

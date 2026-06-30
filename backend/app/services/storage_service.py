@@ -317,6 +317,10 @@ def _image_rows(document_id: str, records: list[dict]) -> list[tuple]:
             rec.get("content_type", "figure"),              # content_type
             rec.get("detected_store", "image_store"),       # detected_store (plain TEXT)
             None,                                           # stored_in (NULL until a destination row is created)
+            rec.get("processing_status", "VLM_PROCESSED"),  # processing_status
+            rec.get("skip_reason"),                         # skip_reason
+            rec.get("filter_stage"),                        # filter_stage
+            rec.get("image_type"),                          # image_type
         ))
     return rows
 
@@ -607,6 +611,10 @@ def store_table_crop_images(document_id: str, records: list[dict], embeddings) -
             "table",                                                               # content_type
             "table_store",                                                         # detected_store
             None,                                                                  # stored_in (NULL — crop is a visual mirror, not routed)
+            "OCR_ONLY",                                                            # processing_status (crop has OCR, no VLM)
+            None,                                                                  # skip_reason
+            "table_crop",                                                          # filter_stage
+            "table",                                                               # image_type
         ))
 
     from app.db.repositories.image_store import insert_images

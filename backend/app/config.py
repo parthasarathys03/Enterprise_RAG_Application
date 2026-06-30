@@ -87,6 +87,30 @@ class Settings(BaseSettings):
     DOCLING_DO_TABLE_STRUCTURE: bool = True
     DOCLING_IMAGES_SCALE: float = 2.0
 
+    # ── Image pre-filter (before the VLM) ─────────────────────
+    # A cheap PIL/numpy pipeline decides SKIP / OCR_ONLY / VLM_PROCESSED so the
+    # expensive VLM (and OCR) is not run on junk (logos, icons, blanks,
+    # separators, duplicates). Fail-open: any error defaults to VLM_PROCESSED so
+    # an informative image is never dropped by a filter bug. Tunable thresholds:
+    PREFILTER_ENABLED: bool = True
+    PREFILTER_MIN_DIM: int = 24            # px; smaller on either side -> tiny -> skip
+    PREFILTER_MIN_AREA: int = 1600         # px^2 (40x40); below -> tiny -> skip
+    PREFILTER_BLANK_STD: float = 6.0       # grayscale std below -> blank -> skip
+    PREFILTER_SEPARATOR_ASPECT: float = 12.0   # max/min dim above + thin -> separator
+    PREFILTER_SEPARATOR_THIN_DIM: int = 40     # px; short side of a wide separator bar
+                                               # (> MIN_DIM so it isn't pre-empted by 'tiny')
+    PREFILTER_DUP_HAMMING: int = 5         # aHash hamming distance <= this -> duplicate
+    # Decorative icon/logo = SMALL + (almost) no text. Real charts/tables are far
+    # larger (tens of thousands to millions of px^2) and carry axis/cell text, so
+    # area+OCR separate them cleanly. Colour count is NOT used: real rasterised
+    # icons are antialiased/gradient-filled and can have MANY colours.
+    PREFILTER_ICON_MAX_AREA: int = 10000   # px^2 (~100x100); above this -> not a decorative icon
+    PREFILTER_ICON_MAX_OCR_CHARS: int = 6  # decorative icon carries ~no text
+    PREFILTER_LOWINFO_MAX_OCR_CHARS: int = 8   # low-info skip: almost no text ...
+    PREFILTER_LOWINFO_MAX_EDGE: float = 0.02   # ... and almost no structure ...
+    PREFILTER_LOWINFO_MAX_COLORS: int = 16     # ... and few colors
+    PREFILTER_TEXT_MIN_OCR_CHARS: int = 12     # OCR_ONLY: real text, no visual structure
+
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def parse_cors(cls, v):

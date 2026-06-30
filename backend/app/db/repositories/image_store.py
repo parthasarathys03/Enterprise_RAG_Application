@@ -11,10 +11,12 @@ _INSERT_SQL = """
     INSERT INTO manthan_rag_working.image_store
         (document_id, image_index, page_number, bbox, storage_path, storage_bucket,
          mime_type, width, height, ocr_text, vlm_ocr_text, structured_content,
-         image_metadata, content_type, detected_store, stored_in)
+         image_metadata, content_type, detected_store, stored_in,
+         processing_status, skip_reason, filter_stage, image_type)
     VALUES %s
 """
-_TEMPLATE = "(%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s)"
+_TEMPLATE = ("(%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s,"
+             " %s, %s, %s, %s)")
 
 
 def insert_images(rows: list[tuple]) -> int:
