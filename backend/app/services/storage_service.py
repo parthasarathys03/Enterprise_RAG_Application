@@ -439,8 +439,9 @@ def store_image_derived_chunks(document_id: str) -> None:
                    FROM manthan_rag_working.image_store
                    WHERE document_id = %s
                      AND detected_store <> 'image_store'
+                     AND image_index < %s
                    ORDER BY image_index""",
-                (document_id,),
+                (document_id, _TABLE_CROP_IMAGE_STORE_OFFSET),
             )
             rows = cur.fetchall()
 
@@ -559,16 +560,17 @@ def store_table_crop_images(document_id: str, records: list[dict], embeddings) -
     Each record dict must contain: table_index, page_number, bbox (dict|None),
     storage_path, storage_bucket, caption (str|None), ocr_text (str|None).
 
-    Two writes happen per record:
-    1. image_store  — always; content_type='table', stored_in='table_store'.
-                      No embedding (image_store is a pure repository).
-    2. table_store  — only when the row doesn't already exist (financial docs
-                      have it from _store_tables(); every other doc type needs it
-                      written here so stored_in='table_store' is accurate). The
-                      embedding lives HERE (the searchable destination store).
+    A table crop is a VISUAL MIRROR of a table that the normal table pipeline
+    (_store_tables) already extracted into table_store. It is NOT routed through
+    the VLM/store_router flow, so:
+      - its image_store row carries stored_in = NULL (stored_in is reserved for the
+        routing flow; the table's searchable data lives in table_store independently).
+      - its image_store row has no embedding (image_store is a pure repository).
 
-    `embeddings` is positional with `records` and is used only for the table_store
-    write — the image_store row carries no embedding.
+    For doc types where _store_tables did NOT already write the table row (non-
+    financial), _ensure_table_crop_ocr_in_table_store writes it here from the crop
+    OCR, with from_image_store=TRUE + source_image_id pointing back to this crop's
+    image_store row, so it stays traceable.
     """
     if not records:
         return
@@ -582,16 +584,12 @@ def store_table_crop_images(document_id: str, records: list[dict], embeddings) -
                 (document_id, _TABLE_CROP_IMAGE_STORE_OFFSET),
             )
 
+    rec_emb = list(zip(records, embeddings))
     img_rows = []
-    for rec, emb in zip(records, embeddings):
+    for rec, _emb in rec_emb:
         bbox_json = json.dumps(rec["bbox"]) if isinstance(rec.get("bbox"), dict) else rec.get("bbox")
-        emb_list = emb.tolist()
-
-        # Table crops have no VLM extraction; use their OCR/caption text as structured_content
-        # so the column is populated. Fall back through ocr_text -> caption -> "".
         ocr_text = rec.get("ocr_text")
         structured_content = rec.get("ocr_text") or rec.get("caption") or ""
-
         img_rows.append((
             document_id,                                                           # document_id
             _TABLE_CROP_IMAGE_STORE_OFFSET + rec["table_index"],                   # image_index
@@ -608,16 +606,32 @@ def store_table_crop_images(document_id: str, records: list[dict], embeddings) -
             json.dumps({"source": "table_crop", "table_index": rec["table_index"]}),  # image_metadata (::jsonb)
             "table",                                                               # content_type
             "table_store",                                                         # detected_store
-            "table_store",                                                         # stored_in
+            None,                                                                  # stored_in (NULL — crop is a visual mirror, not routed)
         ))
-
-        # Write OCR to table_store (the searchable store) if not already there, WITH
-        # the embedding. Financial docs have the row from _store_tables(); other doc
-        # types need it written here so stored_in='table_store' is accurate.
-        _ensure_table_crop_ocr_in_table_store(document_id, rec, bbox_json, emb_list)
 
     from app.db.repositories.image_store import insert_images
     n = insert_images(img_rows)
+
+    # Map table_index -> the crop's image_store row id so the table_store write can
+    # record source_image_id (traceability back to the originating crop image).
+    crop_image_id: dict[int, str] = {}
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT image_index, id::text FROM manthan_rag_working.image_store
+                   WHERE document_id = %s AND image_index >= %s""",
+                (document_id, _TABLE_CROP_IMAGE_STORE_OFFSET),
+            )
+            for img_idx, iid in cur.fetchall():
+                crop_image_id[img_idx - _TABLE_CROP_IMAGE_STORE_OFFSET] = iid
+
+    for rec, emb in rec_emb:
+        bbox_json = json.dumps(rec["bbox"]) if isinstance(rec.get("bbox"), dict) else rec.get("bbox")
+        _ensure_table_crop_ocr_in_table_store(
+            document_id, rec, bbox_json, emb.tolist(),
+            source_image_id=crop_image_id.get(rec["table_index"]),
+        )
+
     logger.info("Stored %d table crop images in image_store for document %s", n, document_id)
 
 
@@ -626,12 +640,14 @@ def _ensure_table_crop_ocr_in_table_store(
     rec: dict,
     bbox_json: str | None,
     embedding: list,
+    source_image_id: str | None = None,
 ) -> None:
     """Insert table crop OCR into table_store only if that (document_id, table_index)
     row doesn't already exist — avoids duplicates for financial docs where
     _store_tables() already wrote the row.
 
-    Sets from_image_store=TRUE because this row originates from an image crop."""
+    Sets from_image_store=TRUE and records source_image_id in table_metadata so the
+    row remains traceable to the originating crop image (when this path writes it)."""
     raw = (rec.get("ocr_text") or "").strip()
     if not raw:
         return
@@ -641,6 +657,9 @@ def _ensure_table_crop_ocr_in_table_store(
     has_currency = any(c in raw for c in ["$", "€", "£", "₹", "USD", "EUR", "INR"])
     has_pct = "%" in raw
     has_numeric = any(_is_numeric(tok) for tok in raw.split() if tok)
+    metadata = {"source": "table_crop", "table_index": table_idx}
+    if source_image_id:
+        metadata["source_image_id"] = source_image_id
 
     with get_db() as conn:
         with conn.cursor() as cur:
@@ -666,7 +685,7 @@ def _ensure_table_crop_ocr_in_table_store(
                     raw,
                     has_numeric, has_currency, has_pct,
                     embedding,
-                    json.dumps({"source": "table_crop", "table_index": table_idx}),
+                    json.dumps(metadata),
                     # WHERE NOT EXISTS params
                     document_id, table_idx,
                 ),
