@@ -142,7 +142,6 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
             t0 = time.monotonic()
             try:
                 from app.config import settings as _settings
-                from app.services.embedding_service import embed_passages as _embed
                 from app.services.storage_service import clear_document_images, append_images
 
                 bucket = _settings.SUPABASE_STORAGE_BUCKET
@@ -152,9 +151,11 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                 for i, img in enumerate(parsed_doc.images):
                     res = _build_one_image_record(img, document_id, bucket)
                     if res is not None:
-                        rec, embed_text = res
-                        emb = _embed([embed_text])              # single-row embed
-                        append_images(document_id, [rec], emb)  # no clear — append
+                        rec, _embed_text = res
+                        # image_store is a pure repository — no embedding here.
+                        # The destination-store embedding is generated later in
+                        # store_image_derived_chunks from the destination content.
+                        append_images(document_id, [rec])       # no clear — append
                         stored += 1
                     # bump progress after every image so the UI count climbs live
                     job_repo.update_job(

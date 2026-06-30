@@ -12,7 +12,11 @@ logger = logging.getLogger(__name__)
 
 RETRIEVAL_TOP_K_PER_STORE = 15
 
-ALL_STORE_KEYS = ["vector", "clause", "research", "table", "image"]
+# image_store is intentionally NOT here: it is a pure extraction repository with
+# no embedding column (migration 008). Image-derived content that is searchable
+# was cross-stored into vector/table/clause/document by store_image_derived_chunks
+# and is retrieved from those stores instead.
+ALL_STORE_KEYS = ["vector", "clause", "research", "table"]
 
 # Below this intent confidence we don't trust the narrowed store set — search all
 # stores instead (recall-safe). At/above it, honor the intent's minimal set so a
@@ -30,7 +34,6 @@ def _select_stores(document_types, use_intent: bool, intent: dict | None) -> dic
             "clause": "legal" in document_types,
             "research": "research" in document_types,
             "table": "financial" in document_types,
-            "image": any(dt in document_types for dt in ["policy", "financial", "research"]),
         }
     if use_intent and intent and intent.get("confidence", 0.0) >= INTENT_CONFIDENCE_THRESHOLD:
         stores = set(intent.get("stores") or ALL_STORE_KEYS)
@@ -94,7 +97,6 @@ def retrieve(
         "clause": _query_clause_store,
         "research": _query_document_store,
         "table": _query_table_store,
-        "image": _query_image_store,
     }
 
     # Fan out the per-store searches concurrently. They were previously run
@@ -394,44 +396,8 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
     ]
 
 
-def _rows_to_image_chunks(rows: list) -> list:
-    out = []
-    for r in rows:
-        structured = r[2] or ""
-        ocr = r[3] or ""
-        out.append(RetrievedChunk(
-            chunk_id=r[0], document_id=r[1],
-            text=(structured + ("\n" + ocr if ocr else "")).strip() or "(image)",
-            caption=None, ocr_text=ocr or None,
-            page_number=r[4], image_storage_path=r[5],
-            distance=float(r[6]),
-            document_filename=r[7], document_type=r[8],
-            pdf_storage_path=r[9], pdf_bucket=r[10], bbox=r[11],
-            store_type="image",
-        ))
-    return out
-
-
-def _query_image_store(conn, embedding: np.ndarray, document_types, document_id, top_k: int) -> list:
-    type_sql, type_params = _type_filter(document_types)
-    doc_sql, doc_params = _doc_filter(document_id, "img")
-    emb = _emb_str(embedding)
-    sql = f"""
-        SELECT
-            img.id::text, img.document_id::text, img.structured_content, img.ocr_text,
-            img.page_number, img.storage_path,
-            (img.embedding <=> %s::vector) AS distance,
-            dr.original_filename, dr.document_type,
-            dr.storage_path, dr.storage_bucket, img.bbox
-        FROM manthan_rag_working.image_store img
-        JOIN manthan_rag_working.document_registry dr ON dr.id = img.document_id
-        WHERE dr.status = 'completed' AND img.embedding IS NOT NULL
-        {type_sql} {doc_sql}
-        ORDER BY img.embedding <=> %s::vector
-        LIMIT %s
-    """
-    params = [emb] + type_params + doc_params + [emb, top_k]
-    with conn.cursor() as cur:
-        cur.execute(sql, params)
-        rows = cur.fetchall()
-    return _rows_to_image_chunks(rows)
+# NOTE: image_store is no longer a searchable store. It has no embedding column
+# (migration 008) and is a pure extraction repository. The former
+# _query_image_store / _rows_to_image_chunks were removed: image-derived content
+# that should be searchable is cross-stored into vector/table/clause/document by
+# store_image_derived_chunks and retrieved from those stores.

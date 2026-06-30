@@ -293,9 +293,12 @@ def _table_image_path(document_id: str, table_index: int) -> str:
     return f"tables/{document_id}/{table_index}.png"
 
 
-def _image_rows(document_id: str, records: list[dict], embeddings) -> list[tuple]:
+def _image_rows(document_id: str, records: list[dict]) -> list[tuple]:
+    """Build image_store rows. No embedding — image_store is a pure extraction
+    repository; semantic embeddings live only in the destination stores
+    (see store_image_derived_chunks + migration 008)."""
     rows = []
-    for rec, emb in zip(records, embeddings):
+    for rec in records:
         bbox_json = json.dumps(rec["bbox"]) if rec.get("bbox") else None
         rows.append((
             document_id,                                    # document_id
@@ -310,7 +313,6 @@ def _image_rows(document_id: str, records: list[dict], embeddings) -> list[tuple
             rec.get("ocr_text"),                            # ocr_text (raw OCR, plain TEXT)
             rec.get("vlm_ocr_text"),                         # vlm_ocr_text (VLM transcription, plain TEXT)
             rec.get("structured_content"),                  # structured_content (plain TEXT)
-            emb.tolist(),                                   # embedding (::vector)
             json.dumps(rec.get("image_metadata", {})),      # image_metadata (::jsonb)
             rec.get("content_type", "figure"),              # content_type
             rec.get("detected_store", "image_store"),       # detected_store (plain TEXT)
@@ -371,12 +373,12 @@ def _clear_existing_images(document_id: str) -> None:
             )
 
 
-def store_images(document_id: str, records: list[dict], embeddings) -> None:
+def store_images(document_id: str, records: list[dict]) -> None:
     if not records:
         return
     from app.db.repositories.image_store import insert_images
     _clear_existing_images(document_id)
-    n = insert_images(_image_rows(document_id, records, embeddings))
+    n = insert_images(_image_rows(document_id, records))
     logger.info("Stored %d images for document %s", n, document_id)
 
 
@@ -386,17 +388,19 @@ def clear_document_images(document_id: str) -> None:
     _clear_existing_images(document_id)
 
 
-def append_images(document_id: str, records: list[dict], embeddings) -> int:
+def append_images(document_id: str, records: list[dict]) -> int:
     """Insert image rows WITHOUT clearing existing rows first.
 
     Used by the incremental images stage: each figure is OCR'd + analysed +
-    embedded + stored one at a time so the UI can render it the moment it lands,
-    instead of waiting for the whole batch. Caller is responsible for calling
-    clear_document_images() once at the start of the stage."""
+    stored one at a time so the UI can render it the moment it lands, instead of
+    waiting for the whole batch. No embedding is computed here — image_store is a
+    pure repository; the destination-store embedding is generated later in
+    store_image_derived_chunks. Caller must call clear_document_images() once at
+    the start of the stage."""
     if not records:
         return 0
     from app.db.repositories.image_store import insert_images
-    return insert_images(_image_rows(document_id, records, embeddings))
+    return insert_images(_image_rows(document_id, records))
 
 
 def store_image_derived_chunks(document_id: str) -> None:
@@ -556,9 +560,14 @@ def store_table_crop_images(document_id: str, records: list[dict], embeddings) -
 
     Two writes happen per record:
     1. image_store  — always; content_type='table', stored_in='table_store'.
+                      No embedding (image_store is a pure repository).
     2. table_store  — only when the row doesn't already exist (financial docs
                       have it from _store_tables(); every other doc type needs it
-                      written here so stored_in='table_store' is accurate).
+                      written here so stored_in='table_store' is accurate). The
+                      embedding lives HERE (the searchable destination store).
+
+    `embeddings` is positional with `records` and is used only for the table_store
+    write — the image_store row carries no embedding.
     """
     if not records:
         return
@@ -595,15 +604,15 @@ def store_table_crop_images(document_id: str, records: list[dict], embeddings) -
             ocr_text,                                                              # ocr_text
             ocr_text,                                                              # vlm_ocr_text (no VLM for crops; mirror OCR)
             structured_content,                                                    # structured_content
-            emb_list,                                                              # embedding (::vector)
             json.dumps({"source": "table_crop", "table_index": rec["table_index"]}),  # image_metadata (::jsonb)
             "table",                                                               # content_type
             "table_store",                                                         # detected_store
             "table_store",                                                         # stored_in
         ))
 
-        # Write OCR to table_store if not already there.
-        # Financial docs have the row from _store_tables(); all other doc types need it here.
+        # Write OCR to table_store (the searchable store) if not already there, WITH
+        # the embedding. Financial docs have the row from _store_tables(); other doc
+        # types need it written here so stored_in='table_store' is accurate.
         _ensure_table_crop_ocr_in_table_store(document_id, rec, bbox_json, emb_list)
 
     from app.db.repositories.image_store import insert_images

@@ -1,4 +1,8 @@
-"""image_store repository — bulk insert of extracted images with embeddings."""
+"""image_store repository — bulk insert of extracted images + metadata.
+
+image_store is a PURE extraction repository: no embedding column (semantic
+search happens only in the destination stores). See migration 008.
+"""
 import psycopg2.extras
 
 from app.db.connection import get_db
@@ -6,11 +10,11 @@ from app.db.connection import get_db
 _INSERT_SQL = """
     INSERT INTO manthan_rag_working.image_store
         (document_id, image_index, page_number, bbox, storage_path, storage_bucket,
-         mime_type, width, height, ocr_text, vlm_ocr_text, structured_content, embedding,
+         mime_type, width, height, ocr_text, vlm_ocr_text, structured_content,
          image_metadata, content_type, detected_store, stored_in)
     VALUES %s
 """
-_TEMPLATE = "(%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s::jsonb, %s, %s, %s)"
+_TEMPLATE = "(%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s)"
 
 
 def insert_images(rows: list[tuple]) -> int:
