@@ -163,6 +163,18 @@ def technical_filter(feats: dict, seen_hashes: list[int]) -> tuple[bool, str, st
         if _hamming(prev, feats["ahash"]) <= dup_t:
             return True, "duplicate", "Duplicate of an earlier image"
 
+    # Obvious icon candidate — VERY small area. Caught here (pre-OCR) so decorative
+    # icons cost neither OCR nor VLM. Conservative: real charts/tables are an order
+    # of magnitude larger, so this never fires on informative content.
+    if area <= _cfg("PREFILTER_VERY_SMALL_AREA", 6000):
+        return True, "icon", f"Obvious icon candidate (very small area {w}x{h}, pre-OCR)"
+
+    # Near-flat / trivial graphic: almost no edges AND very few colours (a simple
+    # decorative shape). Distinct from 'blank' (which is std-based).
+    if feats["edge_density"] <= _cfg("PREFILTER_LOWCOMPLEXITY_EDGE", 0.01) \
+            and feats["n_colors"] <= _cfg("PREFILTER_LOWCOMPLEXITY_COLORS", 6):
+        return True, "icon", "Very low visual complexity (pre-OCR)"
+
     return False, "unknown", None
 
 

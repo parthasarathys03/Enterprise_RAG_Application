@@ -100,6 +100,14 @@ class Settings(BaseSettings):
     PREFILTER_SEPARATOR_THIN_DIM: int = 40     # px; short side of a wide separator bar
                                                # (> MIN_DIM so it isn't pre-empted by 'tiny')
     PREFILTER_DUP_HAMMING: int = 5         # aHash hamming distance <= this -> duplicate
+    # Pre-OCR decorative-icon detection (Stage 1) — saves the OCR pass too, not just
+    # the VLM call. Deliberately MORE conservative than the post-OCR icon rule
+    # (smaller area) because here we cannot confirm "no text" via OCR. Real charts/
+    # tables are far larger, so a very small area is a high-confidence decorative
+    # signal on its own.
+    PREFILTER_VERY_SMALL_AREA: int = 6000      # px^2 (~77x77); below -> obvious icon (no OCR)
+    PREFILTER_LOWCOMPLEXITY_EDGE: float = 0.01 # near-flat graphic: almost no edges ...
+    PREFILTER_LOWCOMPLEXITY_COLORS: int = 6    # ... and very few colours -> skip pre-OCR
     # Decorative icon/logo = SMALL + (almost) no text. Real charts/tables are far
     # larger (tens of thousands to millions of px^2) and carry axis/cell text, so
     # area+OCR separate them cleanly. Colour count is NOT used: real rasterised

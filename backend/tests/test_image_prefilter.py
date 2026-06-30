@@ -79,6 +79,16 @@ def test_duplicate_detected_on_second_occurrence():
     assert d1.image_type != "duplicate"   # first occurrence is not a duplicate
 
 
+def test_small_icon_skipped_pre_ocr():
+    # 60x60 = 3600 px^2 <= PREFILTER_VERY_SMALL_AREA -> obvious icon at Stage 1.
+    # ocr_fn must NOT run (the whole point of pre-OCR detection).
+    dec, ocr = ImagePrefilter().evaluate(_icon(60, 60), _raises())
+    assert dec.processing_status == STATUS_SKIPPED
+    assert dec.image_type == "icon"
+    assert dec.filter_stage == STAGE_TECHNICAL    # caught BEFORE OCR
+    assert dec.run_vlm is False and ocr == ""
+
+
 def test_corrupted_skipped():
     dec, ocr = ImagePrefilter().evaluate(b"not-a-real-png", lambda: "")
     assert dec.processing_status == STATUS_SKIPPED and dec.image_type == "corrupted"
