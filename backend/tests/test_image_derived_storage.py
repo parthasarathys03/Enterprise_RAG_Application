@@ -1,23 +1,23 @@
 """
-Tests for Parts 2 & 3 of the semantic-chunking-store-tracking spec:
+Tests for the generic, registry-driven store_image_derived_chunks() and related helpers.
 
-- Part 2: store_image_derived_chunks() atomicity and per-image error isolation
-  * A failed cross-store INSERT leaves stored_in unchanged (the exception
-    is caught and the loop continues to the next image).
-  * stored_in is updated when the INSERT succeeds.
+Replaces the old _store_image_as_*_conn tests (those helpers were removed when the
+registry was introduced).  All tests are pure-Python — no live DB, no real BGE model.
 
-- Part 3: from_image_store=TRUE is present in every image-derived INSERT
-  * _store_image_as_table_conn SQL includes from_image_store
-  * _store_image_as_text_chunk_conn SQL includes from_image_store
-  * _store_image_as_clause_conn SQL includes from_image_store
-  * _ensure_table_crop_ocr_in_table_store SQL includes from_image_store
-
-All tests are pure-Python with no live DB — cursors/connections are mocked.
-The DB-write functions (_store_image_as_*_conn) call
-psycopg2.extras.execute_values() through the supplied conn, so we mock that
-and inspect the SQL/data that would have been sent.
+Coverage:
+  Part 1  — generic dispatch: get_handler() is consulted per image; unknown/image_store
+             detected_store is skipped; handler.parse / canonical_text / insert / validate
+             are all called in order.
+  Part 2  — per-image atomicity and error isolation:
+             * one image's exception does not abort the batch
+             * rowcount < 1 raises RuntimeError and stored_in is NOT updated
+             * validate() failure leaves stored_in unchanged (txn rolls back)
+             * embed_passages is called with the canonical text
+  Part 3  — idempotency pre-delete runs before the per-image loop
+  Part 4  — _ensure_table_crop_ocr_in_table_store SQL includes from_image_store (unchanged helper)
 """
 import json
+from contextlib import contextmanager
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -26,15 +26,14 @@ import app.services.storage_service as svc
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Shared helpers
 # ---------------------------------------------------------------------------
 
 def _make_conn():
-    """Return a mock connection whose cursor() returns a fresh mock cursor."""
+    """Return a mock (conn, cur) pair that supports context-manager cursor usage."""
     conn = MagicMock()
     cur = MagicMock()
     conn.cursor.return_value = cur
-    # Support `with conn.cursor() as cur:` usage (used by _update_image_stored_in_conn)
     cur.__enter__ = MagicMock(return_value=cur)
     cur.__exit__ = MagicMock(return_value=False)
     return conn, cur
@@ -44,74 +43,440 @@ def _fake_embedding(dim: int = 4) -> list:
     return [0.1] * dim
 
 
+def _image_row(
+    img_id="id-0",
+    img_idx=0,
+    page_num=1,
+    bbox=None,
+    storage_path=None,
+    ocr_text="ocr text",
+    vlm_ocr_text=None,
+    structured_content='{"text":"hello"}',
+    detected_store="vector_store",
+    image_metadata=None,
+):
+    """Build a fake DB row tuple matching the new SELECT column order."""
+    return (
+        img_id, img_idx, page_num, bbox,
+        storage_path, ocr_text, vlm_ocr_text,
+        structured_content, detected_store,
+        image_metadata or {},
+    )
+
+
 # ---------------------------------------------------------------------------
-# Part 3: SQL content checks — from_image_store column present
+# Fake StoreHandler for unit-testing the generic loop
 # ---------------------------------------------------------------------------
 
-class TestFromImageStoreSqlPresence:
-    """Verify that each image-derived INSERT includes from_image_store in its SQL
-    and passes TRUE as the corresponding value."""
+class FakeHandler:
+    """Configurable fake that records every call made to it."""
 
-    def test_store_image_as_table_conn_sql_has_from_image_store(self):
-        conn, _ = _make_conn()
-        captured_sql = []
-        captured_rows = []
+    def __init__(
+        self,
+        canonical="canonical text here",
+        insert_rowcount=1,
+        insert_raises=None,
+        validate_raises=None,
+    ):
+        self.canonical = canonical
+        self.insert_rowcount = insert_rowcount
+        self.insert_raises = insert_raises
+        self.validate_raises = validate_raises
+        self.parse_calls = []
+        self.canonical_calls = []
+        self.insert_calls = []
+        self.validate_calls = []
 
-        def fake_execute_values(cur, sql, rows, **kwargs):
-            captured_sql.append(sql)
-            captured_rows.extend(rows)
+    def parse(self, structured_raw, ctx):
+        self.parse_calls.append((structured_raw, ctx))
+        return {"chunk_text": structured_raw or ctx.ocr_text or ""}
 
-        with patch("psycopg2.extras.execute_values", side_effect=fake_execute_values):
-            svc._store_image_as_table_conn(
-                conn, "doc1", 0, 1, None, "caption text", "ocr text", _fake_embedding()
+    def canonical_text(self, parsed, ctx):
+        self.canonical_calls.append((parsed, ctx))
+        return self.canonical
+
+    def insert(self, conn, parsed, embedding, ctx):
+        self.insert_calls.append((conn, parsed, embedding, ctx))
+        if self.insert_raises is not None:
+            raise self.insert_raises
+        return self.insert_rowcount
+
+    def validate(self, conn, ctx):
+        self.validate_calls.append((conn, ctx))
+        if self.validate_raises is not None:
+            raise self.validate_raises
+
+
+# ---------------------------------------------------------------------------
+# get_db factory helpers
+# ---------------------------------------------------------------------------
+
+def _make_get_db_factory(rows_by_call):
+    """
+    Return a fake get_db context manager factory.
+
+    rows_by_call: dict mapping 1-based call index -> fetchall result.
+    Any call index not in the dict yields a plain mock conn.
+    """
+    state = {"n": 0}
+
+    @contextmanager
+    def fake_get_db():
+        state["n"] += 1
+        n = state["n"]
+        if n in rows_by_call:
+            cur = MagicMock()
+            cur.__enter__ = MagicMock(return_value=cur)
+            cur.__exit__ = MagicMock(return_value=False)
+            cur.fetchall.return_value = rows_by_call[n]
+            conn = MagicMock()
+            conn.cursor.return_value = cur
+            yield conn
+        else:
+            conn, _ = _make_conn()
+            yield conn
+
+    return fake_get_db
+
+
+def _simple_get_db(db_rows):
+    """
+    Convenience factory for store_image_derived_chunks():
+      call 1 = SELECT (returns db_rows)
+      call 2 = idempotency pre-delete (plain mock conn)
+      calls 3+ = per-image write connections (plain mock conn)
+    """
+    return _make_get_db_factory({1: db_rows})
+
+
+# ---------------------------------------------------------------------------
+# Part 1 — generic dispatch
+# ---------------------------------------------------------------------------
+
+class TestGenericDispatch:
+    """get_handler() is consulted; handler methods are called in correct order."""
+
+    def test_handler_is_consulted(self):
+        """get_handler() must be called with the row's detected_store."""
+        handler = FakeHandler()
+        rows = [_image_row(detected_store="vector_store")]
+
+        fake_embed = MagicMock(return_value=[MagicMock(tolist=lambda: _fake_embedding())])
+        # Wrap tolist so it works: embed_passages([text])[0].tolist()
+        arr = MagicMock()
+        arr.tolist.return_value = _fake_embedding()
+        fake_embed = MagicMock(return_value=[arr])
+
+        with patch("app.services.storage_service.get_db", _simple_get_db(rows)), \
+             patch("app.services.store_router.get_handler", return_value=handler) as mock_get_handler, \
+             patch("app.services.embedding_service.embed_passages", fake_embed):
+            svc.store_image_derived_chunks("doc1")
+
+        mock_get_handler.assert_called_once_with("vector_store")
+
+    def test_parse_canonical_insert_validate_order(self):
+        """parse → canonical_text → embed → insert → validate — in that order."""
+        handler = FakeHandler(canonical="the canonical text")
+        rows = [_image_row(structured_content='{"text":"hello"}', detected_store="vector_store")]
+
+        arr = MagicMock()
+        arr.tolist.return_value = _fake_embedding()
+        fake_embed = MagicMock(return_value=[arr])
+
+        with patch("app.services.storage_service.get_db", _simple_get_db(rows)), \
+             patch("app.services.store_router.get_handler", return_value=handler), \
+             patch("app.services.embedding_service.embed_passages", fake_embed):
+            svc.store_image_derived_chunks("doc1")
+
+        assert len(handler.parse_calls) == 1
+        assert len(handler.canonical_calls) == 1
+        assert len(handler.insert_calls) == 1
+        assert len(handler.validate_calls) == 1
+        # embed_passages was called with the canonical text
+        fake_embed.assert_called_once_with(["the canonical text"])
+
+    def test_none_handler_skips_image(self):
+        """When get_handler returns None, the image is skipped (stored_in unchanged)."""
+        rows = [_image_row(detected_store="unknown_store")]
+
+        update_calls = []
+
+        with patch("app.services.storage_service.get_db", _simple_get_db(rows)), \
+             patch("app.services.store_router.get_handler", return_value=None), \
+             patch("app.services.storage_service._update_image_stored_in_conn",
+                   side_effect=lambda c, i, s: update_calls.append(s)):
+            svc.store_image_derived_chunks("doc1")
+
+        assert update_calls == [], "stored_in must not be updated when handler is None"
+
+    def test_multiple_images_each_get_own_handler_lookup(self):
+        """Each image row triggers a separate get_handler() call."""
+        handler_a = FakeHandler(canonical="text a")
+        handler_b = FakeHandler(canonical="text b")
+        rows = [
+            _image_row(img_id="id-0", img_idx=0, detected_store="vector_store"),
+            _image_row(img_id="id-1", img_idx=1, detected_store="clause_store"),
+        ]
+
+        arr = MagicMock()
+        arr.tolist.return_value = _fake_embedding()
+        fake_embed = MagicMock(return_value=[arr])
+
+        handlers = {"vector_store": handler_a, "clause_store": handler_b}
+
+        with patch("app.services.storage_service.get_db", _simple_get_db(rows)), \
+             patch("app.services.store_router.get_handler", side_effect=lambda s: handlers.get(s)), \
+             patch("app.services.embedding_service.embed_passages", fake_embed):
+            svc.store_image_derived_chunks("doc1")
+
+        assert len(handler_a.insert_calls) == 1
+        assert len(handler_b.insert_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Part 2 — atomicity and error isolation
+# ---------------------------------------------------------------------------
+
+class TestAtomicityAndErrorIsolation:
+    """Per-image failure must not abort the batch; stored_in stays honest on error."""
+
+    def test_exception_in_one_image_does_not_abort_batch(self):
+        """When image 1's insert raises, images 0 and 2 still succeed.
+
+        get_db call order:
+          1 = SELECT (rows returned)
+          2 = pre-delete
+          3 = image 0 write (vector_store — succeeds)
+          4 = image 1 write (clause_store — handler.insert raises, caught by get_db context)
+          5 = image 2 write (table_store — succeeds)
+        """
+        rows = [
+            _image_row(img_id="id-0", img_idx=0, detected_store="vector_store"),
+            _image_row(img_id="id-1", img_idx=1, detected_store="clause_store"),
+            _image_row(img_id="id-2", img_idx=2, detected_store="table_store"),
+        ]
+
+        handler_ok = FakeHandler(canonical="good text")
+        handler_fail = FakeHandler(
+            canonical="bad text",
+            insert_raises=RuntimeError("DB write failed"),
+        )
+        handlers = {
+            "vector_store": handler_ok,
+            "clause_store": handler_fail,
+            "table_store": handler_ok,
+        }
+
+        arr = MagicMock()
+        arr.tolist.return_value = _fake_embedding()
+        fake_embed = MagicMock(return_value=[arr])
+
+        with patch("app.services.storage_service.get_db", _simple_get_db(rows)), \
+             patch("app.services.store_router.get_handler", side_effect=lambda s: handlers.get(s)), \
+             patch("app.services.embedding_service.embed_passages", fake_embed):
+            # Must not raise even though clause_store insert fails
+            svc.store_image_derived_chunks("doc1")
+
+        # handler_ok is shared for vector_store (idx 0) and table_store (idx 2) = 2 calls
+        assert len(handler_ok.insert_calls) == 2
+        # handler_fail attempted once
+        assert len(handler_fail.insert_calls) == 1
+
+    def test_rowcount_zero_raises_and_stored_in_not_updated(self):
+        """insert() returning 0 must trigger RuntimeError and leave stored_in unchanged."""
+        rows = [_image_row(detected_store="vector_store")]
+
+        handler = FakeHandler(canonical="text", insert_rowcount=0)
+        update_calls = []
+
+        arr = MagicMock()
+        arr.tolist.return_value = _fake_embedding()
+        fake_embed = MagicMock(return_value=[arr])
+
+        with patch("app.services.storage_service.get_db", _simple_get_db(rows)), \
+             patch("app.services.store_router.get_handler", return_value=handler), \
+             patch("app.services.embedding_service.embed_passages", fake_embed), \
+             patch("app.services.storage_service._update_image_stored_in_conn",
+                   side_effect=lambda c, i, s: update_calls.append(s)):
+            svc.store_image_derived_chunks("doc1")
+
+        assert update_calls == [], "stored_in must not be updated when rowcount=0"
+
+    def test_validate_failure_leaves_stored_in_unchanged(self):
+        """validate() raising ValueError must leave stored_in = 'image_store'."""
+        rows = [_image_row(detected_store="table_store")]
+
+        handler = FakeHandler(
+            canonical="table text",
+            insert_rowcount=1,
+            validate_raises=ValueError("validate failed: embedding NULL"),
+        )
+        update_calls = []
+
+        arr = MagicMock()
+        arr.tolist.return_value = _fake_embedding()
+        fake_embed = MagicMock(return_value=[arr])
+
+        with patch("app.services.storage_service.get_db", _simple_get_db(rows)), \
+             patch("app.services.store_router.get_handler", return_value=handler), \
+             patch("app.services.embedding_service.embed_passages", fake_embed), \
+             patch("app.services.storage_service._update_image_stored_in_conn",
+                   side_effect=lambda c, i, s: update_calls.append(s)):
+            svc.store_image_derived_chunks("doc1")
+
+        assert update_calls == [], "stored_in must not be updated when validate() raises"
+
+    def test_embed_passages_called_with_canonical_text(self):
+        """embed_passages must receive the handler's canonical_text output."""
+        rows = [_image_row(detected_store="vector_store", structured_content='{"text":"hello"}')]
+
+        handler = FakeHandler(canonical="the canonical chunk text")
+
+        arr = MagicMock()
+        arr.tolist.return_value = _fake_embedding()
+        fake_embed = MagicMock(return_value=[arr])
+
+        with patch("app.services.storage_service.get_db", _simple_get_db(rows)), \
+             patch("app.services.store_router.get_handler", return_value=handler), \
+             patch("app.services.embedding_service.embed_passages", fake_embed):
+            svc.store_image_derived_chunks("doc1")
+
+        fake_embed.assert_called_once_with(["the canonical chunk text"])
+
+    def test_empty_canonical_with_fallback_skips_image(self):
+        """When canonical_text is empty AND structured_content+ocr_text are empty, skip."""
+        rows = [
+            _image_row(
+                detected_store="vector_store",
+                ocr_text="",
+                structured_content="",
             )
+        ]
 
-        assert len(captured_sql) == 1, "Expected exactly one execute_values call"
-        sql = captured_sql[0]
-        assert "from_image_store" in sql, f"from_image_store missing from SQL:\n{sql}"
-        # TRUE value is the last element of the single VALUES tuple
-        assert captured_rows[0][-1] is True, "Expected from_image_store value to be True"
+        handler = FakeHandler(canonical="")  # returns empty canonical
+        update_calls = []
+        embed_calls = []
 
-    def test_store_image_as_text_chunk_conn_sql_has_from_image_store(self):
-        conn, _ = _make_conn()
-        captured_sql = []
-        captured_rows = []
+        with patch("app.services.storage_service.get_db", _simple_get_db(rows)), \
+             patch("app.services.store_router.get_handler", return_value=handler), \
+             patch("app.services.embedding_service.embed_passages",
+                   side_effect=lambda t: embed_calls.append(t)), \
+             patch("app.services.storage_service._update_image_stored_in_conn",
+                   side_effect=lambda c, i, s: update_calls.append(s)):
+            svc.store_image_derived_chunks("doc1")
 
-        def fake_execute_values(cur, sql, rows, **kwargs):
-            captured_sql.append(sql)
-            captured_rows.extend(rows)
+        assert embed_calls == [], "embed_passages must not be called when canonical is empty"
+        assert update_calls == [], "stored_in must not be updated when canonical is empty"
 
-        with patch("psycopg2.extras.execute_values", side_effect=fake_execute_values):
-            svc._store_image_as_text_chunk_conn(
-                conn, "doc1", 1, 2, None, "some image text", _fake_embedding()
+    def test_fallback_to_structured_content_when_canonical_empty(self):
+        """When canonical_text is empty but structured_content is not, use it as fallback."""
+        rows = [
+            _image_row(
+                detected_store="vector_store",
+                ocr_text="",
+                structured_content="fallback text from structured",
             )
+        ]
 
-        assert len(captured_sql) == 1
-        sql = captured_sql[0]
-        assert "from_image_store" in sql, f"from_image_store missing from SQL:\n{sql}"
-        assert captured_rows[0][-1] is True, "Expected from_image_store value to be True"
+        handler = FakeHandler(canonical="")  # handler returns empty; fallback kicks in
+        arr = MagicMock()
+        arr.tolist.return_value = _fake_embedding()
+        fake_embed = MagicMock(return_value=[arr])
 
-    def test_store_image_as_clause_conn_sql_has_from_image_store(self):
-        conn, _ = _make_conn()
-        captured_sql = []
-        captured_rows = []
+        with patch("app.services.storage_service.get_db", _simple_get_db(rows)), \
+             patch("app.services.store_router.get_handler", return_value=handler), \
+             patch("app.services.embedding_service.embed_passages", fake_embed):
+            svc.store_image_derived_chunks("doc1")
 
-        def fake_execute_values(cur, sql, rows, **kwargs):
-            captured_sql.append(sql)
-            captured_rows.extend(rows)
+        # embed_passages must be called with the structured_content fallback
+        fake_embed.assert_called_once_with(["fallback text from structured"])
 
-        with patch("psycopg2.extras.execute_values", side_effect=fake_execute_values):
-            svc._store_image_as_clause_conn(
-                conn, "doc1", 2, 3, None, "clause extracted from image", _fake_embedding()
-            )
+    def test_stored_in_updated_on_success(self):
+        """On a clean success path stored_in is flipped to detected_store."""
+        rows = [_image_row(img_id="img-uuid", detected_store="clause_store")]
 
-        assert len(captured_sql) == 1
-        sql = captured_sql[0]
-        assert "from_image_store" in sql, f"from_image_store missing from SQL:\n{sql}"
-        assert captured_rows[0][-1] is True, "Expected from_image_store value to be True"
+        handler = FakeHandler(canonical="clause content")
+        update_calls = []
 
-    def test_ensure_table_crop_ocr_sql_has_from_image_store(self):
-        """_ensure_table_crop_ocr_in_table_store must include from_image_store=TRUE."""
+        arr = MagicMock()
+        arr.tolist.return_value = _fake_embedding()
+        fake_embed = MagicMock(return_value=[arr])
+
+        def fake_update(conn, image_id, stored_in):
+            update_calls.append((image_id, stored_in))
+
+        with patch("app.services.storage_service.get_db", _simple_get_db(rows)), \
+             patch("app.services.store_router.get_handler", return_value=handler), \
+             patch("app.services.embedding_service.embed_passages", fake_embed), \
+             patch("app.services.storage_service._update_image_stored_in_conn",
+                   side_effect=fake_update):
+            svc.store_image_derived_chunks("doc1")
+
+        assert len(update_calls) == 1
+        assert update_calls[0] == ("img-uuid", "clause_store")
+
+
+# ---------------------------------------------------------------------------
+# Part 3 — idempotency pre-delete
+# ---------------------------------------------------------------------------
+
+class TestIdempotencyPreDelete:
+    """Before the per-image loop, prior image-derived rows (index >= 50 000)
+    must be deleted from all four destination stores."""
+
+    def test_pre_delete_runs_for_all_four_stores(self):
+        """DELETE statements for vector_store, document_store, clause_store, table_store
+        must all be issued before the per-image loop begins.
+
+        Call order inside store_image_derived_chunks():
+          1 = SELECT (returns rows — must be non-empty so the function doesn't return early)
+          2 = idempotency pre-delete connection (we capture execute calls here)
+          3+ = per-image write connections
+        """
+        # Need at least one row so the function doesn't short-circuit after the SELECT.
+        # get_handler returns None so no per-image work is done, keeping the test minimal.
+        rows = [_image_row(detected_store="unknown_store")]
+
+        delete_calls = []
+        state = {"n": 0}
+
+        @contextmanager
+        def fake_get_db():
+            state["n"] += 1
+            n = state["n"]
+            cur = MagicMock()
+            cur.__enter__ = MagicMock(return_value=cur)
+            cur.__exit__ = MagicMock(return_value=False)
+            if n == 1:
+                # SELECT call — return the fake rows
+                cur.fetchall.return_value = rows
+            elif n == 2:
+                # Pre-delete call — capture the SQL
+                def capture_execute(sql, params):
+                    delete_calls.append(sql)
+                cur.execute.side_effect = capture_execute
+            conn = MagicMock()
+            conn.cursor.return_value = cur
+            yield conn
+
+        with patch("app.services.storage_service.get_db", fake_get_db), \
+             patch("app.services.store_router.get_handler", return_value=None):
+            svc.store_image_derived_chunks("doc1")
+
+        # All four DELETE statements must be present
+        joined = "\n".join(delete_calls)
+        for store in ("vector_store", "document_store", "clause_store", "table_store"):
+            assert store in joined, f"DELETE for {store} not found in pre-delete SQL"
+
+
+# ---------------------------------------------------------------------------
+# Part 4 — _ensure_table_crop_ocr_in_table_store (unchanged helper)
+# ---------------------------------------------------------------------------
+
+class TestEnsureTableCropOcrFromImageStore:
+    """_ensure_table_crop_ocr_in_table_store must include from_image_store=TRUE."""
+
+    def test_sql_has_from_image_store(self):
         captured_sql = []
         captured_params = []
 
@@ -124,8 +489,6 @@ class TestFromImageStoreSqlPresence:
         )
         fake_conn = MagicMock()
         fake_conn.cursor.return_value = fake_cur
-
-        from contextlib import contextmanager
 
         @contextmanager
         def fake_get_db():
@@ -142,267 +505,4 @@ class TestFromImageStoreSqlPresence:
         assert len(captured_sql) == 1, "Expected exactly one execute call"
         sql = captured_sql[0]
         assert "from_image_store" in sql, f"from_image_store missing from SQL:\n{sql}"
-        # The literal TRUE should appear in the SELECT clause
         assert "TRUE" in sql, "Expected literal TRUE in SELECT clause for from_image_store"
-
-
-# ---------------------------------------------------------------------------
-# Part 2: per-image atomicity and error isolation
-# ---------------------------------------------------------------------------
-
-class TestStoreImageDerivedChunksAtomicity:
-    """store_image_derived_chunks() must:
-    1. Wrap each image's INSERT + stored_in UPDATE in a single get_db() context.
-    2. Catch exceptions per-image so one failure doesn't abort the batch.
-    3. Leave stored_in = 'image_store' (unchanged) when the INSERT fails.
-    4. Advance stored_in to detected_store when the INSERT succeeds.
-    """
-
-    def _db_rows(self, overrides: list[dict] | None = None) -> list[tuple]:
-        """Build fake DB rows as psycopg2 would return them."""
-        defaults = [
-            ("id-0", 0, 1, None, "ocr text 0", "structured 0", _fake_embedding(), "vector_store"),
-            ("id-1", 1, 2, None, "ocr text 1", "structured 1", _fake_embedding(), "table_store"),
-        ]
-        if overrides is not None:
-            return overrides
-        return defaults
-
-    def _setup_get_db_select(self, db_rows):
-        """Return a get_db factory that yields the SELECT results then normal mock conns."""
-        # First get_db call is the SELECT; subsequent calls are per-image INSERTs.
-        call_count = {"n": 0}
-
-        from contextlib import contextmanager
-
-        @contextmanager
-        def fake_get_db():
-            call_count["n"] += 1
-            if call_count["n"] == 1:
-                # First call: the SELECT query
-                select_cur = MagicMock()
-                select_cur.__enter__ = MagicMock(return_value=select_cur)
-                select_cur.__exit__ = MagicMock(return_value=False)
-                select_cur.fetchall.return_value = db_rows
-                conn = MagicMock()
-                conn.cursor.return_value = select_cur
-                yield conn
-            else:
-                # Subsequent calls: per-image write connections
-                conn, cur = _make_conn()
-                yield conn
-
-        return fake_get_db
-
-    def test_continues_after_one_image_exception(self):
-        """When the second image's INSERT raises, the loop continues and processes further images."""
-        db_rows = [
-            ("id-0", 0, 1, None, "text 0", "structured 0", _fake_embedding(), "vector_store"),
-            ("id-1", 1, 2, None, "text 1", "structured 1", _fake_embedding(), "table_store"),
-            ("id-2", 2, 3, None, "text 2", "structured 2", _fake_embedding(), "clause_store"),
-        ]
-
-        call_count = {"n": 0}
-
-        from contextlib import contextmanager
-
-        @contextmanager
-        def fake_get_db():
-            call_count["n"] += 1
-            n = call_count["n"]
-            if n == 1:
-                # SELECT query
-                cur = MagicMock()
-                cur.__enter__ = MagicMock(return_value=cur)
-                cur.__exit__ = MagicMock(return_value=False)
-                cur.fetchall.return_value = db_rows
-                conn = MagicMock()
-                conn.cursor.return_value = cur
-                yield conn
-            elif n == 2:
-                # image 0 (vector_store) — succeeds
-                conn, _ = _make_conn()
-                yield conn
-            elif n == 3:
-                # image 1 (table_store) — raises to simulate INSERT failure
-                raise RuntimeError("DB write failed")
-            else:
-                # image 2 (clause_store) — succeeds
-                conn, _ = _make_conn()
-                yield conn
-
-        executed_store_ins = []
-
-        def spy_execute_values(cur, sql, rows, **kwargs):
-            executed_store_ins.append(sql.strip().split("\n")[0])  # capture first SQL line
-
-        with patch("app.services.storage_service.get_db", fake_get_db), \
-             patch("psycopg2.extras.execute_values", side_effect=spy_execute_values):
-            # Should not raise even though image 1 fails
-            svc.store_image_derived_chunks("doc1")
-
-        # INSERT was attempted for image 0 (vector_store) and image 2 (clause_store)
-        # image 1 raised before execute_values was reached
-        assert len(executed_store_ins) == 2, (
-            f"Expected 2 successful inserts (images 0 and 2), got {len(executed_store_ins)}"
-        )
-
-    def test_skips_images_with_no_content(self):
-        """Images with no content (empty structured_content and ocr_text) are skipped."""
-        db_rows = [
-            ("id-0", 0, 1, None, "", "", _fake_embedding(), "vector_store"),  # no content
-            ("id-1", 1, 2, None, "real text", "real structured", _fake_embedding(), "table_store"),
-        ]
-
-        executed = []
-
-        from contextlib import contextmanager
-
-        call_count = {"n": 0}
-
-        @contextmanager
-        def fake_get_db():
-            call_count["n"] += 1
-            n = call_count["n"]
-            cur = MagicMock()
-            cur.__enter__ = MagicMock(return_value=cur)
-            cur.__exit__ = MagicMock(return_value=False)
-            cur.fetchall.return_value = db_rows if n == 1 else []
-            conn = MagicMock()
-            conn.cursor.return_value = cur
-            yield conn
-
-        def spy_execute_values(cur, sql, rows, **kwargs):
-            executed.append(rows)
-
-        with patch("app.services.storage_service.get_db", fake_get_db), \
-             patch("psycopg2.extras.execute_values", side_effect=spy_execute_values):
-            svc.store_image_derived_chunks("doc1")
-
-        # Only image 1 (which has content) should be inserted
-        assert len(executed) == 1, f"Expected 1 insert, got {len(executed)}"
-
-    def test_skips_images_with_no_embedding(self):
-        """Images with no embedding are skipped without error."""
-        db_rows = [
-            ("id-0", 0, 1, None, "ocr", "structured", None, "vector_store"),  # no embedding
-        ]
-
-        executed = []
-
-        from contextlib import contextmanager
-
-        call_count = {"n": 0}
-
-        @contextmanager
-        def fake_get_db():
-            call_count["n"] += 1
-            cur = MagicMock()
-            cur.__enter__ = MagicMock(return_value=cur)
-            cur.__exit__ = MagicMock(return_value=False)
-            cur.fetchall.return_value = db_rows if call_count["n"] == 1 else []
-            conn = MagicMock()
-            conn.cursor.return_value = cur
-            yield conn
-
-        def spy_execute_values(cur, sql, rows, **kwargs):
-            executed.append(rows)
-
-        with patch("app.services.storage_service.get_db", fake_get_db), \
-             patch("psycopg2.extras.execute_values", side_effect=spy_execute_values):
-            svc.store_image_derived_chunks("doc1")
-
-        assert executed == [], "No INSERT expected when embedding is None"
-
-    def test_stored_in_update_called_on_same_conn_as_insert(self):
-        """_update_image_stored_in_conn must be called with the connection that
-        was used for the INSERT — verified by checking both use the same mock object."""
-        db_rows = [
-            ("id-0", 0, 1, None, "ocr", "structured text", _fake_embedding(), "vector_store"),
-        ]
-
-        insert_conns = []
-        update_conns = []
-
-        from contextlib import contextmanager
-
-        call_count = {"n": 0}
-
-        @contextmanager
-        def fake_get_db():
-            call_count["n"] += 1
-            cur = MagicMock()
-            cur.__enter__ = MagicMock(return_value=cur)
-            cur.__exit__ = MagicMock(return_value=False)
-            cur.fetchall.return_value = db_rows if call_count["n"] == 1 else []
-            conn = MagicMock()
-            conn.cursor.return_value = cur
-            yield conn
-
-        def spy_execute_values(cur_arg, sql, rows, **kwargs):
-            # Capture the connection object that .cursor() was called on
-            insert_conns.append(id(cur_arg))
-
-        original_update = svc._update_image_stored_in_conn
-
-        def spy_update(conn_arg, image_id, stored_in):
-            update_conns.append(id(conn_arg.cursor()))  # get cursor id from same conn
-            original_update(conn_arg, image_id, stored_in)
-
-        with patch("app.services.storage_service.get_db", fake_get_db), \
-             patch("psycopg2.extras.execute_values", side_effect=spy_execute_values), \
-             patch("app.services.storage_service._update_image_stored_in_conn", side_effect=spy_update):
-            svc.store_image_derived_chunks("doc1")
-
-        # Both were called (basic smoke-check that neither path was skipped)
-        assert len(insert_conns) == 1, "Expected exactly 1 INSERT call"
-        assert len(update_conns) == 1, "Expected exactly 1 stored_in UPDATE call"
-
-
-# ---------------------------------------------------------------------------
-# Part 2+3: _store_image_as_*_conn wrappers use correct index offsets
-# ---------------------------------------------------------------------------
-
-class TestImageDerivedIndexOffsets:
-    """Verify that the _conn helpers apply the correct index offsets."""
-
-    def _capture_rows(self, fn, *args):
-        captured = []
-
-        def fake_ev(cur, sql, rows, **kwargs):
-            captured.extend(rows)
-
-        conn, _ = _make_conn()
-        with patch("psycopg2.extras.execute_values", side_effect=fake_ev):
-            fn(conn, *args)
-        return captured
-
-    def test_table_conn_uses_image_table_index_offset(self):
-        img_idx = 7
-        rows = self._capture_rows(
-            svc._store_image_as_table_conn,
-            "doc1", img_idx, 1, None, None, "ocr", _fake_embedding(),
-        )
-        assert len(rows) == 1
-        # Second element of the tuple is table_index
-        assert rows[0][1] == svc._IMAGE_TABLE_INDEX_OFFSET + img_idx
-
-    def test_text_chunk_conn_uses_image_chunk_index_offset(self):
-        img_idx = 3
-        rows = self._capture_rows(
-            svc._store_image_as_text_chunk_conn,
-            "doc1", img_idx, 1, None, "text", _fake_embedding(),
-        )
-        assert len(rows) == 1
-        # Second element is chunk_index
-        assert rows[0][1] == svc._IMAGE_CHUNK_INDEX_OFFSET + img_idx
-
-    def test_clause_conn_uses_image_chunk_index_offset(self):
-        img_idx = 5
-        rows = self._capture_rows(
-            svc._store_image_as_clause_conn,
-            "doc1", img_idx, 1, None, "clause text here", _fake_embedding(),
-        )
-        assert len(rows) == 1
-        # Second element is clause_index
-        assert rows[0][1] == svc._IMAGE_CHUNK_INDEX_OFFSET + img_idx

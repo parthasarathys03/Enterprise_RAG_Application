@@ -16,12 +16,14 @@
 
 SET search_path TO manthan_rag_working;
 
-ALTER TABLE vector_store ADD COLUMN IF NOT EXISTS from_image_store BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE table_store  ADD COLUMN IF NOT EXISTS from_image_store BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE clause_store ADD COLUMN IF NOT EXISTS from_image_store BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE image_store  ADD COLUMN IF NOT EXISTS from_image_store BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE vector_store   ADD COLUMN IF NOT EXISTS from_image_store BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE table_store    ADD COLUMN IF NOT EXISTS from_image_store BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE clause_store   ADD COLUMN IF NOT EXISTS from_image_store BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE document_store ADD COLUMN IF NOT EXISTS from_image_store BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE image_store    ADD COLUMN IF NOT EXISTS from_image_store BOOLEAN NOT NULL DEFAULT TRUE;
 
 -- Optional helper indexes for audit queries that filter by origin.
-CREATE INDEX IF NOT EXISTS idx_vector_store_from_image ON vector_store (from_image_store);
-CREATE INDEX IF NOT EXISTS idx_table_store_from_image  ON table_store  (from_image_store);
-CREATE INDEX IF NOT EXISTS idx_clause_store_from_image ON clause_store (from_image_store);
+CREATE INDEX IF NOT EXISTS idx_vector_store_from_image   ON vector_store   (from_image_store);
+CREATE INDEX IF NOT EXISTS idx_table_store_from_image    ON table_store    (from_image_store);
+CREATE INDEX IF NOT EXISTS idx_clause_store_from_image   ON clause_store   (from_image_store);
+CREATE INDEX IF NOT EXISTS idx_document_store_from_image ON document_store (from_image_store);

@@ -3,6 +3,12 @@ Per-image vision analysis: extract structured knowledge from a cropped document 
 via the Gemma 4 multimodal API (OpenAI-compatible /chat/completions). Used by the
 ingestion images stage. Combines the raw image with raw OCR text to produce a
 retrieval-ready structured extraction and a routing decision (detected_store).
+
+The VLM prompt is assembled dynamically at import time via
+``_build_prompt()`` so the per-store JSON schema instructions (``schema_hint``
+strings) are sourced from ``store_router.build_vlm_schema_block()`` — the
+single source of truth.  Parsers in store_router derive from the same data,
+so the prompt and parsers can never drift.
 """
 import base64
 import json
@@ -10,6 +16,8 @@ import logging
 import re
 
 import httpx
+
+from app.services.store_router import build_vlm_schema_block
 
 logger = logging.getLogger(__name__)
 
@@ -71,13 +79,41 @@ def _extract_first_json_object(text: str) -> dict:
 
 
 def _canonical_store(raw: str) -> str:
-    """Map VLM free-text store name to a canonical snake_case store identifier."""
+    """Map VLM free-text store name to a canonical snake_case store identifier.
+
+    Checks are ordered to be unambiguous:
+
+    1. ``table``                          → table_store
+    2. ``clause``                         → clause_store
+    3. ``document`` | ``research``        → document_store
+       | ``paper`` | ``citation``
+       | ``scientific``
+    4. ``normal`` | ``chunk`` | ``text``  → vector_store
+       | ``vector``
+    5. ``image`` or anything else         → image_store
+
+    The ordering ensures that e.g. "Document Store" does not accidentally
+    match the ``text``/``chunk`` branch that would route it to vector_store.
+    """
     lower = raw.lower()
     if "table" in lower:
         return "table_store"
     if "clause" in lower:
         return "clause_store"
-    if "normal" in lower or "chunk" in lower or "text" in lower:
+    if (
+        "document" in lower
+        or "research" in lower
+        or "paper" in lower
+        or "citation" in lower
+        or "scientific" in lower
+    ):
+        return "document_store"
+    if (
+        "normal" in lower
+        or "chunk" in lower
+        or "text" in lower
+        or "vector" in lower
+    ):
         return "vector_store"
     if "image" in lower:
         return "image_store"
@@ -85,59 +121,100 @@ def _canonical_store(raw: str) -> str:
 
 
 def _content_type_from_store(store: str) -> str:
-    """Derive a content_type string from a canonical store name."""
+    """Derive a content_type string from a canonical store name.
+
+    document_store images contain extracted text/research passages and are
+    therefore typed as "text" (the embedding is derived from chunk_text).
+    """
     mapping = {
         "table_store": "table",
         "vector_store": "text",
         "clause_store": "text",
+        "document_store": "text",
         "image_store": "figure",
     }
     return mapping.get(store, "figure")
 
 
-_VLM_PROMPT = (
-    "You are an expert multimodal document understanding model responsible for extracting "
-    "knowledge from document images for a Retrieval-Augmented Generation (RAG) system.\n"
-    "Your primary objective is NOT to summarize the image. Your responsibility is to extract "
-    "every meaningful piece of information as accurately and completely as possible because "
-    "future semantic search, retrieval, and question answering will depend entirely on this "
-    "extracted knowledge.\n"
-    "You will receive:\n"
-    "- The original image.\n"
-    "- The raw OCR output.\n"
-    "Treat the OCR output only as supporting evidence. It may contain OCR mistakes, incorrect "
-    "ordering, missing words, formatting issues, or recognition errors.\n"
-    "Carefully compare the OCR text with the image and use both sources together to reconstruct "
-    "the most accurate understanding of the document.\n"
-    "Deeply analyze the image and preserve every meaningful detail, including but not limited to: "
-    "Titles, Headings, Paragraphs, Lists, Tables, Table structure, Key-value pairs, Figure labels, "
-    "Diagram relationships, Charts, Mathematical expressions, Symbols, Units, Measurements, Dates, "
-    "Entities, Relationships, Captions, Annotations, Domain-specific information, and any semantic "
-    "information useful for future retrieval.\n"
-    "If OCR misses information that is visible in the image, recover it from the image.\n"
-    "If OCR contains mistakes, use the image to understand the correct meaning while leaving the "
-    "raw OCR unchanged in storage.\n"
-    "Do NOT generate only a caption or short summary.\n"
-    "Generate a rich structured extraction that preserves the complete meaning of the image and "
-    "contains sufficient information for future RAG retrieval without needing to process the "
-    "original image again.\n"
-    "After understanding the content, determine the single most appropriate destination store.\n"
-    "Possible stores include: Normal Chunk Store, Table Store, Clause Store, Image Store.\n"
-    "The destination should be selected based on the extracted content, not merely the image type.\n"
-    "Respond with ONLY a JSON object — no markdown fences, no extra text — with exactly these keys:\n"
-    '{"detected_store": "...", "structured_content": "...", "ocr_text": "...", "confidence": 0.0, '
-    '"reason_for_store_selection": "..."}\n'
-    'detected_store = one of exactly: "Normal Chunk Store", "Table Store", "Clause Store", '
-    '"Image Store".\n'
-    "structured_content = the complete, retrieval-ready structured extraction (rich text). It must "
-    "NOT be a short caption or summary. It should already follow the schema/shape expected by the "
-    "detected destination store so it can be stored with minimal post-processing.\n"
-    "ocr_text = ALL text visible in the image, transcribed verbatim by you reading the image "
-    "directly. Use the raw OCR only to help disambiguate hard-to-read characters; this is your own "
-    "corrected, complete transcription of the visible text (empty string if the image has no text).\n"
-    "confidence = a number between 0 and 1 for your store selection.\n"
-    "reason_for_store_selection = a brief justification."
-)
+def _build_prompt() -> str:
+    """Assemble the full VLM system prompt at module load time.
+
+    The per-store structured_content schema instructions are sourced from
+    ``store_router.build_vlm_schema_block()`` so the prompt and the
+    downstream parsers (store_router handlers) share the same schema_hint
+    strings and can never drift out of sync.
+
+    Returns
+    -------
+    str
+        The complete prompt string sent to the Gemma 4 multimodal API.
+    """
+    base = (
+        "You are an expert multimodal document understanding model responsible for extracting "
+        "knowledge from document images for a Retrieval-Augmented Generation (RAG) system.\n"
+        "Your primary objective is NOT to summarize the image. Your responsibility is to extract "
+        "every meaningful piece of information as accurately and completely as possible because "
+        "future semantic search, retrieval, and question answering will depend entirely on this "
+        "extracted knowledge.\n"
+        "You will receive:\n"
+        "- The original image.\n"
+        "- The raw OCR output.\n"
+        "Treat the OCR output only as supporting evidence. It may contain OCR mistakes, incorrect "
+        "ordering, missing words, formatting issues, or recognition errors.\n"
+        "Carefully compare the OCR text with the image and use both sources together to reconstruct "
+        "the most accurate understanding of the document.\n"
+        "Deeply analyze the image and preserve every meaningful detail, including but not limited to: "
+        "Titles, Headings, Paragraphs, Lists, Tables, Table structure, Key-value pairs, Figure labels, "
+        "Diagram relationships, Charts, Mathematical expressions, Symbols, Units, Measurements, Dates, "
+        "Entities, Relationships, Captions, Annotations, Domain-specific information, and any semantic "
+        "information useful for future retrieval.\n"
+        "If OCR misses information that is visible in the image, recover it from the image.\n"
+        "If OCR contains mistakes, use the image to understand the correct meaning while leaving the "
+        "raw OCR unchanged in storage.\n"
+        "Do NOT generate only a caption or short summary.\n"
+        "Generate a rich structured extraction that preserves the complete meaning of the image and "
+        "contains sufficient information for future RAG retrieval without needing to process the "
+        "original image again.\n"
+        "After understanding the content, determine the single most appropriate destination store.\n"
+        "Possible stores include: Normal Chunk Store, Table Store, Clause Store, "
+        "Document Store, Image Store.\n"
+        "The destination should be selected based on the extracted content, not merely the image type.\n"
+        "- Normal Chunk Store: general policy/procedural text, paragraphs, prose.\n"
+        "- Table Store: structured tabular data with rows and columns.\n"
+        "- Clause Store: legal clauses, contractual obligations, terms.\n"
+        "- Document Store: research passages, academic content, citations, scientific text.\n"
+        "- Image Store: pure figures, diagrams, charts, illustrations with no dominant text.\n"
+    )
+
+    schema_block = build_vlm_schema_block()
+
+    response_format = (
+        "Respond with ONLY a JSON object — no markdown fences, no extra text — with exactly "
+        "these keys:\n"
+        '{"detected_store": "...", "structured_content": {...}, "ocr_text": "...", '
+        '"confidence": 0.0, "reason_for_store_selection": "..."}\n'
+        'detected_store = one of exactly: "Normal Chunk Store", "Table Store", "Clause Store", '
+        '"Document Store", "Image Store".\n'
+        "structured_content = a JSON *object* (not a string, not prose) whose shape matches the "
+        "schema for the chosen detected_store as listed above. The object must be fully populated "
+        "with every key the destination store expects. Do NOT produce a plain-text string here — "
+        "the downstream parser expects a JSON object. If the content genuinely cannot be "
+        "structured, fall back to a minimal object with at least one text field.\n"
+        "ocr_text = ALL text visible in the image, transcribed verbatim by you reading the image "
+        "directly. Use the raw OCR only to help disambiguate hard-to-read characters; this is "
+        "your own corrected, complete transcription of the visible text (empty string if the "
+        "image has no text).\n"
+        "confidence = a number between 0 and 1 for your store selection.\n"
+        "reason_for_store_selection = a brief justification."
+    )
+
+    return "\n".join([base, schema_block, response_format])
+
+
+#: Full VLM prompt assembled once at module import. The schema block is
+#: sourced from store_router.build_vlm_schema_block() so prompt and parsers
+#: share the same schema_hint strings and cannot drift.
+_VLM_PROMPT: str = _build_prompt()
 
 
 def analyze_image(png_bytes: bytes, raw_ocr_text: str) -> dict:
