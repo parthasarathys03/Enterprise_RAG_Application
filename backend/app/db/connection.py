@@ -56,6 +56,29 @@ def _get_valid_conn(pool: psycopg2.pool.ThreadedConnectionPool):
     return conn
 
 
+def _prepare_conn(conn) -> None:
+    """Pin search_path on the checked-out backend, then register pgvector.
+
+    Under the pgbouncer transaction pooler the connection's startup
+    ``options=-c search_path=...`` is not reliably applied to the backend that
+    serves register_vector's type lookup, so it intermittently fails with
+    "vector type not found in the database". Issuing an explicit SET inside the
+    open transaction (same backend) before register_vector makes the lookup
+    deterministic; a short retry covers the rare residual transient.
+    """
+    last_exc = None
+    for _ in range(3):
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"SET search_path TO {settings.SUPABASE_SCHEMA}, public")
+            register_vector(conn)
+            return
+        except psycopg2.ProgrammingError as exc:
+            last_exc = exc
+            conn.rollback()
+    raise last_exc
+
+
 @contextmanager
 def get_db() -> Generator[psycopg2.extensions.connection, None, None]:
     pool = get_pool()
@@ -68,7 +91,7 @@ def get_db() -> Generator[psycopg2.extensions.connection, None, None]:
     conn = None
     try:
         conn = _get_valid_conn(pool)
-        register_vector(conn)
+        _prepare_conn(conn)
         yield conn
         conn.commit()
     except Exception:
