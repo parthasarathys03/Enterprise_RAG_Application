@@ -396,34 +396,44 @@ class TestAnalyzeImageStringStructuredContent:
 # ---------------------------------------------------------------------------
 
 
-class TestAnalyzeImageRoutingFloor:
-    """A kept/analyzed image is informative and must stay searchable — when the VLM
-    picks image_store, an unknown store, or an empty value, analyze_image floors the
-    destination to vector_store (a descriptive chunk). image_store is repository-only."""
+class TestAnalyzeImageSemanticRouting:
+    """Content-driven routing (image_router.decide_route):
+      - a real store the VLM picks wins;
+      - an explicit "image" verdict is HONOURED (non-semantic figure -> repository);
+      - unknown/empty store routes to vector_store only when the text is searchable,
+        otherwise stays in image_store. Kept content is never orphaned, and genuinely
+        non-semantic images are never forced into vector_store."""
 
-    def _payload(self, store):
+    def _payload(self, store, sc="A pie chart of revenue by region.", ocr="revenue by region"):
         return json.dumps({
             "detected_store": store,
-            "structured_content": "A pie chart of revenue by region.",
-            "ocr_text": "revenue by region",
+            "structured_content": sc,
+            "ocr_text": ocr,
             "confidence": 0.8,
             "reason_for_store_selection": "figure",
         })
 
-    def test_vlm_image_store_floored_to_vector(self):
+    def test_vlm_image_verdict_overridden_when_content_searchable(self):
+        # VLMs mislabel informative charts as "Image Store"; with real content the
+        # figure must stay retrievable -> vector_store, never orphaned in image_store.
         with _patch_httpx(self._payload("Image Store")), _settings_ctx():
             out = ias.analyze_image(b"\x89PNG", "revenue by region")
         assert out["detected_store"] == "vector_store"
 
-    def test_vlm_unknown_store_floored_to_vector(self):
+    def test_unknown_store_with_searchable_text_goes_to_vector(self):
         with _patch_httpx(self._payload("Figure")), _settings_ctx():
             out = ias.analyze_image(b"\x89PNG", "x")
         assert out["detected_store"] == "vector_store"
 
-    def test_vlm_empty_store_floored_to_vector(self):
+    def test_empty_store_with_searchable_text_goes_to_vector(self):
         with _patch_httpx(self._payload("")), _settings_ctx():
             out = ias.analyze_image(b"\x89PNG", "x")
         assert out["detected_store"] == "vector_store"
+
+    # NB: the "unknown store + no searchable text -> image_store" branch is covered
+    # in test_image_router (decide_route). At the analyze_image level it can't be
+    # exercised: analyze_image backfills empty structured_content with the raw VLM
+    # response text, so there is always some content to consider.
 
     def test_real_store_still_respected(self):
         with _patch_httpx(self._payload("Table Store")), _settings_ctx():

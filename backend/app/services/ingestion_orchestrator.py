@@ -601,16 +601,22 @@ def _prepare_image_record(img, document_id: str, bucket: str, prefilter=None):
     if img.bbox:
         bbox = {"x1": img.bbox.x1, "y1": img.bbox.y1, "x2": img.bbox.x2, "y2": img.bbox.y2}
 
-    # OCR_ONLY images carry real document text (no visual structure) — route that
-    # text to vector_store so it stays searchable (Task 3: "images containing
-    # document text → vector_store"). SKIPPED images (logos/icons/blanks/etc.) are
-    # non-informative and stay in image_store as pure repository rows.
+    # OCR_ONLY images carry document text (no visual structure): route by content —
+    # genuinely searchable OCR goes to vector_store (Task 3), otherwise it stays a
+    # repository row. SKIPPED images (logos/icons/blanks/etc.) are non-informative
+    # and always stay in image_store as pure repository rows.
     if decision.processing_status == STATUS_OCR_ONLY:
+        from app.services.image_router import decide_route
+        _route = decide_route(
+            canonical_store="image_store",
+            structured_content=raw_ocr, ocr_text=raw_ocr,
+            confidence=0.0, vlm_succeeded=False, base_reason="OCR-only text label",
+        )
         fallback_analysis = {
             "structured_content": raw_ocr, "vlm_ocr_text": "",
-            "detected_store": "vector_store", "confidence": 0.0,
-            "reason_for_store_selection": "OCR-only text label routed to vector_store",
-            "content_type": "text",
+            "detected_store": _route.destination_store, "confidence": 0.0,
+            "reason_for_store_selection": _route.reason,
+            "content_type": _route.content_type,
         }
     else:
         fallback_analysis = {
@@ -682,14 +688,20 @@ def _run_vlm_for_pending(document_id: str, index: int, pending: dict) -> dict:
         return analyze_image(img.png_bytes, pending["raw_ocr"])
     except Exception as exc:
         logger.warning("[%s] analyze_image failed (img %d): %s", document_id, img.image_index, exc)
-        # Kept image, VLM crashed — keep its OCR text searchable in vector_store
-        # rather than orphaning it in image_store (consistent with analyze_image's
-        # own fail-open fallback).
+        # Kept image, VLM crashed — route by content: searchable OCR -> vector_store,
+        # otherwise keep it as a repository asset (never orphan informative content,
+        # never force noise into vector_store). Consistent with analyze_image's own
+        # content-driven fallback.
+        from app.services.image_router import decide_route
+        _r = decide_route(
+            canonical_store="image_store",
+            structured_content=pending["raw_ocr"], ocr_text=pending["raw_ocr"],
+            confidence=0.0, vlm_succeeded=False, base_reason="VLM analyze failed",
+        )
         return {
             "structured_content": pending["raw_ocr"], "vlm_ocr_text": "",
-            "detected_store": "vector_store", "confidence": 0.0,
-            "reason_for_store_selection": "analyze failed; routed OCR to vector_store",
-            "content_type": "text",
+            "detected_store": _r.destination_store, "confidence": 0.0,
+            "reason_for_store_selection": _r.reason, "content_type": _r.content_type,
         }
 
 

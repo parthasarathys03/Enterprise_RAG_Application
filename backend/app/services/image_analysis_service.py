@@ -18,6 +18,7 @@ import re
 import httpx
 
 from app.services.store_router import build_vlm_schema_block
+from app.services.image_router import decide_route
 
 logger = logging.getLogger(__name__)
 
@@ -268,18 +269,23 @@ def analyze_image(png_bytes: bytes, raw_ocr_text: str) -> dict:
     """
     from app.config import settings
 
-    # analyze_image only runs for KEPT (informative) images. Such an image must
-    # remain searchable, so even when the VLM can't run we route the OCR text as a
-    # descriptive representation into vector_store — never image_store (which is a
-    # pure repository for skipped images + raw assets). If OCR is empty there is no
-    # content to make searchable and the downstream copy step skips it harmlessly.
+    # analyze_image only runs for KEPT (informative) images. With no valid VLM
+    # decision we route purely by content: OCR text that is genuinely searchable
+    # goes to vector_store; if there is no meaningful text the image stays a pure
+    # repository asset in image_store (never orphaned informative content, never
+    # forced noise into vector_store).
+    _fb_route = decide_route(
+        canonical_store="image_store",
+        structured_content=raw_ocr_text or "", ocr_text=raw_ocr_text or "",
+        confidence=0.0, vlm_succeeded=False, base_reason="VLM unavailable",
+    )
     _fallback = {
         "structured_content": raw_ocr_text or "",
         "vlm_ocr_text": "",
-        "detected_store": "vector_store",
+        "detected_store": _fb_route.destination_store,
         "confidence": 0.0,
-        "reason_for_store_selection": "VLM unavailable; routed OCR text to vector_store",
-        "content_type": "text",
+        "reason_for_store_selection": _fb_route.reason,
+        "content_type": _fb_route.content_type,
     }
 
     if not settings.GEMMA4_BASE_URL:
@@ -347,15 +353,6 @@ def analyze_image(png_bytes: bytes, raw_ocr_text: str) -> dict:
         else:
             vlm_ocr_text = str(raw_vlm_ocr).strip()
 
-        # --- detected_store ---
-        raw_store = str(data.get("detected_store", "")).strip()
-        detected_store = _canonical_store(raw_store) if raw_store else "vector_store"
-        # Floor: this image was kept and analyzed, so it is informative and must be
-        # searchable. It never stays in image_store — if the VLM picked image_store
-        # (or an unknown/empty store), fall back to a descriptive vector_store chunk.
-        if detected_store == "image_store":
-            detected_store = "vector_store"
-
         # --- confidence ---
         try:
             confidence = float(data.get("confidence", 0.0))
@@ -366,13 +363,28 @@ def analyze_image(png_bytes: bytes, raw_ocr_text: str) -> dict:
         # --- reason_for_store_selection ---
         reason = str(data.get("reason_for_store_selection", "")).strip()
 
+        # --- routing decision (explicit, content-driven) ---
+        # A real store the VLM picked wins; an explicit "image" verdict is honoured
+        # (non-semantic figure -> repository); otherwise route by whether the
+        # extracted content is genuinely searchable. See image_router.decide_route.
+        raw_store = str(data.get("detected_store", "")).strip()
+        canonical = _canonical_store(raw_store) if raw_store else "image_store"
+        route = decide_route(
+            canonical_store=canonical,
+            structured_content=structured_content,
+            ocr_text=vlm_ocr_text or raw_ocr_text or "",
+            confidence=confidence,
+            vlm_succeeded=True,
+            base_reason=reason,
+        )
+
         return {
             "structured_content": structured_content,
             "vlm_ocr_text": vlm_ocr_text,
-            "detected_store": detected_store,
-            "confidence": confidence,
-            "reason_for_store_selection": reason,
-            "content_type": _content_type_from_store(detected_store),
+            "detected_store": route.destination_store,
+            "confidence": route.confidence,
+            "reason_for_store_selection": route.reason,
+            "content_type": route.content_type,
         }
 
     except Exception as exc:
