@@ -7,6 +7,10 @@ import {
   ScanText,
   ChevronDown,
   Loader2,
+  Zap,
+  Filter,
+  Eye,
+  SkipForward,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useDocumentImages } from "@/hooks/useDocuments";
@@ -222,9 +226,43 @@ interface ImageCardProps {
   item: DocumentImage;
 }
 
+// Status chip styling per processing_status value.
+const STATUS_STYLE: Record<
+  DocumentImage["processing_status"],
+  { label: string; className: string }
+> = {
+  VLM_PROCESSED: {
+    label: "VLM",
+    className:
+      "bg-green-50 dark:bg-green-950 text-green-600 dark:text-green-300 border-green-100 dark:border-green-900",
+  },
+  OCR_ONLY: {
+    label: "OCR only",
+    className:
+      "bg-amber-50 dark:bg-amber-950 text-amber-600 dark:text-amber-300 border-amber-100 dark:border-amber-900",
+  },
+  SKIPPED: {
+    label: "Skipped",
+    className:
+      "bg-gray-50 dark:bg-gray-800 text-gray-500 dark:text-gray-400 border-gray-200 dark:border-gray-700",
+  },
+};
+
 function ImageCard({ item }: ImageCardProps) {
-  const { image_index, page_number, width, height, image_url } = item;
+  const {
+    image_index,
+    page_number,
+    width,
+    height,
+    image_url,
+    processing_status,
+    skip_reason,
+    filter_stage,
+    image_type,
+  } = item;
   const { caption, ocr } = parseImageMeta(item.caption, item.ocr_text);
+  const statusStyle = STATUS_STYLE[processing_status];
+  const isVlmProcessed = processing_status === "VLM_PROCESSED";
 
   return (
     <div className="rounded-lg border border-gray-100 dark:border-gray-800 bg-white dark:bg-gray-900 overflow-hidden">
@@ -249,13 +287,36 @@ function ImageCard({ item }: ImageCardProps) {
           <span className="text-[10px] rounded px-1 border border-gray-100 dark:border-gray-800 text-gray-500 dark:text-gray-400">
             #{image_index}
           </span>
+          {statusStyle && (
+            <span className={cn("text-[10px] rounded px-1 border", statusStyle.className)}>
+              {statusStyle.label}
+            </span>
+          )}
+          {image_type && (
+            <span className="text-[10px] rounded px-1 border border-purple-100 dark:border-purple-900 bg-purple-50 dark:bg-purple-950 text-purple-500 dark:text-purple-300">
+              {image_type}
+            </span>
+          )}
         </div>
 
-        {/* Caption */}
-        {caption ? (
-          <CaptionBlock caption={caption} />
+        {/* Caption / skip reason */}
+        {isVlmProcessed ? (
+          caption ? (
+            <CaptionBlock caption={caption} />
+          ) : (
+            <p className="text-xs text-gray-400 dark:text-gray-600 italic">No caption</p>
+          )
         ) : (
-          <p className="text-xs text-gray-400 dark:text-gray-600 italic">No caption</p>
+          <div>
+            <p className="text-xs text-gray-500 dark:text-gray-400 italic">
+              {skip_reason || "Skipped before VLM analysis"}
+            </p>
+            {filter_stage && (
+              <span className="text-[10px] text-gray-400 dark:text-gray-600">
+                via {filter_stage}
+              </span>
+            )}
+          </div>
         )}
 
         {/* OCR disclosure */}
@@ -289,6 +350,7 @@ export function ImagesDetail({ doc }: Props) {
 
   const total = data?.total ?? 0;
   const progress = Math.round(doc.stage_progress ?? 0);
+  const metrics = data?.metrics;
 
   return (
     <div>
@@ -318,10 +380,59 @@ export function ImagesDetail({ doc }: Props) {
       {/* Body */}
       <div className="px-4 py-3 space-y-3">
         <p className="text-[11px] text-gray-500 dark:text-gray-400">
-          Each figure is cropped, OCR&apos;d, analyzed by Gemma-4 vision into
-          retrieval-ready structured content, embedded (BGE-1024) and saved to
-          image_store — appearing here as each one finishes.
+          Each figure is cropped and pre-filtered to skip decorative or junk
+          images (icons, logos, blanks, duplicates); the rest are OCR&apos;d
+          and/or analyzed by Gemma-4 vision into retrieval-ready structured
+          content, embedded (BGE-1024) and saved to image_store — appearing
+          here as each one finishes.
         </p>
+
+        {/* Metrics summary bar */}
+        {metrics && metrics.total > 0 && (
+          <div className="rounded-lg border border-gray-100 dark:border-gray-800 bg-gray-50/60 dark:bg-gray-800/40 px-2.5 py-2 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="flex items-center gap-1 text-[10px] rounded px-1.5 border border-gray-200 dark:border-gray-700 text-gray-500 dark:text-gray-400">
+                Total {metrics.total}
+              </span>
+              <span className="flex items-center gap-1 text-[10px] rounded px-1.5 border bg-green-50 dark:bg-green-950 text-green-600 dark:text-green-300 border-green-100 dark:border-green-900">
+                <Eye className="h-2.5 w-2.5" />
+                VLM {metrics.vlm_processed}
+              </span>
+              {metrics.ocr_only > 0 && (
+                <span className="flex items-center gap-1 text-[10px] rounded px-1.5 border bg-amber-50 dark:bg-amber-950 text-amber-600 dark:text-amber-300 border-amber-100 dark:border-amber-900">
+                  <ScanText className="h-2.5 w-2.5" />
+                  OCR only {metrics.ocr_only}
+                </span>
+              )}
+              <span className="flex items-center gap-1 text-[10px] rounded px-1.5 border bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400 border-gray-200 dark:border-gray-700">
+                <SkipForward className="h-2.5 w-2.5" />
+                Skipped {metrics.skipped}
+              </span>
+              <span className="flex items-center gap-1 text-[10px] rounded px-1.5 border bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300 border-indigo-200 dark:border-indigo-900 font-semibold">
+                <Zap className="h-2.5 w-2.5" />
+                {metrics.vlm_avoided_pct}% VLM avoided
+              </span>
+            </div>
+            {Object.keys(metrics.by_stage).length > 0 && (
+              <div className="flex items-center gap-1 text-[10px] text-gray-400 dark:text-gray-500">
+                <Filter className="h-2.5 w-2.5 shrink-0" />
+                <span>
+                  decided at —{" "}
+                  {Object.entries(metrics.by_stage)
+                    .map(([stage, count]) => `${stage} ×${count}`)
+                    .join(" · ")}
+                </span>
+              </div>
+            )}
+            {Object.keys(metrics.by_type).length > 0 && (
+              <div className="text-[10px] text-gray-400 dark:text-gray-500 pl-[15px]">
+                {Object.entries(metrics.by_type)
+                  .map(([type, count]) => `${type} ×${count}`)
+                  .join(" · ")}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* First load, nothing yet */}
         {isLoading && total === 0 && (
