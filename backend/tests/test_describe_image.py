@@ -16,8 +16,10 @@ def _gemma_response(content: str):
 # ---------------------------------------------------------------------------
 
 def test_analyze_image_parses_all_new_keys():
+    # Structured table content (JSON rows) is classified structured_table -> table_store.
+    sc = json.dumps({"headers": ["Q", "Rev"], "rows": [["Q1", "100"], ["Q2", "200"]]})
     payload = json.dumps({
-        "structured_content": "Revenue table Q1=100 Q2=200",
+        "structured_content": sc,
         "ocr_text": "Q1 100 Q2 200",
         "detected_store": "Table Store",
         "confidence": 0.92,
@@ -33,7 +35,7 @@ def test_analyze_image_parses_all_new_keys():
             s.GEMMA4_MODEL_NAME = "gemma-4-27b-it"
             s.GEMMA4_TIMEOUT_SECONDS = 30
             out = ias.analyze_image(b"\x89PNG-fake", "Q1 100 Q2 200")
-    assert out["structured_content"] == "Revenue table Q1=100 Q2=200"
+    assert out["structured_content"] == sc
     assert out["vlm_ocr_text"] == "Q1 100 Q2 200"
     assert out["detected_store"] == "table_store"
     assert abs(out["confidence"] - 0.92) < 1e-6
@@ -93,10 +95,11 @@ def test_analyze_image_no_endpoint_returns_fallback():
         s.GEMMA4_BASE_URL = ""
         out = ias.analyze_image(b"\x89PNG-fake", raw_ocr)
     assert out["structured_content"] == raw_ocr
-    assert out["detected_store"] == "image_store"
+    # A kept image stays searchable: OCR text routes to vector_store, not image_store.
+    assert out["detected_store"] == "vector_store"
     assert out["confidence"] == 0.0
     assert "reason_for_store_selection" in out
-    assert out["content_type"] == "figure"
+    assert out["content_type"] == "text"
 
 
 def test_analyze_image_no_endpoint_empty_ocr_returns_empty_structured_content():
@@ -104,6 +107,8 @@ def test_analyze_image_no_endpoint_empty_ocr_returns_empty_structured_content():
         s.GEMMA4_BASE_URL = ""
         out = ias.analyze_image(b"\x89PNG-fake", "")
     assert out["structured_content"] == ""
+    # No VLM decision AND no meaningful OCR text -> nothing searchable, so it stays a
+    # pure repository asset in image_store (not forced into vector_store).
     assert out["detected_store"] == "image_store"
 
 

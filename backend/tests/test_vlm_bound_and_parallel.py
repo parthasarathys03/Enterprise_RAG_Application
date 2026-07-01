@@ -238,7 +238,10 @@ def test_vlm_exception_falls_back_without_aborting_others(monkeypatch):
     failed = [r for r in records if r["image_index"] == 1]
     assert len(failed) == 1
     assert failed[0]["structured_content"] == "raw-ocr"   # fallback to raw OCR
-    assert failed[0]["image_metadata"]["reason_for_store_selection"] == "analyze failed"
+    # VLM crashed and the short OCR ("raw-ocr", < searchable threshold) isn't worth
+    # indexing -> stays a repository asset in image_store (content-driven, not forced).
+    assert failed[0]["detected_store"] == "image_store"
+    assert "analyze failed" in failed[0]["image_metadata"]["reason_for_store_selection"]
 
 
 def test_dedup_preserved_with_sequential_prefilter(monkeypatch):

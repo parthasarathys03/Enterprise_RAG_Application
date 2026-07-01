@@ -373,6 +373,29 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                     logger.warning("[%s] table crop upload failed (%d): %s", document_id, t.table_index, exc)
 
         stored_ids = store_chunks(
+        # Task 1: reconstruct table crops with the VLM (original image + Docling text
+        # as OCR evidence) so table_store receives clean structured rows/cells rather
+        # than raw OCR / TableFormer output. Mutates parsed_doc.tables in place; on any
+        # failure the Docling extraction is kept (no regression). Bounded-parallel.
+        table_vlm_analyses: dict = {}
+        if any(getattr(t, "image_png_bytes", None) for t in parsed_doc.tables):
+            try:
+                from app.services.table_reconstruction import reconstruct_tables_with_vlm
+                table_vlm_analyses = reconstruct_tables_with_vlm(
+                    parsed_doc, max_workers=_settings.VLM_MAX_CONCURRENCY,
+                )
+            except Exception as _tv_exc:
+                logger.warning("[%s] table-crop VLM reconstruction failed (non-fatal): %s",
+                               document_id, _tv_exc)
+            # Enrich the image_store repository row with the VLM output when present.
+            for _r in table_image_records:
+                _a = table_vlm_analyses.get(_r["table_index"])
+                if _a and _a.get("structured_content"):
+                    _r["vlm_ocr_text"] = _a.get("vlm_ocr_text", "") or _r.get("ocr_text", "")
+                    _r["structured_content"] = _a.get("structured_content", "")
+                    _r["processing_status"] = "VLM_PROCESSED"
+
+        store_chunks(
             document_id=document_id,
             document_type=router_result.document_type,
             chunks=chunks,
@@ -655,13 +678,30 @@ def _prepare_image_record(img, document_id: str, bucket: str, prefilter=None):
     if img.bbox:
         bbox = {"x1": img.bbox.x1, "y1": img.bbox.y1, "x2": img.bbox.x2, "y2": img.bbox.y2}
 
-    fallback_content = raw_ocr if decision.processing_status == STATUS_OCR_ONLY else ""
-    fallback_analysis = {
-        "structured_content": fallback_content, "vlm_ocr_text": "",
-        "detected_store": "image_store", "confidence": 0.0,
-        "reason_for_store_selection": decision.skip_reason or "pre-filtered (no VLM)",
-        "content_type": ("text" if decision.processing_status == STATUS_OCR_ONLY else "figure"),
-    }
+    # OCR_ONLY images carry document text (no visual structure): route by content —
+    # genuinely searchable OCR goes to vector_store (Task 3), otherwise it stays a
+    # repository row. SKIPPED images (logos/icons/blanks/etc.) are non-informative
+    # and always stay in image_store as pure repository rows.
+    if decision.processing_status == STATUS_OCR_ONLY:
+        from app.services.image_router import decide_route
+        _route = decide_route(
+            canonical_store="image_store",
+            structured_content=raw_ocr, ocr_text=raw_ocr,
+            confidence=0.0, vlm_succeeded=False, base_reason="OCR-only text label",
+        )
+        fallback_analysis = {
+            "structured_content": raw_ocr, "vlm_ocr_text": "",
+            "detected_store": _route.destination_store, "confidence": 0.0,
+            "reason_for_store_selection": _route.reason,
+            "content_type": _route.content_type,
+        }
+    else:
+        fallback_analysis = {
+            "structured_content": "", "vlm_ocr_text": "",
+            "detected_store": "image_store", "confidence": 0.0,
+            "reason_for_store_selection": decision.skip_reason or "pre-filtered (skipped)",
+            "content_type": "figure",
+        }
 
     return {
         "img": img,
@@ -725,10 +765,20 @@ def _run_vlm_for_pending(document_id: str, index: int, pending: dict) -> dict:
         return analyze_image(img.png_bytes, pending["raw_ocr"])
     except Exception as exc:
         logger.warning("[%s] analyze_image failed (img %d): %s", document_id, img.image_index, exc)
+        # Kept image, VLM crashed — route by content: searchable OCR -> vector_store,
+        # otherwise keep it as a repository asset (never orphan informative content,
+        # never force noise into vector_store). Consistent with analyze_image's own
+        # content-driven fallback.
+        from app.services.image_router import decide_route
+        _r = decide_route(
+            canonical_store="image_store",
+            structured_content=pending["raw_ocr"], ocr_text=pending["raw_ocr"],
+            confidence=0.0, vlm_succeeded=False, base_reason="VLM analyze failed",
+        )
         return {
             "structured_content": pending["raw_ocr"], "vlm_ocr_text": "",
-            "detected_store": "image_store", "confidence": 0.0,
-            "reason_for_store_selection": "analyze failed", "content_type": "figure",
+            "detected_store": _r.destination_store, "confidence": 0.0,
+            "reason_for_store_selection": _r.reason, "content_type": _r.content_type,
         }
 
 

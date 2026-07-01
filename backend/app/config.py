@@ -139,6 +139,12 @@ class Settings(BaseSettings):
     # Max VLM image analyses in flight at once during ingestion. Bounds pressure on
     # the CDAC endpoint while still overlapping the per-image latency. 1 = sequential.
     VLM_MAX_CONCURRENCY: int = 4
+    # Run the VLM on Docling-extracted table crops (image + Docling text as OCR
+    # evidence) to reconstruct a clean structured table — correct OCR errors,
+    # recover missing values, rebuild merged cells. VLM output becomes authoritative
+    # for table_store; on any failure the original Docling extraction is kept (no
+    # regression). False restores the pre-VLM table-crop behaviour.
+    TABLE_VLM_RECONSTRUCT: bool = True
     # Max characters of retrieved context assembled into a synthesis prompt. Keeps
     # the Gemma prompt within a safe context budget (~4 chars/token heuristic).
     SYNTHESIS_CONTEXT_MAX_CHARS: int = 12000

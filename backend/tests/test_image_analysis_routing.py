@@ -328,14 +328,16 @@ class TestAnalyzeImageDocumentStore:
 
 
 class TestAnalyzeImageFallback:
-    """When GEMMA4_BASE_URL is empty, analyze_image must return image_store fallback."""
+    """When GEMMA4_BASE_URL is empty, analyze_image still keeps the kept image
+    searchable: it routes the raw OCR text to vector_store (never image_store,
+    which is a pure repository for skipped images)."""
 
-    def test_returns_image_store(self):
+    def test_returns_vector_store(self):
         with patch("app.config.settings", GEMMA4_BASE_URL=""):
             out = ias.analyze_image(b"\x89PNG", "ocr text here")
-        assert out["detected_store"] == "image_store"
+        assert out["detected_store"] == "vector_store"
         assert out["confidence"] == 0.0
-        assert out["content_type"] == "figure"
+        assert out["content_type"] == "text"
 
     def test_structured_content_is_raw_ocr(self):
         raw_ocr = "fallback ocr text"
@@ -386,4 +388,62 @@ class TestAnalyzeImageStringStructuredContent:
             with _settings_ctx():
                 out = ias.analyze_image(b"\x89PNG", "data governance")
         assert out["structured_content"] == "Policy section about data governance and retention."
+        assert out["detected_store"] == "vector_store"
+
+
+# ---------------------------------------------------------------------------
+# analyze_image — routing floor (kept images never resolve to image_store)
+# ---------------------------------------------------------------------------
+
+
+class TestAnalyzeImageSemanticRouting:
+    """Content-driven routing (image_router.decide_route):
+      - a real store the VLM picks wins;
+      - an explicit "image" verdict is HONOURED (non-semantic figure -> repository);
+      - unknown/empty store routes to vector_store only when the text is searchable,
+        otherwise stays in image_store. Kept content is never orphaned, and genuinely
+        non-semantic images are never forced into vector_store."""
+
+    def _payload(self, store, sc="A pie chart of revenue by region.", ocr="revenue by region"):
+        return json.dumps({
+            "detected_store": store,
+            "structured_content": sc,
+            "ocr_text": ocr,
+            "confidence": 0.8,
+            "reason_for_store_selection": "figure",
+        })
+
+    def test_vlm_image_verdict_overridden_when_content_searchable(self):
+        # VLMs mislabel informative charts as "Image Store"; with real content the
+        # figure must stay retrievable -> vector_store, never orphaned in image_store.
+        with _patch_httpx(self._payload("Image Store")), _settings_ctx():
+            out = ias.analyze_image(b"\x89PNG", "revenue by region")
+        assert out["detected_store"] == "vector_store"
+
+    def test_unknown_store_with_searchable_text_goes_to_vector(self):
+        with _patch_httpx(self._payload("Figure")), _settings_ctx():
+            out = ias.analyze_image(b"\x89PNG", "x")
+        assert out["detected_store"] == "vector_store"
+
+    def test_empty_store_with_searchable_text_goes_to_vector(self):
+        with _patch_httpx(self._payload("")), _settings_ctx():
+            out = ias.analyze_image(b"\x89PNG", "x")
+        assert out["detected_store"] == "vector_store"
+
+    # NB: the "unknown store + no searchable text -> image_store" branch is covered
+    # in test_image_router (decide_route). At the analyze_image level it can't be
+    # exercised: analyze_image backfills empty structured_content with the raw VLM
+    # response text, so there is always some content to consider.
+
+    def test_structured_table_content_goes_to_table_store(self):
+        # Real structured table content (JSON rows) is classified structured_table.
+        sc = json.dumps({"headers": ["Q", "Rev"], "rows": [["Q1", "100"], ["Q2", "200"]]})
+        with _patch_httpx(self._payload("Table Store", sc=sc)), _settings_ctx():
+            out = ias.analyze_image(b"\x89PNG", "x")
+        assert out["detected_store"] == "table_store"
+
+    def test_table_label_without_structure_goes_to_vector(self):
+        # VLM claims a table but emits only prose (no rows) -> mixed -> vector_store.
+        with _patch_httpx(self._payload("Table Store", sc="just a paragraph of prose here")), _settings_ctx():
+            out = ias.analyze_image(b"\x89PNG", "x")
         assert out["detected_store"] == "vector_store"
