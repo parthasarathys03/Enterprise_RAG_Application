@@ -105,9 +105,9 @@ def test_analyze_image_no_endpoint_empty_ocr_returns_empty_structured_content():
         s.GEMMA4_BASE_URL = ""
         out = ias.analyze_image(b"\x89PNG-fake", "")
     assert out["structured_content"] == ""
-    # Floor is vector_store even with empty OCR; empty content is simply skipped by
-    # the downstream copy step, so nothing informative is orphaned.
-    assert out["detected_store"] == "vector_store"
+    # No VLM decision AND no meaningful OCR text -> nothing searchable, so it stays a
+    # pure repository asset in image_store (not forced into vector_store).
+    assert out["detected_store"] == "image_store"
 
 
 # ---------------------------------------------------------------------------
