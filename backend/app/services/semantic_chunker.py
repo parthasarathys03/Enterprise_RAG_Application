@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Callable, Sequence
+from typing import Callable, Optional, Sequence
 
 import numpy as np
 
@@ -111,11 +111,47 @@ def _find_breakpoints(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Token counting (reuse chunker's whitespace approximation)
+# Token counting
 # ─────────────────────────────────────────────────────────────────────────────
+#
+# Two counters are available:
+#   - _word_count_approx: legacy whitespace-word approximation.
+#   - default_token_counter: real BGE subword tokenizer (embedding_service),
+#     used when settings.CHUNK_USE_REAL_TOKENIZER is True.
+#
+# All public functions below accept an optional ``token_counter`` callable
+# (Callable[[str], int]) so tests can inject a fake counter and avoid loading
+# the 1.3 GB BGE model. When not provided, the module picks the counter based
+# on the config flag at call time (not at import time).
 
-def _token_count(text: str) -> int:
+TokenCounterFn = Callable[[str], int]
+
+
+def _word_count_approx(text: str) -> int:
     return max(1, len(text.split()))
+
+
+def default_token_counter(text: str) -> int:
+    """Real BGE subword token counter, gated by settings.CHUNK_USE_REAL_TOKENIZER.
+
+    Falls back to the legacy whitespace approximation when the flag is False,
+    so existing behaviour is preserved exactly unless explicitly opted in.
+    """
+    if not settings.CHUNK_USE_REAL_TOKENIZER:
+        return _word_count_approx(text)
+    from app.services import embedding_service
+    return max(1, embedding_service.count_tokens(text))
+
+
+def _resolve_counter(token_counter: Optional[TokenCounterFn]) -> TokenCounterFn:
+    return token_counter if token_counter is not None else default_token_counter
+
+
+# Backward-compatible alias — legacy internal callers/tests may still reference
+# this name; it now honours the injected counter path only when called directly
+# with no override, defaulting to the whitespace approximation.
+def _token_count(text: str) -> int:
+    return _word_count_approx(text)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -128,6 +164,7 @@ def split_sentences_semantically(
     percentile: int,
     max_tokens: int,
     min_tokens: int,
+    token_counter: Optional[TokenCounterFn] = None,
 ) -> list[list[str]]:
     """Split ``sentences`` into variable-size groups using embedding distances.
 
@@ -147,6 +184,9 @@ def split_sentences_semantically(
         percentile: Cosine-distance percentile threshold.
         max_tokens: Hard ceiling; chunks exceeding this are force-split.
         min_tokens: Chunks below this are merged into previous.
+        token_counter: Optional injected Callable[[str], int]. Defaults to
+            ``default_token_counter`` (real BGE tokenizer when
+            CHUNK_USE_REAL_TOKENIZER is True, else whitespace word-count).
 
     Returns:
         List of sentence groups.  Each group is a non-empty list of sentence
@@ -154,6 +194,8 @@ def split_sentences_semantically(
     """
     if not sentences:
         return []
+
+    counter = _resolve_counter(token_counter)
 
     # ── Step 1: initial semantic breakpoints ──────────────────────────────────
     starts = _find_breakpoints(sentences, embed_fn, percentile)
@@ -165,18 +207,55 @@ def split_sentences_semantically(
         groups.append(sentences[start:end])
 
     # ── Step 2: enforce CHUNK_MAX_TOKENS ceiling ──────────────────────────────
-    groups = _enforce_max_tokens(groups, embed_fn, max_tokens)
+    groups = _enforce_max_tokens(groups, embed_fn, max_tokens, token_counter=counter)
 
     # ── Step 3: merge tiny chunks into neighbour ──────────────────────────────
-    groups = _merge_small_chunks(groups, min_tokens)
+    groups = _merge_small_chunks(groups, min_tokens, token_counter=counter)
 
     return [g for g in groups if g]  # safety: drop accidental empties
+
+
+def _hard_split_sentence(sentence: str, max_tokens: int, token_counter: TokenCounterFn) -> list[str]:
+    """Split a single indivisible sentence into whitespace-bounded pieces,
+    each with token_counter(piece) <= max_tokens.
+
+    Guarantees termination and never drops text. Used when a "group" cannot
+    be split further because it is already a single sentence yet still
+    exceeds the max-token ceiling (e.g. one giant run-on sentence/paragraph
+    with no punctuation).
+    """
+    words = sentence.split()
+    if not words:
+        return [sentence] if sentence else []
+
+    pieces: list[str] = []
+    current: list[str] = []
+
+    for word in words:
+        candidate = current + [word]
+        if current and token_counter(" ".join(candidate)) > max_tokens:
+            pieces.append(" ".join(current))
+            current = [word]
+        else:
+            current = candidate
+
+    if current:
+        pieces.append(" ".join(current))
+
+    # Safety net: if a single word itself exceeds max_tokens (real tokenizer,
+    # long token), or the loop somehow produced nothing, fall back to the
+    # original sentence as one piece rather than dropping text or looping.
+    if not pieces:
+        pieces = [sentence]
+
+    return pieces
 
 
 def _enforce_max_tokens(
     groups: list[list[str]],
     embed_fn: EmbedFn,
     max_tokens: int,
+    token_counter: Optional[TokenCounterFn] = None,
 ) -> list[list[str]]:
     """Force-split any group that exceeds max_tokens.
 
@@ -184,12 +263,25 @@ def _enforce_max_tokens(
     highest-distance interior boundary; cut there and recurse until all pieces
     fit.  If all interior distances are equal (degenerate), split at the
     midpoint to avoid an infinite loop.
+
+    Degenerate case: if the oversized group is already a single sentence
+    (cannot be split at a sentence boundary), hard-split it on whitespace
+    into token-bounded pieces so no chunk silently exceeds CHUNK_MAX_TOKENS.
     """
+    counter = _resolve_counter(token_counter)
     result: list[list[str]] = []
     for group in groups:
         text = " ".join(group)
-        if _token_count(text) <= max_tokens or len(group) <= 1:
+        if counter(text) <= max_tokens:
             result.append(group)
+            continue
+
+        if len(group) <= 1:
+            # Single indivisible sentence still over the limit — hard-split
+            # on whitespace so the ceiling is guaranteed, never dropping text.
+            sentence = group[0] if group else ""
+            pieces = _hard_split_sentence(sentence, max_tokens, counter)
+            result.extend([p] for p in pieces)
             continue
 
         # Find the best interior cut point
@@ -198,8 +290,8 @@ def _enforce_max_tokens(
         right = group[cut:]
 
         # Recurse on each half
-        result.extend(_enforce_max_tokens([left], embed_fn, max_tokens))
-        result.extend(_enforce_max_tokens([right], embed_fn, max_tokens))
+        result.extend(_enforce_max_tokens([left], embed_fn, max_tokens, token_counter=counter))
+        result.extend(_enforce_max_tokens([right], embed_fn, max_tokens, token_counter=counter))
 
     return result
 
@@ -230,6 +322,7 @@ def _best_interior_cut(group: list[str], embed_fn: EmbedFn) -> int:
 def _merge_small_chunks(
     groups: list[list[str]],
     min_tokens: int,
+    token_counter: Optional[TokenCounterFn] = None,
 ) -> list[list[str]]:
     """Merge groups below min_tokens into the immediately preceding group.
 
@@ -238,10 +331,12 @@ def _merge_small_chunks(
     if not groups:
         return []
 
+    counter = _resolve_counter(token_counter)
+
     merged: list[list[str]] = []
     for group in groups:
         text = " ".join(group)
-        if _token_count(text) < min_tokens and merged:
+        if counter(text) < min_tokens and merged:
             # Append to previous chunk
             merged[-1].extend(group)
         else:
@@ -249,7 +344,7 @@ def _merge_small_chunks(
 
     # Edge case: first chunk was tiny and had no predecessor — check again
     # after the forward merge pass.
-    if len(merged) >= 2 and _token_count(" ".join(merged[0])) < min_tokens:
+    if len(merged) >= 2 and counter(" ".join(merged[0])) < min_tokens:
         merged[1] = merged[0] + merged[1]
         merged = merged[1:]
 

@@ -158,35 +158,47 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                     len(parsed_doc.text_blocks), len(parsed_doc.tables))
 
         # ── Stage 1b: IMAGES (extract → OCR + VLM extraction → upload → embed → store) ──
-        # Stored INCREMENTALLY — one image at a time — so the UI's Image Analysis
-        # panel renders each figure the moment it's done instead of waiting the
-        # full ~Ns for the whole batch. progress climbs 0→100 across the N images.
+        # Phase 1 (pre-filter + OCR + upload) runs sequentially per image so the
+        # ImagePrefilter's stateful duplicate detection stays deterministic.
+        # Phase 2 (the slow VLM network call) runs with bounded concurrency
+        # (VLM_MAX_CONCURRENCY) via a ThreadPoolExecutor; DB rows are inserted
+        # once all VLM results are gathered. progress climbs 0→100 across the
+        # N images as each one's VLM call (or fallback) completes.
         if parsed_doc.images:
             job_repo.update_job(job_id, "images", progress=0)
             t0 = time.monotonic()
             try:
                 from app.config import settings as _settings
                 from app.services.storage_service import clear_document_images, append_images
-                from app.services.image_prefilter import ImagePrefilter
 
                 bucket = _settings.SUPABASE_STORAGE_BUCKET
                 n_images = len(parsed_doc.images)
                 clear_document_images(document_id)   # once — appends below survive
-                prefilter = ImagePrefilter()         # one per doc (duplicate detection state)
-                stored = 0
-                for i, img in enumerate(parsed_doc.images):
-                    res = _build_one_image_record(img, document_id, bucket, prefilter)
-                    if res is not None:
-                        rec, _embed_text = res
-                        # image_store is a pure repository — no embedding here.
-                        # The destination-store embedding is generated later in
-                        # store_image_derived_chunks from the destination content.
-                        append_images(document_id, [rec])       # no clear — append
-                        stored += 1
-                    # bump progress after every image so the UI count climbs live
+
+                # bump progress after every finished image so the UI count climbs
+                # live. With VLM_MAX_CONCURRENCY > 1 this fires in VLM-completion
+                # order rather than original image order — fine, since progress
+                # is a count, not a per-index stream.
+                _done = {"n": 0}
+
+                def _on_record(_i, _res):
+                    _done["n"] += 1
                     job_repo.update_job(
-                        job_id, "images", progress=round((i + 1) / n_images * 100),
+                        job_id, "images", progress=round(_done["n"] / n_images * 100),
                     )
+
+                records, _embed_texts = _build_image_records_parallel(
+                    parsed_doc, document_id, bucket,
+                    on_record=_on_record,
+                    max_workers=_settings.VLM_MAX_CONCURRENCY,
+                )
+                # image_store is a pure repository — no embedding here. The
+                # destination-store embedding is generated later in
+                # store_image_derived_chunks from the destination content.
+                stored = 0
+                for rec in records:
+                    append_images(document_id, [rec])   # no clear — append
+                    stored += 1
                 if stored:
                     logger.info("[%s] Stored %d/%d images (incremental)", document_id, stored, n_images)
                 else:
@@ -606,56 +618,29 @@ def _build_graph_inputs(parsed_doc, document_id: str, filename: str, doc_type: s
     return doc_meta, entities
 
 
-def _build_one_image_record(img, document_id: str, bucket: str, prefilter=None):
-    """Pre-filter + (conditional) OCR/VLM + upload for a SINGLE extracted image.
+def _prepare_image_record(img, document_id: str, bucket: str, prefilter=None):
+    """Phase 1 (sequential): pre-filter + OCR + upload for a SINGLE extracted image.
 
-    Returns (record, embed_text) or None when the image must be skipped
-    (e.g. its upload failed). Per-image failures are non-fatal.
+    Runs everything that must stay deterministic/sequential per document —
+    in particular the ImagePrefilter's stateful perceptual-hash duplicate
+    detection — and everything cheap (OCR, upload). Does NOT call the VLM.
 
-    Steps:
-    1. Pre-filter (image_prefilter): decides SKIP / OCR_ONLY / VLM_PROCESSED.
-       OCR runs INSIDE the prefilter, and only after the Stage-1 technical filter
-       passes, so junk images cost neither OCR nor VLM.
-    2. VLM analysis (image_analysis_service.analyze_image) ONLY when the decision
-       is VLM_PROCESSED. SKIPPED / OCR_ONLY images never invoke the VLM.
-    3. Upload PNG to Supabase Storage (skip image on failure) — every kept image
-       is uploaded so it remains viewable/auditable in image_store.
-    4. Build record dict incl. the tracking fields (processing_status, skip_reason,
-       filter_stage, image_type).
+    Returns a "pending" dict with all the fields needed to assemble the final
+    record, plus ``needs_vlm`` / the (unbounded — bounding happens inside
+    analyze_image) OCR text to pass to the VLM later. Returns None when the
+    image must be skipped (e.g. its upload failed) — same contract as before.
     """
     from app.services.ocr_service import ocr_image
-    from app.services.image_analysis_service import analyze_image
-    from app.services.image_prefilter import ImagePrefilter, STATUS_VLM, STATUS_OCR_ONLY
+    from app.services.image_prefilter import ImagePrefilter, STATUS_OCR_ONLY
 
     if prefilter is None:
         prefilter = ImagePrefilter()
 
-    # Step 1: pre-filter (OCR runs inside, only if Stage 1 passes)
+    # Step 1: pre-filter (OCR runs inside, only if Stage 1 passes). This is the
+    # part that MUST run in strict per-document order — do not parallelize.
     decision, raw_ocr = prefilter.evaluate(img.png_bytes, lambda: ocr_image(img.png_bytes))
 
-    # Step 2: VLM ONLY when the decision says so
-    if decision.run_vlm:
-        try:
-            analysis = analyze_image(img.png_bytes, raw_ocr)
-        except Exception as exc:
-            logger.warning("[%s] analyze_image failed (img %d): %s", document_id, img.image_index, exc)
-            analysis = {
-                "structured_content": raw_ocr, "vlm_ocr_text": "",
-                "detected_store": "image_store", "confidence": 0.0,
-                "reason_for_store_selection": "analyze failed", "content_type": "figure",
-            }
-    else:
-        # SKIPPED or OCR_ONLY — no VLM. Keep OCR text for OCR_ONLY; figures stay
-        # in image_store (detected_store='image_store' → not routed).
-        sc = raw_ocr if decision.processing_status == STATUS_OCR_ONLY else ""
-        analysis = {
-            "structured_content": sc, "vlm_ocr_text": "",
-            "detected_store": "image_store", "confidence": 0.0,
-            "reason_for_store_selection": decision.skip_reason or "pre-filtered (no VLM)",
-            "content_type": ("text" if decision.processing_status == STATUS_OCR_ONLY else "figure"),
-        }
-
-    # Step 3: upload PNG (every kept image — even skipped — for audit/display)
+    # Step 2: upload PNG (every kept image — even skipped — for audit/display)
     path = f"images/{document_id}/{img.image_index}.png"
     try:
         upload_file(bucket, path, img.png_bytes, "image/png")
@@ -663,18 +648,44 @@ def _build_one_image_record(img, document_id: str, bucket: str, prefilter=None):
         logger.warning("[%s] image upload failed (img %d): %s", document_id, img.image_index, exc)
         return None
 
-    # Step 4: build record
     bbox = None
     if img.bbox:
         bbox = {"x1": img.bbox.x1, "y1": img.bbox.y1, "x2": img.bbox.x2, "y2": img.bbox.y2}
+
+    fallback_content = raw_ocr if decision.processing_status == STATUS_OCR_ONLY else ""
+    fallback_analysis = {
+        "structured_content": fallback_content, "vlm_ocr_text": "",
+        "detected_store": "image_store", "confidence": 0.0,
+        "reason_for_store_selection": decision.skip_reason or "pre-filtered (no VLM)",
+        "content_type": ("text" if decision.processing_status == STATUS_OCR_ONLY else "figure"),
+    }
+
+    return {
+        "img": img,
+        "decision": decision,
+        "raw_ocr": raw_ocr,
+        "path": path,
+        "bucket": bucket,
+        "bbox": bbox,
+        "needs_vlm": decision.run_vlm,
+        "fallback_analysis": fallback_analysis,
+    }
+
+
+def _finalize_image_record(pending: dict, analysis: dict) -> tuple[dict, str]:
+    """Phase 2/assembly: merge a (possibly VLM-derived) analysis dict into the
+    final record shape — unchanged from the original single-phase contract."""
+    img = pending["img"]
+    decision = pending["decision"]
+    raw_ocr = pending["raw_ocr"]
 
     structured_content = analysis["structured_content"]
     record = {
         "image_index": img.image_index,
         "page_number": img.page_number,
-        "bbox": bbox,
-        "storage_path": path,
-        "storage_bucket": bucket,
+        "bbox": pending["bbox"],
+        "storage_path": pending["path"],
+        "storage_bucket": pending["bucket"],
         "mime_type": "image/png",
         "width": img.width,
         "height": img.height,
@@ -701,6 +712,46 @@ def _build_one_image_record(img, document_id: str, bucket: str, prefilter=None):
     return record, embed_text
 
 
+def _run_vlm_for_pending(document_id: str, index: int, pending: dict) -> dict:
+    """Call analyze_image for one pending image, with the same fail-open
+    fallback behaviour as before. Safe to run on a worker thread."""
+    from app.services.image_analysis_service import analyze_image
+
+    img = pending["img"]
+    try:
+        return analyze_image(img.png_bytes, pending["raw_ocr"])
+    except Exception as exc:
+        logger.warning("[%s] analyze_image failed (img %d): %s", document_id, img.image_index, exc)
+        return {
+            "structured_content": pending["raw_ocr"], "vlm_ocr_text": "",
+            "detected_store": "image_store", "confidence": 0.0,
+            "reason_for_store_selection": "analyze failed", "content_type": "figure",
+        }
+
+
+def _build_one_image_record(img, document_id: str, bucket: str, prefilter=None):
+    """Pre-filter + (conditional) OCR/VLM + upload for a SINGLE extracted image.
+
+    Returns (record, embed_text) or None when the image must be skipped
+    (e.g. its upload failed). Per-image failures are non-fatal.
+
+    Kept as a sequential single-image helper (used directly by tests and any
+    caller that wants strict per-image processing). Internally this now
+    composes _prepare_image_record (Phase 1) + the VLM call + _finalize_image_record
+    (assembly) — the two-phase split used for parallelism in
+    _build_image_records_parallel below.
+    """
+    pending = _prepare_image_record(img, document_id, bucket, prefilter)
+    if pending is None:
+        return None
+
+    analysis = (
+        _run_vlm_for_pending(document_id, img.image_index, pending)
+        if pending["needs_vlm"] else pending["fallback_analysis"]
+    )
+    return _finalize_image_record(pending, analysis)
+
+
 def _build_image_records(parsed_doc, document_id: str, bucket: str) -> tuple[list, list]:
     """Batch variant: pre-filter + (conditional) OCR/VLM + upload every image.
     Returns (records, embed_texts). Thin wrapper over _build_one_image_record
@@ -711,6 +762,88 @@ def _build_image_records(parsed_doc, document_id: str, bucket: str) -> tuple[lis
     embed_texts: list = []
     for img in parsed_doc.images:
         res = _build_one_image_record(img, document_id, bucket, prefilter)
+        if res is None:
+            continue
+        rec, txt = res
+        records.append(rec)
+        embed_texts.append(txt)
+    return records, embed_texts
+
+
+def _build_image_records_parallel(
+    parsed_doc, document_id: str, bucket: str, on_record=None, max_workers: int = 1,
+) -> tuple[list, list]:
+    """Two-phase image-record builder used by the ingestion pipeline.
+
+    Phase 1 (sequential): iterate images in order, run the pre-filter (and its
+    OCR) exactly as today so the ImagePrefilter's stateful duplicate-detection
+    (perceptual aHash set) is updated deterministically. Images whose upload
+    fails are dropped here, same as before.
+
+    Phase 2 (bounded parallel): for the images that need the VLM, call
+    ``analyze_image`` concurrently via a ThreadPoolExecutor with at most
+    ``max_workers`` in flight. Images that don't need the VLM use their
+    fallback analysis immediately — no thread pool involvement.
+
+    ``on_record`` (optional) is invoked once per finished record — for VLM
+    images this fires in VLM-completion order (as_completed), NOT necessarily
+    original image order, so callers relying on it for live progress must
+    treat it as a count/percentage signal only, not a strict per-index stream.
+
+    With max_workers <= 1 this executes the VLM calls sequentially in
+    original image order, which is behaviourally identical to the pre-refactor
+    single-loop implementation.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from app.services.image_prefilter import ImagePrefilter
+
+    prefilter = ImagePrefilter()   # one per doc (duplicate detection state) — sequential only
+
+    # ── Phase 1: sequential pre-filter + OCR + upload ──
+    pendings: list = [None] * len(parsed_doc.images)
+    for i, img in enumerate(parsed_doc.images):
+        pendings[i] = _prepare_image_record(img, document_id, bucket, prefilter)
+
+    # ── Phase 2: VLM calls, bounded concurrency for images that need it ──
+    results: list = [None] * len(parsed_doc.images)   # (record, embed_text) or None, by original index
+
+    def _finish(i: int, pending: dict, analysis: dict) -> None:
+        results[i] = _finalize_image_record(pending, analysis)
+        if on_record is not None:
+            on_record(i, results[i])
+
+    vlm_indices = [i for i, p in enumerate(pendings) if p is not None and p["needs_vlm"]]
+
+    if max_workers is None or max_workers <= 1:
+        # Sequential path — identical order/behaviour to the original loop.
+        for i, pending in enumerate(pendings):
+            if pending is None:
+                continue
+            analysis = (
+                _run_vlm_for_pending(document_id, i, pending)
+                if pending["needs_vlm"] else pending["fallback_analysis"]
+            )
+            _finish(i, pending, analysis)
+    else:
+        # Non-VLM images resolve immediately (cheap, no need for a thread).
+        for i, pending in enumerate(pendings):
+            if pending is not None and not pending["needs_vlm"]:
+                _finish(i, pending, pending["fallback_analysis"])
+
+        if vlm_indices:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                future_to_index = {
+                    executor.submit(_run_vlm_for_pending, document_id, i, pendings[i]): i
+                    for i in vlm_indices
+                }
+                for future in as_completed(future_to_index):
+                    i = future_to_index[future]
+                    analysis = future.result()
+                    _finish(i, pendings[i], analysis)
+
+    records: list = []
+    embed_texts: list = []
+    for res in results:
         if res is None:
             continue
         rec, txt = res

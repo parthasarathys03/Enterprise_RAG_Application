@@ -533,6 +533,12 @@ def store_image_derived_chunks(document_id: str) -> None:
     skipped = 0
     failed = 0
 
+    # ── Phase 1: parse every row into a canonical text, building an ordered
+    #    work-list. Rows that fail to produce canonical text are skipped here
+    #    and never get a work-list slot, so they cannot misalign the batch
+    #    embedding call in Phase 2. ─────────────────────────────────────────
+    worklist: list[dict] = []
+
     for (
         img_id, img_idx, page_num, bbox_raw,
         storage_path, ocr_text, vlm_ocr_text,
@@ -570,13 +576,22 @@ def store_image_derived_chunks(document_id: str) -> None:
             reason=reason,
         )
 
-        parsed = handler.parse(structured_content or "", ctx)
+        try:
+            parsed = handler.parse(structured_content or "", ctx)
 
-        # ── Derive canonical text for destination embedding ───────────────────
-        canonical = handler.canonical_text(parsed, ctx)
-        if not canonical or not canonical.strip():
-            # Fall back to raw structured_content then ocr_text
-            canonical = (structured_content or ocr_text or "").strip()
+            # ── Derive canonical text for destination embedding ───────────
+            canonical = handler.canonical_text(parsed, ctx)
+            if not canonical or not canonical.strip():
+                # Fall back to raw structured_content then ocr_text
+                canonical = (structured_content or ocr_text or "").strip()
+        except Exception as exc:
+            logger.error(
+                "image %s (doc %s): failed to parse content for %s — skipping: %s",
+                img_idx, document_id, detected_store, exc,
+            )
+            skipped += 1
+            continue
+
         if not canonical:
             logger.debug(
                 "image %s (doc %s): no canonical text for %s — skipping",
@@ -585,12 +600,45 @@ def store_image_derived_chunks(document_id: str) -> None:
             skipped += 1
             continue
 
-        # ── Re-embed from destination content (lazy import — keeps API process
-        #    from loading the 1.3 GB BGE model at startup) ────────────────────
-        from app.services.embedding_service import embed_passages  # noqa: PLC0415
-        embedding = embed_passages([canonical])[0].tolist()
+        worklist.append({
+            "img_id": img_id,
+            "img_idx": img_idx,
+            "detected_store": detected_store,
+            "handler": handler,
+            "parsed": parsed,
+            "canonical": canonical,
+            "ctx": ctx,
+        })
 
-        # ── Atomic write: INSERT + validate + stored_in flip ─────────────────
+    if not worklist:
+        logger.info(
+            "store_image_derived_chunks: doc %s — %d succeeded, %d skipped, %d failed",
+            document_id, succeeded, skipped, failed,
+        )
+        return
+
+    # ── Phase 2: ONE batched embedding call for every canonical text, in the
+    #    same order as worklist so indices stay aligned (embed_passages
+    #    returns one vector per input, in order). ──────────────────────────
+    from app.services.embedding_service import embed_passages  # noqa: PLC0415
+    canonical_texts = [entry["canonical"] for entry in worklist]
+    embeddings = embed_passages(canonical_texts)
+    assert len(embeddings) == len(worklist), (
+        f"embed_passages returned {len(embeddings)} vectors for "
+        f"{len(worklist)} work-list entries — alignment broken"
+    )
+
+    # ── Phase 3: per-image atomic write (INSERT + validate + stored_in flip),
+    #    exactly as before — one bad insert doesn't abort the rest. ────────
+    for entry, embedding_vec in zip(worklist, embeddings):
+        img_id = entry["img_id"]
+        img_idx = entry["img_idx"]
+        detected_store = entry["detected_store"]
+        handler = entry["handler"]
+        parsed = entry["parsed"]
+        ctx = entry["ctx"]
+        embedding = embedding_vec.tolist()
+
         try:
             with get_db() as conn:
                 n = handler.insert(conn, parsed, embedding, ctx)

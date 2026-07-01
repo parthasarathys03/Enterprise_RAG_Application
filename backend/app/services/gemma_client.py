@@ -69,6 +69,9 @@ def _limits() -> httpx.Limits:
 _client: httpx.Client | None = None
 _client_lock = threading.Lock()
 
+_sync_semaphore: threading.Semaphore | None = None
+_sync_semaphore_lock = threading.Lock()
+
 
 def _get_client() -> httpx.Client:
     """Process-wide pooled sync client, thread-safe double-checked init."""
@@ -80,14 +83,34 @@ def _get_client() -> httpx.Client:
     return _client
 
 
+def _get_sync_semaphore() -> threading.Semaphore:
+    """Process-wide semaphore shared by every sync/thread caller (e.g. clause
+    enrichment's ThreadPoolExecutor), mirroring the async semaphore so at most
+    GEMMA4_MAX_CONCURRENT Gemma requests run in parallel regardless of which
+    path (async or sync/thread) issues them. Thread-safe double-checked init."""
+    global _sync_semaphore
+    if _sync_semaphore is None:
+        with _sync_semaphore_lock:
+            if _sync_semaphore is None:
+                limit = settings.GEMMA4_MAX_CONCURRENT
+                if limit is None or limit <= 0:
+                    limit = 1
+                _sync_semaphore = threading.Semaphore(limit)
+    return _sync_semaphore
+
+
 def chat(
     messages: list[dict],
     max_tokens: int,
     temperature: float = 0.1,
     retries: int | None = None,
+    timeout: float | None = None,
 ) -> str:
     """Sync Gemma call — retries transient connect errors and 429/5xx.
-    Does NOT retry ReadTimeout (model is already generating). Thread-safe."""
+    Does NOT retry ReadTimeout (model is already generating). Thread-safe.
+    `timeout` (seconds) overrides the pooled client's read timeout for this
+    call only — larger multi-item prompts (e.g. batched clause enrichment)
+    need a longer read budget than a single-answer request."""
     if not settings.GEMMA4_BASE_URL:
         raise RuntimeError("GEMMA4_BASE_URL not configured")
 
@@ -98,9 +121,14 @@ def chat(
     client = _get_client()
     last_exc: Exception | None = None
 
+    semaphore = _get_sync_semaphore()
     for attempt in range(1, attempts + 1):
+        semaphore.acquire()
         try:
-            resp = client.post(url, json=payload, headers=headers)
+            if timeout is not None:
+                resp = client.post(url, json=payload, headers=headers, timeout=timeout)
+            else:
+                resp = client.post(url, json=payload, headers=headers)
             if resp.status_code in _RETRYABLE_STATUS and attempt < attempts:
                 logger.warning("Gemma %s (attempt %d/%d) — retrying", resp.status_code, attempt, attempts)
                 time.sleep(_backoff(attempt))
@@ -117,6 +145,8 @@ def chat(
         except httpx.ReadTimeout:
             logger.warning("Gemma read timeout after %ds", settings.GEMMA4_TIMEOUT_SECONDS)
             raise
+        finally:
+            semaphore.release()
 
     if last_exc:
         raise last_exc

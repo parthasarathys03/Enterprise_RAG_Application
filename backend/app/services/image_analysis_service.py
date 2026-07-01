@@ -217,6 +217,34 @@ def _build_prompt() -> str:
 _VLM_PROMPT: str = _build_prompt()
 
 
+def _bound_ocr_text(raw_ocr_text: str, max_chars: int) -> str:
+    """Truncate OCR text to at most ``max_chars`` characters before it is
+    appended to the VLM prompt.
+
+    An unbounded OCR dump (e.g. a dense multi-column page mis-cropped as a
+    single "image") can overflow the model's context window and silently
+    truncate the actual instructions earlier in the prompt. Keep the head of
+    the OCR text (usually the most relevant portion for a small crop) and
+    append a short marker when truncation occurs.
+    """
+    try:
+        max_chars = int(max_chars)
+    except (TypeError, ValueError):
+        # Misconfigured/mocked setting — fail open (no truncation) rather than
+        # crash the whole VLM call.
+        return raw_ocr_text
+
+    if max_chars <= 0 or len(raw_ocr_text) <= max_chars:
+        return raw_ocr_text
+
+    kept = raw_ocr_text[:max_chars]
+    logger.info(
+        "analyze_image: OCR text truncated for VLM prompt (original=%d chars, kept=%d chars)",
+        len(raw_ocr_text), max_chars,
+    )
+    return kept + "\n…[truncated]"
+
+
 def analyze_image(png_bytes: bytes, raw_ocr_text: str) -> dict:
     """Extract structured knowledge from a cropped document image for RAG ingestion.
 
@@ -259,9 +287,11 @@ def analyze_image(png_bytes: bytes, raw_ocr_text: str) -> dict:
         if settings.GEMMA4_API_KEY:
             headers["Authorization"] = f"Bearer {settings.GEMMA4_API_KEY}"
 
+        bounded_ocr_text = _bound_ocr_text(raw_ocr_text or "", settings.VLM_OCR_MAX_CHARS)
+
         ocr_section = (
             "\n\n--- RAW OCR OUTPUT (supporting evidence, may contain errors) ---\n"
-            + (raw_ocr_text or "")
+            + bounded_ocr_text
         )
         full_prompt = _VLM_PROMPT + ocr_section
 
