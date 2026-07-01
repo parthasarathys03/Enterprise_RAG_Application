@@ -56,8 +56,29 @@ def _split_sentences(text: str) -> list[str]:
     return [s.strip() for s in raw if s.strip()]
 
 
-def _token_count(text: str) -> int:
+def _word_count_approx(text: str) -> int:
     return max(1, len(text.split()))
+
+
+def default_token_counter(text: str) -> int:
+    """Real BGE subword token counter, gated by settings.CHUNK_USE_REAL_TOKENIZER.
+
+    Falls back to the legacy whitespace approximation when the flag is False
+    so existing behaviour/tests are unaffected unless explicitly opted in.
+    Lazily imports embedding_service so the API process never eagerly loads
+    the 1.3 GB BGE model just by importing chunker.py.
+    """
+    if not settings.CHUNK_USE_REAL_TOKENIZER:
+        return _word_count_approx(text)
+    from app.services import embedding_service
+    return max(1, embedding_service.count_tokens(text))
+
+
+# Module-level indirection used throughout this file. Tests may monkeypatch
+# this reference (or pass an injected counter directly to functions that
+# accept one) to avoid loading the BGE model.
+def _token_count(text: str) -> int:
+    return default_token_counter(text)
 
 
 def _build_context_prefix(section_path: list[str]) -> str:
@@ -207,6 +228,7 @@ def _chunk_semantic_breakpoint(logical_units: list[_LogicalUnit]) -> list[Chunk]
             percentile=percentile,
             max_tokens=max_tokens,
             min_tokens=min_tokens,
+            token_counter=_token_count,
         )
 
         for group in groups:

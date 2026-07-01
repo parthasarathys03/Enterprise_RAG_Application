@@ -21,11 +21,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
-import httpx
 from pydantic import BaseModel, Field, field_validator
 
 from app.config import settings
 from app.models.document import LegalClause
+from app.services import gemma_client
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,12 @@ BATCH_SIZE = 5      # clauses per Gemma request (trade-off: fewer calls vs. prom
 MAX_WORKERS = 4     # concurrent Gemma calls (tune to CDAC endpoint rate limits)
 MAX_RETRIES = 2     # per batch before giving up
 RETRY_DELAY = 1.0   # seconds; multiplied by attempt number (linear backoff)
+
+# Belt-and-suspenders: the ThreadPoolExecutor below can never spawn more workers
+# than the process-wide Gemma concurrency cap (gemma_client._get_sync_semaphore
+# already enforces this globally, but capping the pool size avoids threads
+# piling up blocked on semaphore.acquire()).
+_EFFECTIVE_MAX_WORKERS = max(1, min(MAX_WORKERS, getattr(settings, "GEMMA4_MAX_CONCURRENT", MAX_WORKERS) or 1))
 
 VALID_CLAUSE_TYPES = frozenset({
     "obligation", "prohibition", "right", "definition", "liability",
@@ -120,7 +126,7 @@ def enrich_clauses_batch(clauses: list[LegalClause]) -> list[LegalClause]:
     batches = [clauses[i : i + BATCH_SIZE] for i in range(0, len(clauses), BATCH_SIZE)]
     results: dict[int, list[ClauseEnrichmentResult]] = {}
 
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+    with ThreadPoolExecutor(max_workers=_EFFECTIVE_MAX_WORKERS) as pool:
         futures = {
             pool.submit(_enrich_one_batch, batch): idx
             for idx, batch in enumerate(batches)
@@ -171,24 +177,23 @@ def _enrich_one_batch(clauses: list[LegalClause]) -> list[ClauseEnrichmentResult
 
 
 def _call_gemma(text: str, expected_count: int) -> str:
-    base = settings.GEMMA4_BASE_URL.rstrip("/")
-    headers = {"Content-Type": "application/json"}
-    if getattr(settings, "GEMMA4_API_KEY", None):
-        headers["Authorization"] = f"Bearer {settings.GEMMA4_API_KEY}"
-    payload = {
-        "model": settings.GEMMA4_MODEL_NAME,
-        "messages": [
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": text},
-        ],
-        "max_tokens": 350 * expected_count,
-        "temperature": 0.0,
-    }
-    timeout = getattr(settings, "GEMMA4_TIMEOUT_SECONDS", 30) * 2
-    with httpx.Client(timeout=timeout) as client:
-        resp = client.post(f"{base}/chat/completions", json=payload, headers=headers)
-        resp.raise_for_status()
-    return resp.json()["choices"][0]["message"]["content"]
+    """Delegates to the shared gemma_client.chat(), which pools connections and
+    gates every sync/thread caller behind the process-wide GEMMA4_MAX_CONCURRENT
+    semaphore. retries=0 preserves this module's own outer retry loop
+    (_enrich_one_batch already retries MAX_RETRIES times)."""
+    messages = [
+        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "user", "content": text},
+    ]
+    return gemma_client.chat(
+        messages,
+        max_tokens=350 * expected_count,
+        temperature=0.0,
+        retries=0,
+        # Batched multi-clause prompts generate far more than a single answer;
+        # keep the original 2x read budget so large batches don't spuriously time out.
+        timeout=settings.GEMMA4_TIMEOUT_SECONDS * 2,
+    )
 
 
 def _parse_response(raw: str, expected_count: int) -> Optional[list[ClauseEnrichmentResult]]:

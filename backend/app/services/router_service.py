@@ -6,6 +6,7 @@ endpoint is unreachable or returns low-confidence results.
 import json
 import logging
 import re
+import threading
 from dataclasses import dataclass
 from typing import Optional
 
@@ -16,6 +17,21 @@ from app.config import settings
 from app.models.document import ParsedDocument
 
 logger = logging.getLogger(__name__)
+
+_client: httpx.Client | None = None
+_client_lock = threading.Lock()
+
+
+def _get_client() -> httpx.Client:
+    """Process-wide pooled sync client, reused across calls instead of opening
+    a new connection (and paying TLS handshake cost) per classification.
+    Thread-safe double-checked init; never closed per-call."""
+    global _client
+    if _client is None or _client.is_closed:
+        with _client_lock:
+            if _client is None or _client.is_closed:
+                _client = httpx.Client(timeout=settings.GEMMA4_TIMEOUT_SECONDS)
+    return _client
 
 DOCUMENT_TYPES = ("policy", "financial", "legal", "entity", "research")
 
@@ -121,10 +137,10 @@ def _call_gemma(user_prompt: str) -> str:
         "temperature": 0.1,
     }
 
-    with httpx.Client(timeout=settings.GEMMA4_TIMEOUT_SECONDS) as client:
-        response = client.post(f"{base_url}/chat/completions", json=payload, headers=headers)
-        response.raise_for_status()
-        data = response.json()
+    client = _get_client()
+    response = client.post(f"{base_url}/chat/completions", json=payload, headers=headers)
+    response.raise_for_status()
+    data = response.json()
 
     # OpenAI-compatible response format
     return data["choices"][0]["message"]["content"]

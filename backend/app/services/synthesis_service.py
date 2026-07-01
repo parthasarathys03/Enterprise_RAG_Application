@@ -66,8 +66,25 @@ _STORE_LABELS = {
 }
 
 
+_BLOCK_SEP = "\n\n---\n\n"
+
+
 def _build_context(chunks: list) -> str:
+    """Assemble numbered context blocks, highest-ranked chunk first, while
+    keeping the TOTAL assembled context under settings.SYNTHESIS_CONTEXT_MAX_CHARS.
+
+    Per-chunk truncation (see _content_for_chunk) already bounds each block, but
+    with enough retrieved chunks the sum can still overflow the Gemma context
+    window. Blocks are accumulated in order; once the next block would push the
+    running total over budget, it is trimmed to fit (if any room remains) or
+    dropped entirely, and accumulation stops. Because chunks arrive pre-sorted
+    by relevance, the budget always keeps the best-ranked chunks."""
+    budget = settings.SYNTHESIS_CONTEXT_MAX_CHARS
+
     blocks = []
+    total_len = 0
+    dropped = 0
+
     for i, chunk in enumerate(chunks, 1):
         label = _STORE_LABELS.get(chunk.store_type, "Document")
         meta_parts = [f"Source: {chunk.document_filename or 'unknown'}"]
@@ -83,9 +100,36 @@ def _build_context(chunks: list) -> str:
             meta_parts.append(f"DOI: {chunk.source_doi}")
 
         content = _content_for_chunk(chunk)
-        blocks.append(f"[{i}] {label} | {' | '.join(meta_parts)}\n{content}")
+        block = f"[{i}] {label} | {' | '.join(meta_parts)}\n{content}"
 
-    return "\n\n---\n\n".join(blocks)
+        sep_len = len(_BLOCK_SEP) if blocks else 0
+        remaining = budget - total_len - sep_len
+
+        if remaining <= 0:
+            dropped += len(chunks) - i + 1
+            logger.info(
+                "synthesis context budget (%d chars) reached — dropping %d remaining chunk(s)",
+                budget, dropped,
+            )
+            break
+
+        if len(block) > remaining:
+            # Trim this block to fit exactly, then stop — it's the last one.
+            block = block[:remaining]
+            blocks.append(block)
+            total_len += sep_len + len(block)
+            dropped = len(chunks) - i
+            logger.info(
+                "synthesis context budget (%d chars) reached — trimmed chunk %d and "
+                "dropped %d remaining chunk(s)",
+                budget, i, dropped,
+            )
+            break
+
+        blocks.append(block)
+        total_len += sep_len + len(block)
+
+    return _BLOCK_SEP.join(blocks)
 
 
 def _content_for_chunk(chunk) -> str:
