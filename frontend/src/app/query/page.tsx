@@ -701,7 +701,20 @@ function QueryTimeline({ synthesisInfo, embeddingModel, rerankerName }: {
   const [elapsedMs, setElapsedMs] = useState(0);
   const startRef = useRef(Date.now());
 
+  // SSE per-stage events are only emitted when AGENTIC_RAG_ENABLED and are not
+  // yet plumbed into this component, so activeStageId has no source today. Keep
+  // it null → the time-estimate animation below drives the active stage (the
+  // documented fallback). When stage events are wired, pass activeStageId in as
+  // a prop and this logic activates automatically.
+  const activeStageId: string | null = null;
+  const sseIdx = activeStageId != null
+    ? PIPELINE_STAGES.findIndex((s) => s.id === activeStageId)
+    : -1;
+  const resolvedActiveIdx = sseIdx >= 0 ? sseIdx : activeIdx;
+
   useEffect(() => {
+    // Only run the time-estimate animation when no SSE stage events are arriving.
+    if (activeStageId != null) return;
     const id = setInterval(() => {
       const ms = Date.now() - startRef.current;
       setElapsedMs(ms);
@@ -717,7 +730,7 @@ function QueryTimeline({ synthesisInfo, embeddingModel, rerankerName }: {
   }, []);
 
   const preSynthMs = PIPELINE_STAGES.slice(0, -1).reduce((s, st) => s + st.estimatedMs, 0);
-  const synthElapsed = activeIdx === PIPELINE_STAGES.length - 1
+  const synthElapsed = resolvedActiveIdx === PIPELINE_STAGES.length - 1
     ? Math.max(0, elapsedMs - preSynthMs)
     : 0;
 
@@ -728,8 +741,8 @@ function QueryTimeline({ synthesisInfo, embeddingModel, rerankerName }: {
       </p>
       <div className="space-y-0">
         {PIPELINE_STAGES.map((stage, idx) => {
-          const isDone = idx < activeIdx;
-          const isActive = idx === activeIdx;
+          const isDone = idx < resolvedActiveIdx;
+          const isActive = idx === resolvedActiveIdx;
 
           return (
             <div key={stage.id} className="flex items-start gap-3">
@@ -1034,24 +1047,48 @@ function DocumentChat({
     // async closure, so we need a plain variable to carry it into AssistantMessage.
     let localSynthesisInfo: SynthesisInfo | null = null;
 
+    // Shared request body for both the streaming and the non-streaming fallback.
+    const body = JSON.stringify({
+      query: q,
+      document_types: selectedTypes.length > 0 ? selectedTypes : undefined,
+      top_k: 3,
+      use_reranker: true,
+    });
+
     try {
       const resp = await fetch("/api/v1/query/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          query: q,
-          document_types: selectedTypes.length > 0 ? selectedTypes : undefined,
-          top_k: 3,
-          use_reranker: true,
-        }),
+        body,
         signal: abortRef.current.signal,
       });
 
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      // Stream endpoint missing (e.g. backend not restarted after it was added)
+      // → fall back to the non-streaming /query endpoint so chat still works.
+      if (resp.status === 404) {
+        const fb = await fetch("/api/v1/query", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+          signal: abortRef.current.signal,
+        });
+        if (!fb.ok) throw new Error(`HTTP ${fb.status}`);
+        const json = await fb.json();
+        fullText = json.answer ?? "";
+        setStreamingText(fullText);
+        doneData = {
+          confidence: json.confidence,
+          citations: json.citations,
+          processing_time_seconds: json.processing_time_seconds,
+          retrieval_stats: json.retrieval_stats,
+          notes: json.notes,
+        };
+      } else {
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 
-      const reader = resp.body!.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
+        const reader = resp.body!.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
 
       // eslint-disable-next-line no-constant-condition
       while (true) {
@@ -1084,6 +1121,7 @@ function DocumentChat({
           } catch { /* ignore malformed SSE lines */ }
         }
       }
+      }  // close else block
 
       const assistantMsg: AssistantMessage = {
         role: "assistant",
@@ -1434,6 +1472,24 @@ function DocumentChat({
                               </span>
                             );
                           })}
+
+                          {/* Agentic stats badge — visible only when backend flag is on */}
+                          {msg.agenticStats && (
+                            <span
+                              className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border bg-violet-500/10 text-violet-400 border-violet-500/20"
+                              title={
+                                msg.agenticStats.raven?.reframed
+                                  ? `RAVEN reframed: "${msg.agenticStats.raven.reframed}"`
+                                  : "Agentic RAG"
+                              }
+                            >
+                              <Zap className="h-2.5 w-2.5" />
+                              Agentic
+                              {(msg.agenticStats.loops ?? 0) > 0 && (
+                                <span className="opacity-70">×{msg.agenticStats.loops}</span>
+                              )}
+                            </span>
+                          )}
 
                           {/* Copy response */}
                           <button
