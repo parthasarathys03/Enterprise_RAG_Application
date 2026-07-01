@@ -6,9 +6,10 @@ route_for_class (class + hint + confidence -> store), and decide_route end to en
 import json
 
 from app.services.image_router import (
-    classify_content, route_for_class, decide_route,
-    is_searchable, content_type_for, RoutingDecision, SEARCHABLE_MIN_CHARS,
-    MIN_CONFIDENCE_FOR_SPECIALIZED,
+    classify_content, validate_content, route_for_class, decide_route,
+    is_searchable, content_type_for, RoutingDecision, ContentValidation,
+    SEARCHABLE_MIN_CHARS, MIN_CONFIDENCE_FOR_SPECIALIZED,
+    QUALITY_HIGH, QUALITY_MEDIUM, QUALITY_LOW,
     CLASS_STRUCTURED_TABLE, CLASS_STRUCTURED_CHART, CLASS_LEGAL,
     CLASS_DOCUMENT_TEXT, CLASS_MIXED, CLASS_DECORATIVE, CLASS_UNKNOWN,
 )
@@ -142,3 +143,74 @@ def test_decide_decorative_stays_image():
 def test_decide_low_confidence_table_degrades():
     d = _route("table_store", sc=_TABLE_JSON, conf=0.1)
     assert d.destination_store == "vector_store"      # still searchable, not a shaky table
+
+
+# ── validate_content ─────────────────────────────────────────────────────────
+
+def _valtable(rows, headers=None):
+    obj = {"rows": rows}
+    if headers is not None:
+        obj["headers"] = headers
+    return validate_content(CLASS_STRUCTURED_TABLE, json.dumps(obj))
+
+
+def test_validate_good_table_is_high_quality():
+    v = _valtable([["Q1", "100"], ["Q2", "200"]], headers=["Q", "Rev"])
+    assert isinstance(v, ContentValidation)
+    assert v.is_valid and v.quality == QUALITY_HIGH and v.issues == ()
+
+
+def test_validate_single_row_is_valid_medium():
+    v = _valtable([["Q1", "100"]], headers=["Q", "Rev"])
+    assert v.is_valid and v.quality == QUALITY_MEDIUM
+
+
+def test_validate_inconsistent_columns_is_invalid():
+    v = _valtable([["Q1", "100"], ["Q2"]])          # ragged
+    assert not v.is_valid and v.quality == QUALITY_LOW
+    assert "inconsistent column counts" in v.issues
+
+
+def test_validate_no_rows_is_invalid():
+    v = _valtable([], headers=["Q", "Rev"])
+    assert not v.is_valid and "no data rows" in v.issues
+
+
+def test_validate_duplicate_headers_flagged():
+    v = _valtable([["1", "2"], ["3", "4"]], headers=["Q", "Q"])
+    assert "duplicate headers" in v.issues and v.quality != QUALITY_HIGH
+
+
+def test_validate_row_width_mismatch_flagged():
+    v = _valtable([["1", "2", "3"], ["4", "5", "6"]], headers=["A", "B"])
+    assert "row width != header count" in v.issues
+
+
+def test_validate_decorative_invalid_low():
+    v = validate_content(CLASS_DECORATIVE, "")
+    assert not v.is_valid and v.quality == QUALITY_LOW
+
+
+def test_validate_prose_quality_by_length():
+    assert validate_content(CLASS_DOCUMENT_TEXT, "x" * 250).quality == QUALITY_HIGH
+    assert validate_content(CLASS_DOCUMENT_TEXT, "x" * 80).quality == QUALITY_MEDIUM
+    assert validate_content(CLASS_DOCUMENT_TEXT, "x" * 20).quality == QUALITY_LOW
+    assert validate_content(CLASS_DOCUMENT_TEXT, "x" * 20).is_valid is True
+
+
+# ── decide_route: validation demotes malformed structured output ─────────────
+
+def test_malformed_table_demoted_to_vector():
+    bad = json.dumps({"headers": ["A", "B"], "rows": [["1", "2"], ["3"]]})   # ragged
+    d = _route("table_store", sc=bad)
+    assert d.destination_store == "vector_store"       # not polluting table_store
+    assert d.content_class == CLASS_STRUCTURED_TABLE    # classification unchanged
+    assert d.extraction_quality == QUALITY_LOW
+    assert "demoted" in d.reason
+
+
+def test_valid_table_routes_and_reports_quality():
+    d = _route("table_store", sc=_TABLE_JSON)          # 2 rows + headers
+    assert d.destination_store == "table_store"
+    assert d.extraction_quality == QUALITY_HIGH
+    assert "demoted" not in d.reason
