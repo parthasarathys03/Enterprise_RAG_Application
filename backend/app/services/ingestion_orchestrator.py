@@ -617,6 +617,8 @@ def _prepare_image_record(img, document_id: str, bucket: str, prefilter=None):
             "detected_store": _route.destination_store, "confidence": 0.0,
             "reason_for_store_selection": _route.reason,
             "content_type": _route.content_type,
+            "content_class": _route.content_class,
+            "extraction_quality": _route.extraction_quality,
         }
     else:
         fallback_analysis = {
@@ -624,6 +626,8 @@ def _prepare_image_record(img, document_id: str, bucket: str, prefilter=None):
             "detected_store": "image_store", "confidence": 0.0,
             "reason_for_store_selection": decision.skip_reason or "pre-filtered (skipped)",
             "content_type": "figure",
+            "content_class": "decorative",
+            "extraction_quality": "low",
         }
 
     return {
@@ -663,6 +667,8 @@ def _finalize_image_record(pending: dict, analysis: dict) -> tuple[dict, str]:
         "image_metadata": {
             "confidence": analysis["confidence"],
             "reason_for_store_selection": analysis["reason_for_store_selection"],
+            "content_class": analysis.get("content_class"),
+            "extraction_quality": analysis.get("extraction_quality"),
             "prefilter": decision.features,
         },
         # ── pre-filter tracking columns ──
@@ -702,6 +708,7 @@ def _run_vlm_for_pending(document_id: str, index: int, pending: dict) -> dict:
             "structured_content": pending["raw_ocr"], "vlm_ocr_text": "",
             "detected_store": _r.destination_store, "confidence": 0.0,
             "reason_for_store_selection": _r.reason, "content_type": _r.content_type,
+            "content_class": _r.content_class, "extraction_quality": _r.extraction_quality,
         }
 
 

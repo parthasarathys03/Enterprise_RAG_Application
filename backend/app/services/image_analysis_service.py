@@ -286,6 +286,8 @@ def analyze_image(png_bytes: bytes, raw_ocr_text: str) -> dict:
         "confidence": 0.0,
         "reason_for_store_selection": _fb_route.reason,
         "content_type": _fb_route.content_type,
+        "content_class": _fb_route.content_class,
+        "extraction_quality": _fb_route.extraction_quality,
     }
 
     if not settings.GEMMA4_BASE_URL:
@@ -385,6 +387,8 @@ def analyze_image(png_bytes: bytes, raw_ocr_text: str) -> dict:
             "confidence": route.confidence,
             "reason_for_store_selection": route.reason,
             "content_type": route.content_type,
+            "content_class": route.content_class,
+            "extraction_quality": route.extraction_quality,
         }
 
     except Exception as exc:
