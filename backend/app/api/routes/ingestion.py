@@ -1,4 +1,5 @@
 ﻿import logging
+import os
 import uuid
 from typing import Optional
 
@@ -22,7 +23,67 @@ from app.models.responses import (
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-ALLOWED_MIME_TYPES = {"application/pdf"}
+ALLOWED_MIME_TYPES = {
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",   # .docx
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation", # .pptx
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",         # .xlsx
+    "text/html",
+    "text/markdown",
+}
+
+# Filename-extension → MIME mapping used for browsers that send application/octet-stream
+_EXT_TO_MIME: dict[str, str] = {
+    ".pdf":  "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    # .htm listed before .html so the inverse map (MIME → ext) resolves to .html
+    ".htm":  "text/html",
+    ".html": "text/html",
+    ".md":   "text/markdown",
+}
+
+_SUPPORTED_EXTS = set(_EXT_TO_MIME.keys())
+_GENERIC_MIMES = {"application/octet-stream", "text/plain", ""}
+
+
+def _ext_for(filename: str, content_type: str) -> str:
+    """Return the correct file extension ('.pdf', '.docx', …) for the upload.
+
+    Priority:
+    1. If content_type is a known explicit MIME, map it to an extension.
+    2. Fall back to the filename's own suffix (lower-cased).
+    3. Default to '.pdf' if nothing else matches.
+    """
+    ct = (content_type or "").strip().lower()
+    _mime_to_ext = {v: k for k, v in _EXT_TO_MIME.items()}
+    if ct in _mime_to_ext:
+        return _mime_to_ext[ct]
+    suffix = os.path.splitext(filename)[1].lower()
+    if suffix in _SUPPORTED_EXTS:
+        return suffix
+    return ".pdf"
+
+
+def _is_allowed(filename: str, content_type: str) -> bool:
+    """Return True if the file should be accepted.
+
+    Accepts:
+    - Any content_type in ALLOWED_MIME_TYPES.
+    - Generic MIME types (octet-stream, empty) when the filename extension is supported
+      (browsers commonly mislabel Office files as application/octet-stream).
+    """
+    ct = (content_type or "").strip().lower()
+    if ct in ALLOWED_MIME_TYPES:
+        return True
+    if ct in _GENERIC_MIMES:
+        suffix = os.path.splitext(filename)[1].lower()
+        return suffix in _SUPPORTED_EXTS
+    return False
+
+
+_SUPPORTED_TYPES_MSG = "PDF, DOCX, PPTX, XLSX, HTML, Markdown"
 
 
 # ── Internal helpers ───────────────────────────────────────────────────────
@@ -33,17 +94,18 @@ def _register_and_dispatch(
     pipeline_run_id: Optional[str] = None,
 ) -> tuple[str, str]:
     """
-    Persist a valid PDF, register it (+ ingestion job), dispatch the Celery
-    pipeline. Returns (document_id, job_id). Caller validates type/size first.
+    Persist a supported document, register it (+ ingestion job), dispatch the
+    Celery pipeline. Returns (document_id, job_id). Caller validates type/size first.
     """
     # ── Upload to Supabase Storage ────────────────────────────
-    safe_name = f"{uuid.uuid4()}.pdf"
+    ext = _ext_for(filename, content_type)
+    safe_name = f"{uuid.uuid4()}{ext}"
     storage_path = f"documents/{safe_name}"
     bucket = settings.SUPABASE_STORAGE_BUCKET
 
     try:
         from app.services.supabase_storage import upload_file
-        upload_file(bucket, storage_path, content, content_type or "application/pdf")
+        upload_file(bucket, storage_path, content, content_type or "application/octet-stream")
     except Exception as exc:
         logger.error("Storage upload failed: %s", exc)
         raise HTTPException(
@@ -137,8 +199,9 @@ def _record_failed_file(
 # ── Single-file upload (legacy / backward compatible) ──────────────────────
 @router.post("/upload", response_model=UploadResponse, status_code=status.HTTP_202_ACCEPTED)
 async def upload_document(file: UploadFile = File(...)):
-    """Accept a single PDF, register it, and dispatch the Celery pipeline task."""
-    if file.content_type not in ALLOWED_MIME_TYPES:
+    """Accept a single supported document, register it, and dispatch the Celery pipeline task."""
+    fname = file.filename or "document"
+    if not _is_allowed(fname, file.content_type or ""):
         raise InvalidFileTypeError(file.content_type or "unknown")
 
     content = await file.read()
@@ -149,7 +212,7 @@ async def upload_document(file: UploadFile = File(...)):
 
     try:
         document_id, job_id = _register_and_dispatch(
-            content, file.filename or "document.pdf", file.content_type
+            content, fname, file.content_type
         )
     except Exception:
         raise HTTPException(
@@ -160,7 +223,7 @@ async def upload_document(file: UploadFile = File(...)):
     return UploadResponse(
         document_id=document_id,
         job_id=job_id,
-        filename=file.filename or "document.pdf",
+        filename=fname,
     )
 
 
@@ -199,13 +262,16 @@ async def create_pipeline(
     failed = 0
 
     for file in files:
-        fname = file.filename or "document.pdf"
+        fname = file.filename or "document"
         content = await file.read()
         file_size = len(content)
 
         # Validate type
-        if file.content_type not in ALLOWED_MIME_TYPES:
-            err = f"Unsupported file type: {file.content_type or 'unknown'} (PDF only)"
+        if not _is_allowed(fname, file.content_type or ""):
+            err = (
+                f"Unsupported file type: {file.content_type or 'unknown'}. "
+                f"Accepted: {_SUPPORTED_TYPES_MSG}"
+            )
             doc_id = _record_failed_file(fname, file.content_type, file_size, err, run_id)
             results.append(PipelineFileResult(document_id=doc_id, filename=fname, status="failed", error=err))
             failed += 1

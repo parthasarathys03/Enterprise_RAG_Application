@@ -37,9 +37,29 @@ except Exception as _warmup_err:
 def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> dict:
     """
     Full ingestion pipeline for a single document.
+
+    Feature 1.6 back-compat wrapper
+    --------------------------------
+    When INGESTION_STAGED_ENABLED=True, this task delegates immediately to the
+    two-task chain via ingestion_tasks.dispatch_ingestion().  The chain's first
+    task (parse_document_task) will execute in the "parse" queue; the second
+    (chunk_embed_store_task) in the "embed" queue.  This task itself returns
+    quickly; status tracking is done inside the chain tasks.
+
+    When INGESTION_STAGED_ENABLED=False (default), the full monolithic body
+    below runs unchanged — behaviour is byte-identical to before Feature 1.6.
+
     Downloads from Supabase Storage, processes, then removes the local temp copy.
     Returns a summary dict with chunk counts per store.
     """
+    from app.config import settings as _cfg
+    if _cfg.INGESTION_STAGED_ENABLED:
+        # Delegate to the two-task chain.  dispatch_ingestion() uses apply_async
+        # with task_id=job_id so the job_id convention is preserved.
+        from app.services.ingestion_tasks import dispatch_ingestion
+        dispatch_ingestion(document_id, storage_path, job_id)
+        return {"delegated": True, "document_id": document_id, "job_id": job_id}
+    # ── Flag OFF: run the original monolithic pipeline ────────────────────────
     stage_times: dict[str, float] = {}
     temp_file: Path | None = None
 
@@ -58,7 +78,11 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         from app.services.supabase_storage import download_file
         file_bytes = download_file(settings.SUPABASE_STORAGE_BUCKET, storage_path)
 
-        tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        # Docling routes by file extension — the temp file MUST carry the real
+        # extension so a .docx is not silently processed as a PDF.
+        import os as _os
+        _real_ext = _os.path.splitext(storage_path)[1].lower() or ".pdf"
+        tmp = tempfile.NamedTemporaryFile(suffix=_real_ext, delete=False)
         tmp.write(file_bytes)
         tmp.close()
         temp_file = Path(tmp.name)
@@ -72,20 +96,23 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         # Fast pre-scan (PyMuPDF, ~instant) → total page count + per-page image
         # estimate written BEFORE Docling, so the UI shows all pages (and the
         # upcoming workload) the moment parsing starts.
+        # Non-PDF formats (DOCX/PPTX/XLSX/HTML/MD) have no meaningful "pages"
+        # to pre-scan and PyMuPDF cannot open them — skip silently.
         _prescan = None
-        try:
-            _prescan = _prescan_pages(local_path)
-            job_repo.update_job(
-                job_id, "parsing", progress=5,
-                stage_detail={"parsing": {"pages": _prescan, "total_pages": len(_prescan),
-                                          "pages_done": 0, "phase": "parsing"}},
-            )
-        except Exception as _ps_exc:
-            # warning (not debug): a failed pre-scan means NO live per-page UI
-            # during parsing — usually a missing PyMuPDF (fitz) install. Surface
-            # it so a silent dependency gap doesn't masquerade as "parse is slow".
-            logger.warning("[%s] page pre-scan skipped (live parsing UI will be blank): %s",
-                           document_id, _ps_exc)
+        if _real_ext == ".pdf":
+            try:
+                _prescan = _prescan_pages(local_path)
+                job_repo.update_job(
+                    job_id, "parsing", progress=5,
+                    stage_detail={"parsing": {"pages": _prescan, "total_pages": len(_prescan),
+                                              "pages_done": 0, "phase": "parsing"}},
+                )
+            except Exception as _ps_exc:
+                # warning (not debug): a failed pre-scan means NO live per-page UI
+                # during parsing — usually a missing PyMuPDF (fitz) install. Surface
+                # it so a silent dependency gap doesn't masquerade as "parse is slow".
+                logger.warning("[%s] page pre-scan skipped (live parsing UI will be blank): %s",
+                               document_id, _ps_exc)
 
         # Live per-page progress: the chunked parser calls this after every page
         # chunk so the frontend can show "X of N pages done" with real counts.
@@ -274,13 +301,32 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
 
         # Embed table summaries for ANY document with tables — tables are a
         # universal content stream (table_store), not financial-only.
+        # Feature 1.5: use build_table_summary_text() for richer parent summary text
+        # and also build child row-windows + embed them in one batched call.
         table_embeddings = np.empty((0, 1024), dtype="float32")
+        table_child_chunks: list = []       # list[TableRowChunk]
+        table_child_embeddings = np.empty((0, 1024), dtype="float32")
         if parsed_doc.tables:
-            table_texts = [
-                t.caption or f"Table {t.table_index}: " + t.raw_text[:200]
-                for t in parsed_doc.tables
-            ]
-            table_embeddings = embed_passages(table_texts)
+            from app.services.table_chunker import chunk_tables
+            from app.config import settings as _cfg
+            # Build parent summary texts AND all child row-windows in one call
+            table_child_chunks, parent_summary_texts = chunk_tables(
+                parsed_doc.tables,
+                max_tokens=_cfg.TABLE_CHUNK_MAX_TOKENS,
+                max_rows=_cfg.TABLE_CHUNK_MAX_ROWS,
+                overlap_rows=_cfg.TABLE_CHUNK_OVERLAP_ROWS,
+                max_windows_per_table=_cfg.TABLE_MAX_WINDOWS_PER_TABLE,
+            )
+            # Parent summary embeddings (one per table, aligned to tables order)
+            table_embeddings = embed_passages(parent_summary_texts)
+            # Child window embeddings (one per TableRowChunk)
+            if table_child_chunks:
+                child_texts = [c.serialized_text for c in table_child_chunks]
+                table_child_embeddings = embed_passages(child_texts)
+                logger.info(
+                    "[%s] Table children: %d windows across %d tables",
+                    document_id, len(table_child_chunks), len(parsed_doc.tables),
+                )
 
         stage_times["embedding"] = time.monotonic() - t0
         job_repo.update_job(
@@ -326,6 +372,7 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                 except Exception as exc:
                     logger.warning("[%s] table crop upload failed (%d): %s", document_id, t.table_index, exc)
 
+        stored_ids = store_chunks(
         # Task 1: reconstruct table crops with the VLM (original image + Docling text
         # as OCR evidence) so table_store receives clean structured rows/cells rather
         # than raw OCR / TableFormer output. Mutates parsed_doc.tables in place; on any
@@ -360,6 +407,59 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
             table_embeddings=table_embeddings if len(table_embeddings) > 0 else None,
         )
 
+        # Stage 5a-ext: insert table child row-windows into table_chunk_store.
+        # Pairing: stored_ids["table_store"] is the list of table_store UUIDs in
+        # table_index order (returned by _store_tables via RETURNING id).  Each
+        # TableRowChunk carries .table_index which maps to position in that list.
+        # We build a dict {table_index → table_store_uuid} and pair each child.
+        # Gated on TABLE_CHILD_SEARCH_ENABLED; non-fatal if it fails.
+        from app.config import settings as _cfg
+        if _cfg.TABLE_CHILD_SEARCH_ENABLED and table_child_chunks and len(table_child_embeddings) > 0:
+            try:
+                from app.db.repositories.table_chunk_store import insert_table_chunks
+                import json as _json
+
+                parent_ids = stored_ids.get("table_store", [])
+                # Build mapping: position in parsed_doc.tables → table_store UUID
+                # parsed_doc.tables is in the same order that _store_tables inserts
+                # (and RETURNING id returns rows in insert order).
+                table_index_to_uuid: dict[int, str] = {
+                    t.table_index: parent_ids[i]
+                    for i, t in enumerate(parsed_doc.tables)
+                    if i < len(parent_ids)
+                }
+
+                child_rows: list[tuple] = []
+                for child, emb in zip(table_child_chunks, table_child_embeddings):
+                    table_uuid = table_index_to_uuid.get(child.table_index)
+                    if table_uuid is None:
+                        # Parent was not stored (e.g. table had no rows → skipped)
+                        continue
+                    child_rows.append((
+                        document_id,
+                        table_uuid,
+                        child.table_index,
+                        child.chunk_index,
+                        child.row_start,
+                        child.row_end,
+                        child.serialized_text,
+                        child.page_number,
+                        emb.tolist(),
+                        _json.dumps(child.chunk_metadata),
+                    ))
+
+                if child_rows:
+                    insert_table_chunks(child_rows)
+                    logger.info(
+                        "[%s] Stored %d table child chunks in table_chunk_store",
+                        document_id, len(child_rows),
+                    )
+            except Exception as _tc_exc:
+                logger.warning(
+                    "[%s] table_chunk_store insert failed (non-fatal): %s",
+                    document_id, _tc_exc,
+                )
+
         # Stage 5b: write image OCR content into the correct store and update stored_in.
         # Runs after store_chunks() so the regular-chunk clear doesn't wipe these rows.
         if parsed_doc.images:
@@ -384,23 +484,6 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                 logger.warning("[%s] table crop image_store registration failed (non-fatal): %s",
                                document_id, _ti_exc)
 
-        # Store table embeddings if financial
-        if router_result.document_type == "financial" and len(table_embeddings) > 0:
-            from app.db.connection import get_db
-            import psycopg2.extras
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT id FROM manthan_rag_working.table_store WHERE document_id = %s ORDER BY table_index",
-                        (document_id,),
-                    )
-                    table_ids = [row[0] for row in cur.fetchall()]
-                    for tid, emb in zip(table_ids, table_embeddings):
-                        cur.execute(
-                            "UPDATE manthan_rag_working.table_store SET embedding = %s::vector WHERE id = %s",
-                            (emb.tolist(), tid),
-                        )
-
         stage_times["storing"] = time.monotonic() - t0
         job_repo.update_job(
             job_id, "storing", progress=100,
@@ -409,29 +492,23 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         )
         doc_repo.update_status(document_id, "storing", stored_at=True)
 
-        # ── Stage 6: GRAPH (multi-PDF connections, best-effort) ──
-        # Extract entities and link this doc into the Neo4j graph. Entirely
-        # non-fatal: a down/disabled Neo4j logs and continues — chunks are
-        # already stored, so retrieval still works exactly as Phase 3.
+        # ── Stage 6: GRAPH (multi-PDF connections + full GraphRAG, best-effort) ──
+        # Unified stage-6 helper handles both the lightweight legacy path
+        # (GRAPHRAG_ENABLED=False) and the full GraphRAG path (GRAPHRAG_ENABLED=True).
+        # Entirely non-fatal: a down/disabled Neo4j logs and continues.
         job_repo.update_job(job_id, "graph", progress=0)
         t0 = time.monotonic()
         try:
-            from pathlib import Path as _Path
-            from app.services import graph_service
-            if graph_service.is_available():
-                graph_filename = (
-                    router_result.doc_title
-                    or parsed_doc.metadata.get("title")
-                    or _Path(storage_path).name
-                )
-                doc_meta, entities = _build_graph_inputs(
-                    parsed_doc, document_id, graph_filename, router_result.document_type,
-                )
-                graph_service.upsert_document(**doc_meta)
-                graph_service.upsert_entities(document_id, entities)
-                logger.info("[%s] Graph: linked %d entities", document_id, len(entities))
-            else:
-                logger.info("[%s] Graph stage skipped (neo4j unavailable)", document_id)
+            from app.services.graph_build_service import run_graph_stage
+            run_graph_stage(
+                document_id=document_id,
+                parsed_doc=parsed_doc,
+                chunks=chunks,
+                legal_clauses=legal_clauses,
+                router_result=router_result,
+                stored_ids=stored_ids,
+                storage_path=storage_path,
+            )
         except Exception as graph_exc:
             logger.warning("[%s] Graph stage failed (non-fatal): %s", document_id, graph_exc)
         job_repo.update_job(

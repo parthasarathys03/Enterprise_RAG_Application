@@ -1,9 +1,17 @@
 """
-Neo4j multi-PDF graph (Phase 4).
+Neo4j multi-PDF graph (Phase 4 + Feature 1.3 GraphRAG).
 
-Graph model: ``(:Document {id, filename, doc_type})-[:MENTIONS {count}]->(:Entity {key, name, type})``.
-Two documents are "connected" when they MENTION a shared Entity; retrieval uses
-``related_documents`` to expand from a query's entities to other docs that mention them.
+Graph model (legacy):
+    ``(:Document {id, filename, doc_type})-[:MENTIONS {count}]->(:Entity {key, name, type})``
+
+Feature 1.3 additions:
+    ``(:Chunk {id, pg_id, document_id, store, chunk_index, page_number,
+               section_title, text_preview})``
+    ``(:Document)-[:HAS_CHUNK]->(:Chunk)``
+    ``(:Chunk)-[:MENTIONS {count}]->(:Entity)``
+    ``(:Entity)-[:RELATES_TO {type, weight, description, doc_ids[]}]->(:Entity)``
+    ``(:Community {id, level, title, summary, summary_embedding, version})``
+    ``(:Entity)-[:IN_COMMUNITY]->(:Community)``
 
 **Degradation is mandatory.** Neo4j is not always running here, so every public
 call is wrapped: a disabled (``NEO4J_ENABLED=false``) or unreachable Neo4j makes
@@ -19,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 _driver = None          # cached neo4j.Driver once created
 _driver_failed = False  # set True after a creation failure so we stop retrying
+_schema_ensured = False  # True after ensure_schema() succeeds once
 
 
 def _get_driver():
@@ -148,3 +157,511 @@ def close() -> None:
         except Exception:
             pass
         _driver = None
+
+
+# ── Feature 1.3 GraphRAG additions ───────────────────────────────────────────
+
+def ensure_schema() -> None:
+    """Idempotent: create constraints and indexes for GraphRAG node types.
+    Called once after driver init (cached via _schema_ensured). No-op on failure."""
+    global _schema_ensured
+    if _schema_ensured:
+        return
+    drv = _get_driver()
+    if drv is None:
+        return
+    try:
+        with drv.session() as session:
+            # Entity uniqueness (already used by legacy upsert_entities)
+            session.run(
+                "CREATE CONSTRAINT entity_key_unique IF NOT EXISTS "
+                "FOR (e:Entity) REQUIRE e.key IS UNIQUE"
+            )
+            # Document uniqueness (already used by legacy upsert_document)
+            session.run(
+                "CREATE CONSTRAINT document_id_unique IF NOT EXISTS "
+                "FOR (d:Document) REQUIRE d.id IS UNIQUE"
+            )
+            # Chunk uniqueness
+            session.run(
+                "CREATE CONSTRAINT chunk_id_unique IF NOT EXISTS "
+                "FOR (c:Chunk) REQUIRE c.id IS UNIQUE"
+            )
+            # Community uniqueness
+            session.run(
+                "CREATE CONSTRAINT community_id_unique IF NOT EXISTS "
+                "FOR (com:Community) REQUIRE com.id IS UNIQUE"
+            )
+            # Index: Entity.community for community lookup
+            session.run(
+                "CREATE INDEX entity_community_idx IF NOT EXISTS "
+                "FOR (e:Entity) ON (e.community)"
+            )
+        _schema_ensured = True
+        logger.info("Neo4j GraphRAG schema ensured")
+    except Exception as exc:
+        logger.warning("ensure_schema failed (non-fatal): %s", exc)
+
+
+def upsert_chunk_graph(
+    document_id: str,
+    store: str,
+    chunk_index: int,
+    pg_id: str,
+    page_number,
+    section_title,
+    text_preview: str,
+    entities: list[dict],
+    relationships: list[dict],
+) -> None:
+    """Single transaction: upsert a Chunk node + entity/relationship edges.
+
+    entities: [{"name", "key", "type", "description"}, ...]
+    relationships: [{"source_key", "target_key", "type", "description"}, ...]
+
+    Also updates doc-level (Document)-[:MENTIONS]->(Entity) so the legacy
+    graph_expanded_chunks still works. No-op on failure.
+    """
+    drv = _get_driver()
+    if drv is None or not document_id:
+        return
+
+    chunk_node_id = f"{document_id}:{store}:{chunk_index}"
+
+    try:
+        with drv.session() as session:
+            # 1. MERGE Chunk node + link Document → Chunk
+            session.run(
+                """
+                MERGE (d:Document {id: $doc_id})
+                MERGE (c:Chunk {id: $chunk_id})
+                  ON CREATE SET
+                    c.pg_id = $pg_id,
+                    c.document_id = $doc_id,
+                    c.store = $store,
+                    c.chunk_index = $chunk_index,
+                    c.page_number = $page_number,
+                    c.section_title = $section_title,
+                    c.text_preview = $text_preview
+                  ON MATCH SET
+                    c.pg_id = $pg_id,
+                    c.page_number = $page_number,
+                    c.section_title = $section_title,
+                    c.text_preview = $text_preview
+                MERGE (d)-[:HAS_CHUNK]->(c)
+                """,
+                doc_id=document_id,
+                chunk_id=chunk_node_id,
+                pg_id=pg_id or "",
+                store=store or "",
+                chunk_index=chunk_index,
+                page_number=page_number,
+                section_title=section_title or "",
+                text_preview=(text_preview or "")[:200],
+            )
+
+            if not entities:
+                return
+
+            # 2. MERGE Entity nodes + Chunk -[MENTIONS]-> Entity + Doc -[MENTIONS]-> Entity
+            entity_rows = [
+                {
+                    "key": e["key"],
+                    "name": e["name"],
+                    "type": e.get("type", "misc"),
+                    "description": e.get("description", ""),
+                }
+                for e in entities if e.get("key")
+            ]
+            if entity_rows:
+                session.run(
+                    """
+                    MATCH (d:Document {id: $doc_id})
+                    MATCH (c:Chunk {id: $chunk_id})
+                    UNWIND $rows AS row
+                    MERGE (e:Entity {key: row.key})
+                      ON CREATE SET
+                        e.name = row.name,
+                        e.type = row.type,
+                        e.description = row.description
+                    MERGE (c)-[cm:MENTIONS]->(e)
+                      ON CREATE SET cm.count = 1
+                      ON MATCH  SET cm.count = cm.count + 1
+                    MERGE (d)-[dm:MENTIONS]->(e)
+                      ON CREATE SET dm.count = 1
+                      ON MATCH  SET dm.count = dm.count + 1
+                    """,
+                    doc_id=document_id,
+                    chunk_id=chunk_node_id,
+                    rows=entity_rows,
+                )
+
+            # 3. MERGE RELATES_TO edges between entity pairs
+            if relationships:
+                rel_rows = [
+                    {
+                        "src": r["source_key"],
+                        "tgt": r["target_key"],
+                        "type": r.get("type", "RELATES_TO"),
+                        "description": r.get("description", ""),
+                        "doc_id": document_id,
+                    }
+                    for r in relationships
+                    if r.get("source_key") and r.get("target_key")
+                ]
+                if rel_rows:
+                    session.run(
+                        """
+                        UNWIND $rows AS row
+                        MATCH (src:Entity {key: row.src})
+                        MATCH (tgt:Entity {key: row.tgt})
+                        MERGE (src)-[r:RELATES_TO {type: row.type}]->(tgt)
+                          ON CREATE SET
+                            r.weight = 1,
+                            r.description = row.description,
+                            r.doc_ids = [row.doc_id]
+                          ON MATCH SET
+                            r.weight = r.weight + 1,
+                            r.doc_ids = CASE
+                              WHEN row.doc_id IN r.doc_ids THEN r.doc_ids
+                              ELSE r.doc_ids + [row.doc_id]
+                            END
+                        """,
+                        rows=rel_rows,
+                    )
+
+    except Exception as exc:
+        logger.warning(
+            "[%s] upsert_chunk_graph failed (non-fatal): %s", document_id, exc
+        )
+
+
+def fetch_entity_graph() -> tuple[list, list]:
+    """Fetch all Entity nodes and RELATES_TO edges for Python-side clustering.
+
+    Returns:
+        nodes: list of entity keys (str)
+        edges: list of (src_key, tgt_key, weight) tuples
+
+    Returns ([], []) when graph is down.
+    """
+    drv = _get_driver()
+    if drv is None:
+        return [], []
+    try:
+        nodes: list[str] = []
+        edges: list[tuple] = []
+        with drv.session() as session:
+            # All entity keys
+            result = session.run("MATCH (e:Entity) RETURN e.key AS key")
+            for record in result:
+                key = record["key"]
+                if key:
+                    nodes.append(key)
+
+            # All RELATES_TO edges with weight
+            result = session.run(
+                """
+                MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity)
+                RETURN a.key AS src, b.key AS tgt, r.weight AS weight
+                """
+            )
+            for record in result:
+                src = record["src"]
+                tgt = record["tgt"]
+                w = record["weight"] or 1
+                if src and tgt:
+                    edges.append((src, tgt, float(w)))
+
+        return nodes, edges
+    except Exception as exc:
+        logger.warning("fetch_entity_graph failed (non-fatal): %s", exc)
+        return [], []
+
+
+def write_communities(
+    assignments: dict,
+    summaries: dict,
+    version: int,
+) -> None:
+    """Write Community nodes and Entity-[:IN_COMMUNITY]->Community edges.
+
+    assignments: {entity_key: community_id (int)}
+    summaries: {community_id: {"title": str, "summary": str, "embedding": list|None}}
+    version: monotonically increasing int for atomic swap
+
+    After writing, deletes Community nodes from prior versions. No-op on failure.
+    """
+    drv = _get_driver()
+    if drv is None or not assignments:
+        return
+
+    try:
+        with drv.session() as session:
+            # Collect unique community ids
+            community_ids = set(assignments.values())
+
+            # Upsert Community nodes
+            for cid in community_ids:
+                info = summaries.get(cid) or summaries.get(str(cid)) or {}
+                title = info.get("title", f"Community {cid}")
+                summary = info.get("summary", "")
+                emb = info.get("embedding")  # list[float] or None
+
+                session.run(
+                    """
+                    MERGE (com:Community {id: $id})
+                    SET com.level = 0,
+                        com.title = $title,
+                        com.summary = $summary,
+                        com.version = $version
+                    """,
+                    id=str(cid),
+                    title=title,
+                    summary=summary,
+                    version=version,
+                )
+                if emb is not None:
+                    # Store embedding as a property (list of floats)
+                    session.run(
+                        """
+                        MATCH (com:Community {id: $id})
+                        SET com.summary_embedding = $emb
+                        """,
+                        id=str(cid),
+                        emb=emb,
+                    )
+
+            # Link entities to communities
+            assignment_rows = [
+                {"entity_key": k, "community_id": str(v)}
+                for k, v in assignments.items()
+            ]
+            session.run(
+                """
+                UNWIND $rows AS row
+                MATCH (e:Entity {key: row.entity_key})
+                MATCH (com:Community {id: row.community_id})
+                MERGE (e)-[:IN_COMMUNITY]->(com)
+                """,
+                rows=assignment_rows,
+            )
+
+            # Delete old-version Community nodes (atomic-ish swap)
+            session.run(
+                """
+                MATCH (com:Community)
+                WHERE com.version < $version
+                DETACH DELETE com
+                """,
+                version=version,
+            )
+
+        logger.info(
+            "write_communities: %d communities, %d entity assignments (version=%d)",
+            len(community_ids), len(assignments), version,
+        )
+    except Exception as exc:
+        logger.warning("write_communities failed (non-fatal): %s", exc)
+
+
+def local_neighborhood(
+    entity_keys: list[str],
+    hops: int = 1,
+    limit: int = 20,
+) -> list[dict]:
+    """Return chunks that MENTION seed entities + 1-hop RELATES_TO neighbours.
+
+    Returns list of {pg_id, document_id, store, score} where score is
+    1/(1+hop_distance) — closer chunks score higher. Returns [] on failure.
+    """
+    drv = _get_driver()
+    if drv is None or not entity_keys:
+        return []
+    try:
+        results: list[dict] = []
+        with drv.session() as session:
+            # Seed entity chunks (hop 0)
+            result = session.run(
+                """
+                MATCH (e:Entity)<-[:MENTIONS]-(c:Chunk)
+                WHERE e.key IN $keys
+                RETURN c.pg_id AS pg_id, c.document_id AS document_id,
+                       c.store AS store, 1.0 AS score
+                LIMIT $limit
+                """,
+                keys=entity_keys,
+                limit=limit,
+            )
+            seen_pg_ids: set[str] = set()
+            for record in result:
+                pg_id = record["pg_id"]
+                if not pg_id or pg_id in seen_pg_ids:
+                    continue
+                seen_pg_ids.add(pg_id)
+                results.append({
+                    "pg_id": pg_id,
+                    "document_id": record["document_id"],
+                    "store": record["store"],
+                    "score": float(record["score"] or 1.0),
+                })
+
+            if hops >= 1:
+                # 1-hop: entities connected via RELATES_TO to seed entities
+                result = session.run(
+                    """
+                    MATCH (e:Entity)-[:RELATES_TO]-(neighbour:Entity)<-[:MENTIONS]-(c:Chunk)
+                    WHERE e.key IN $keys
+                    RETURN c.pg_id AS pg_id, c.document_id AS document_id,
+                           c.store AS store, 0.5 AS score
+                    LIMIT $limit
+                    """,
+                    keys=entity_keys,
+                    limit=limit,
+                )
+                for record in result:
+                    pg_id = record["pg_id"]
+                    if not pg_id or pg_id in seen_pg_ids:
+                        continue
+                    seen_pg_ids.add(pg_id)
+                    results.append({
+                        "pg_id": pg_id,
+                        "document_id": record["document_id"],
+                        "store": record["store"],
+                        "score": float(record["score"] or 0.5),
+                    })
+
+        results.sort(key=lambda x: x["score"], reverse=True)
+        return results[:limit]
+
+    except Exception as exc:
+        logger.warning("local_neighborhood failed (non-fatal): %s", exc)
+        return []
+
+
+def top_communities(limit: int = 10) -> list[dict]:
+    """Return top communities ordered by summary length (size proxy).
+
+    Returns list of {id, title, summary, summary_embedding}. Returns [] on failure.
+    """
+    drv = _get_driver()
+    if drv is None:
+        return []
+    try:
+        with drv.session() as session:
+            result = session.run(
+                """
+                MATCH (com:Community)
+                RETURN com.id AS id, com.title AS title, com.summary AS summary,
+                       com.summary_embedding AS embedding
+                ORDER BY size(com.summary) DESC
+                LIMIT $limit
+                """,
+                limit=limit,
+            )
+            out = []
+            for record in result:
+                out.append({
+                    "id": record["id"],
+                    "title": record["title"] or "",
+                    "summary": record["summary"] or "",
+                    "summary_embedding": record["embedding"],
+                })
+            return out
+    except Exception as exc:
+        logger.warning("top_communities failed (non-fatal): %s", exc)
+        return []
+
+
+def communities_by_embedding(query_emb: list, limit: int = 8) -> list[dict]:
+    """Return communities closest to query_emb by cosine similarity.
+
+    Falls back to top_communities if no embeddings stored. Returns [] on failure.
+    """
+    drv = _get_driver()
+    if drv is None:
+        return []
+    try:
+        with drv.session() as session:
+            result = session.run(
+                """
+                MATCH (com:Community)
+                WHERE com.summary_embedding IS NOT NULL
+                RETURN com.id AS id, com.title AS title, com.summary AS summary,
+                       com.summary_embedding AS embedding
+                LIMIT 50
+                """
+            )
+            records = [
+                {
+                    "id": r["id"],
+                    "title": r["title"] or "",
+                    "summary": r["summary"] or "",
+                    "embedding": r["embedding"],
+                }
+                for r in result
+            ]
+
+        if not records:
+            # No embeddings stored — fall back to top_communities
+            return top_communities(limit)
+
+        # Score by dot product (both normalized)
+        import math
+        def _dot(a, b):
+            return sum(x * y for x, y in zip(a, b))
+
+        qn = math.sqrt(sum(x * x for x in query_emb)) or 1.0
+        q_unit = [x / qn for x in query_emb]
+
+        scored = []
+        for rec in records:
+            emb = rec["embedding"]
+            if not emb:
+                scored.append((0.0, rec))
+                continue
+            en = math.sqrt(sum(x * x for x in emb)) or 1.0
+            e_unit = [x / en for x in emb]
+            sim = _dot(q_unit, e_unit)
+            scored.append((sim, rec))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [r for _, r in scored[:limit]]
+
+    except Exception as exc:
+        logger.warning("communities_by_embedding failed (non-fatal): %s", exc)
+        return []
+
+
+def clear_document_graph(document_id: str) -> None:
+    """Detach-delete all Chunk nodes for this document.
+
+    Also decrements RELATES_TO weights from this doc's relationships.
+    Used before re-ingestion. No-op on failure.
+    """
+    drv = _get_driver()
+    if drv is None or not document_id:
+        return
+    try:
+        with drv.session() as session:
+            # Decrement RELATES_TO weight for edges sourced from this doc
+            session.run(
+                """
+                MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity)
+                WHERE $doc_id IN r.doc_ids
+                SET r.doc_ids = [x IN r.doc_ids WHERE x <> $doc_id],
+                    r.weight = CASE WHEN r.weight > 1 THEN r.weight - 1 ELSE 1 END
+                """,
+                doc_id=document_id,
+            )
+            # Detach-delete Chunk nodes for this document
+            session.run(
+                """
+                MATCH (c:Chunk {document_id: $doc_id})
+                DETACH DELETE c
+                """,
+                doc_id=document_id,
+            )
+        logger.debug("[%s] clear_document_graph done", document_id)
+    except Exception as exc:
+        logger.warning("[%s] clear_document_graph failed (non-fatal): %s", document_id, exc)

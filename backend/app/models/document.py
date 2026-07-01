@@ -42,6 +42,9 @@ class ExtractedTable:
     raw_text: str = ""
     markdown_text: str = ""
     image_png_bytes: Optional[bytes] = None
+    # Populated by _parse_non_pdf for oversized sheets (feature 1.2).
+    # e.g. {"oversized": True, "row_count": 12000}
+    table_metadata: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -93,6 +96,23 @@ class TableChunk:
     context_after: str
     bbox: Optional[BoundingBox] = None
     table_metadata: dict = field(default_factory=dict)
+
+
+@dataclass
+class TableRowChunk:
+    """A token-bounded row-window of a parent table — child of table_store.
+
+    Produced by table_chunker.build_row_windows() and stored in table_chunk_store.
+    The parent table_store row holds the summary embedding; each child holds a
+    per-window embedding for fine-grained semantic retrieval.
+    """
+    table_index: int          # matches ExtractedTable.table_index (and table_store.table_index)
+    chunk_index: int          # 0-based window index within this table
+    row_start: int            # first data row index (0-based) included in this window
+    row_end: int              # last data row index (inclusive, 0-based)
+    serialized_text: str      # "Col1: val1; Col2: val2\n..." with header repeated
+    page_number: int          # page of the parent table
+    chunk_metadata: dict = field(default_factory=dict)
 
 
 @dataclass

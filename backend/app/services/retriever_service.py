@@ -358,6 +358,103 @@ def _query_document_store(conn, embedding: np.ndarray, document_types, document_
 
 
 def _query_table_store(conn, embedding: np.ndarray, document_types, document_id, top_k: int) -> list:
+    """Query table content via child row-windows (table_chunk_store) when
+    TABLE_CHILD_SEARCH_ENABLED, falling back to parent-summary ANN for tables
+    that have no children (tiny/image-derived tables with empty json_data).
+
+    Result deduplication: multiple windows from the same table_id are collapsed
+    to the best-distance window so one wide table can't flood the pool.
+    When TABLE_CHILD_SEARCH_ENABLED is False, the original parent-only ANN path
+    is used unchanged.
+    """
+    from app.config import settings as _cfg
+
+    if not _cfg.TABLE_CHILD_SEARCH_ENABLED:
+        return _query_table_store_parent_only(conn, embedding, document_types, document_id, top_k)
+
+    # ── Child ANN search (table_chunk_store JOIN table_store) ─────────────────
+    type_sql_ts, type_params_ts = _type_filter(document_types, alias="dr")
+    doc_sql_tcs, doc_params_tcs = _doc_filter(document_id, "tcs")
+    emb = _emb_str(embedding)
+
+    child_sql = f"""
+        SELECT
+            tcs.id::text,
+            tcs.document_id::text,
+            tcs.serialized_text,
+            COALESCE(ts.page_number, tcs.page_number) AS page_number,
+            ts.markdown_text,
+            (tcs.embedding <=> %s::vector) AS distance,
+            dr.original_filename,
+            dr.document_type,
+            dr.storage_path,
+            dr.storage_bucket,
+            ts.bbox,
+            ts.id::text AS table_id
+        FROM manthan_rag_working.table_chunk_store tcs
+        JOIN manthan_rag_working.table_store ts
+             ON ts.id = tcs.table_id
+        JOIN manthan_rag_working.document_registry dr
+             ON dr.id = tcs.document_id
+        WHERE dr.status = 'completed'
+          AND tcs.embedding IS NOT NULL
+        {type_sql_ts} {doc_sql_tcs}
+        ORDER BY tcs.embedding <=> %s::vector
+        LIMIT %s
+    """
+    child_params = [emb] + type_params_ts + doc_params_tcs + [emb, top_k]
+
+    with conn.cursor() as cur:
+        cur.execute(child_sql, child_params)
+        child_rows = cur.fetchall()
+
+    # Build child results, then dedup by table_id keeping best (lowest) distance
+    child_chunks: list[RetrievedChunk] = []
+    seen_table_ids: dict[str, RetrievedChunk] = {}  # table_id → best chunk so far
+
+    for r in child_rows:
+        chunk = RetrievedChunk(
+            chunk_id=r[0], document_id=r[1], text=r[2],
+            page_number=r[3], table_markdown=r[4],
+            distance=float(r[5]),
+            document_filename=r[6], document_type=r[7],
+            pdf_storage_path=r[8], pdf_bucket=r[9], bbox=r[10],
+            store_type="table",
+        )
+        table_id = r[11]
+        prior = seen_table_ids.get(table_id)
+        if prior is None or chunk.distance < prior.distance:
+            seen_table_ids[table_id] = chunk
+
+    child_chunks = list(seen_table_ids.values())
+
+    # ── Fallback parent ANN for tables with 0 children ────────────────────────
+    # These are tables inserted via image-crop OCR or tiny tables that produced
+    # no row windows (0 data rows).  We identify them by querying parent table_store
+    # rows that do NOT appear in table_chunk_store for this document (or globally
+    # for multi-doc queries).  The simplest efficient approach: run a separate
+    # parent-only ANN limited to top_k, then exclude table_ids already seen above.
+    parent_results = _query_table_store_parent_only(
+        conn, embedding, document_types, document_id, top_k,
+    )
+    # Only keep parents whose table_id is NOT already covered by a child window
+    for p in parent_results:
+        if p.chunk_id not in seen_table_ids:
+            child_chunks.append(p)
+
+    child_chunks.sort(key=lambda c: c.distance)
+    return child_chunks[:top_k]
+
+
+def _query_table_store_parent_only(
+    conn, embedding: np.ndarray, document_types, document_id, top_k: int
+) -> list:
+    """Original parent-summary ANN search on table_store.embedding.
+
+    Used as:
+    - The primary path when TABLE_CHILD_SEARCH_ENABLED=False.
+    - The fallback branch inside _query_table_store() for tables with 0 children.
+    """
     type_sql, type_params = _type_filter(document_types)
     doc_sql, doc_params = _doc_filter(document_id, "ts")
     emb = _emb_str(embedding)
