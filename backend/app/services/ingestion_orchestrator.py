@@ -96,20 +96,23 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         # Fast pre-scan (PyMuPDF, ~instant) → total page count + per-page image
         # estimate written BEFORE Docling, so the UI shows all pages (and the
         # upcoming workload) the moment parsing starts.
+        # Non-PDF formats (DOCX/PPTX/XLSX/HTML/MD) have no meaningful "pages"
+        # to pre-scan and PyMuPDF cannot open them — skip silently.
         _prescan = None
-        try:
-            _prescan = _prescan_pages(local_path)
-            job_repo.update_job(
-                job_id, "parsing", progress=5,
-                stage_detail={"parsing": {"pages": _prescan, "total_pages": len(_prescan),
-                                          "pages_done": 0, "phase": "parsing"}},
-            )
-        except Exception as _ps_exc:
-            # warning (not debug): a failed pre-scan means NO live per-page UI
-            # during parsing — usually a missing PyMuPDF (fitz) install. Surface
-            # it so a silent dependency gap doesn't masquerade as "parse is slow".
-            logger.warning("[%s] page pre-scan skipped (live parsing UI will be blank): %s",
-                           document_id, _ps_exc)
+        if _real_ext == ".pdf":
+            try:
+                _prescan = _prescan_pages(local_path)
+                job_repo.update_job(
+                    job_id, "parsing", progress=5,
+                    stage_detail={"parsing": {"pages": _prescan, "total_pages": len(_prescan),
+                                              "pages_done": 0, "phase": "parsing"}},
+                )
+            except Exception as _ps_exc:
+                # warning (not debug): a failed pre-scan means NO live per-page UI
+                # during parsing — usually a missing PyMuPDF (fitz) install. Surface
+                # it so a silent dependency gap doesn't masquerade as "parse is slow".
+                logger.warning("[%s] page pre-scan skipped (live parsing UI will be blank): %s",
+                               document_id, _ps_exc)
 
         # Live per-page progress: the chunked parser calls this after every page
         # chunk so the frontend can show "X of N pages done" with real counts.

@@ -593,4 +593,4 @@ async def query_documents_stream(req: QueryRequest):
         yield f"data: {_json.dumps(done_payload)}\n\n"
         yield "data: [DONE]\n\n"
 
-        return StreamingResponse(_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+    return StreamingResponse(_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)

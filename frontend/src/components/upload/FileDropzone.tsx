@@ -51,6 +51,8 @@ export function FileDropzone({ onFiles, disabled, maxSizeMB = 100 }: Props) {
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"],
       "text/html": [".html", ".htm"],
       "text/markdown": [".md"],
+      // Windows browsers often report .md files as text/plain instead of text/markdown
+      "text/plain": [".md"],
     },
     maxSize: maxSizeMB * 1024 * 1024,
     disabled,

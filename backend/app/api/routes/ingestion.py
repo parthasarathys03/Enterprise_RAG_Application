@@ -45,7 +45,7 @@ _EXT_TO_MIME: dict[str, str] = {
 }
 
 _SUPPORTED_EXTS = set(_EXT_TO_MIME.keys())
-_GENERIC_MIMES = {"application/octet-stream", ""}
+_GENERIC_MIMES = {"application/octet-stream", "text/plain", ""}
 
 
 def _ext_for(filename: str, content_type: str) -> str:

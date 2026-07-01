@@ -201,6 +201,85 @@ def _ensure_html_body(path: Path) -> Path:
     return Path(tmp.name)
 
 
+def _docx_paragraph_pages(path: Path) -> list[tuple[str, int]]:
+    """Return [(paragraph_text, page_number), ...] in document order for a DOCX.
+
+    Word documents are reflowable and carry no fixed page structure, so Docling
+    reports a single page. Word DOES cache its last on-screen pagination as
+    ``w:lastRenderedPageBreak`` elements (written at save time) plus any explicit
+    ``w:br w:type="page"`` breaks. Counting these in document order reconstructs
+    the page each paragraph belongs to — matching what the user sees in Word.
+
+    A .docx is a zip; word/document.xml is plain XML, so this needs no extra
+    dependency. Returns [] on any error (fail-open → caller keeps page_count=1).
+    """
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    out: list[tuple[str, int]] = []
+    try:
+        with zipfile.ZipFile(path) as z:
+            xml = z.read("word/document.xml")
+        root = ET.fromstring(xml)
+        body = root.find(f"{W}body")
+        if body is None:
+            return []
+        page = 1
+        for p in body.iter(f"{W}p"):
+            para_page: Optional[int] = None
+            parts: list[str] = []
+            # Walk the paragraph's descendants in document order so a break that
+            # precedes the text bumps the page before the text is tagged, while a
+            # break after the text only affects following paragraphs.
+            for node in p.iter():
+                tag = node.tag
+                if tag == f"{W}t" and node.text:
+                    if para_page is None:
+                        para_page = page
+                    parts.append(node.text)
+                elif tag == f"{W}lastRenderedPageBreak":
+                    page += 1
+                elif tag == f"{W}br" and node.get(f"{W}type") == "page":
+                    page += 1
+            text = "".join(parts).strip()
+            if text:
+                out.append((text, para_page if para_page is not None else page))
+        return out
+    except Exception:
+        return []
+
+
+def _assign_docx_pages(text_blocks: list, para_pages: list[tuple[str, int]]) -> None:
+    """Reassign TextBlock.page_number in place from the DOCX paragraph→page map.
+
+    Docling text blocks and Word paragraphs are ~1:1 in document order. We walk
+    both in order with a single forward pointer and match by normalised text
+    prefix; unmatched blocks inherit the last known page (monotonic, no regress).
+    Best-effort: any block that cannot be matched keeps the running page.
+    """
+    def _norm(s: str) -> str:
+        return re.sub(r"\s+", " ", s or "").strip().lower()
+
+    n = len(para_pages)
+    j = 0
+    last_page = 1
+    for blk in text_blocks:
+        bt = _norm(blk.text)
+        if not bt:
+            blk.page_number = last_page
+            continue
+        k = j
+        while k < n:
+            pt = _norm(para_pages[k][0])
+            if pt and (pt[:30] == bt[:30] or pt.startswith(bt[:20]) or bt.startswith(pt[:20])):
+                last_page = para_pages[k][1]
+                j = k + 1
+                break
+            k += 1
+        blk.page_number = last_page
+
+
 def _parse_html_fallback(path: Path, doc_id: str) -> ParsedDocument:
     """BeautifulSoup plain-text fallback when Docling fails on HTML."""
     from bs4 import BeautifulSoup
@@ -272,11 +351,6 @@ def _parse_non_pdf(path: Path, doc_id: str) -> ParsedDocument:
         converter = _make_converter_multi()
         doc = converter.convert(str(parse_path)).document
     except Exception as _docling_exc:
-        if fixed_path and fixed_path != path:
-            try:
-                os.unlink(fixed_path)
-            except OSError:
-                pass
         if ext in (".html", ".htm"):
             logger.warning(
                 "[%s] Docling HTML parse failed (%s) — using BeautifulSoup fallback",
@@ -285,6 +359,7 @@ def _parse_non_pdf(path: Path, doc_id: str) -> ParsedDocument:
             return _parse_html_fallback(path, doc_id)
         raise
     finally:
+        # Single cleanup point — covers success, HTML fallback return, and re-raise.
         if fixed_path and fixed_path != path:
             try:
                 os.unlink(fixed_path)
@@ -294,22 +369,39 @@ def _parse_non_pdf(path: Path, doc_id: str) -> ParsedDocument:
     text_blocks, raw_parts, images, image_pages = _extract_items(doc)
     tables = _extract_tables(doc)
 
-    # Oversized-table guard (Excel-aware, non-destructive).
-    xlsx_max = _settings.XLSX_MAX_ROWS_PER_SHEET
-    for tbl in tables:
-        row_count = len(tbl.rows) if tbl.rows else 0
-        if row_count > xlsx_max:
-            if tbl.table_metadata is None:
-                tbl.table_metadata = {}
-            tbl.table_metadata["oversized"] = True
-            tbl.table_metadata["row_count"] = row_count
-            logger.warning(
-                "[%s] Table %d has %d rows (> XLSX_MAX_ROWS_PER_SHEET=%d); flagged as oversized",
-                doc_id, tbl.table_index, row_count, xlsx_max,
-            )
+    # Oversized-table guard: XLSX-only, non-destructive metadata flag.
+    # Only meaningful for spreadsheets; DOCX/PPTX/HTML tables have no row limit.
+    if ext in (".xlsx",):
+        xlsx_max = _settings.XLSX_MAX_ROWS_PER_SHEET
+        for tbl in tables:
+            row_count = len(tbl.rows) if tbl.rows else 0
+            if row_count > xlsx_max:
+                if tbl.table_metadata is None:
+                    tbl.table_metadata = {}
+                tbl.table_metadata["oversized"] = True
+                tbl.table_metadata["row_count"] = row_count
+                logger.warning(
+                    "[%s] Table %d has %d rows (> XLSX_MAX_ROWS_PER_SHEET=%d); flagged as oversized",
+                    doc_id, tbl.table_index, row_count, xlsx_max,
+                )
 
     raw_text = "\n\n".join(raw_parts)
     page_count = len(doc.pages) if hasattr(doc, "pages") and doc.pages else 1
+
+    # DOCX pagination: Docling reports 1 page for reflowable Word docs. Recover
+    # the real page count + per-block page numbers from Word's cached page-break
+    # markers so the UI shows the true page breakdown instead of "Pg 1 only".
+    if ext == ".docx":
+        try:
+            para_pages = _docx_paragraph_pages(path)
+            if para_pages:
+                max_page = max(pg for _, pg in para_pages)
+                if max_page > 1:
+                    _assign_docx_pages(text_blocks, para_pages)
+                    page_count = max(page_count, max_page)
+                    logger.info("[%s] DOCX pagination recovered: %d pages", doc_id, page_count)
+        except Exception as _pp_exc:
+            logger.warning("[%s] DOCX page recovery failed (non-fatal): %s", doc_id, _pp_exc)
 
     return ParsedDocument(
         doc_id=doc_id,

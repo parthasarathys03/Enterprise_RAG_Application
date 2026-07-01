@@ -701,9 +701,12 @@ function QueryTimeline({ synthesisInfo, embeddingModel, rerankerName }: {
   const [elapsedMs, setElapsedMs] = useState(0);
   const startRef = useRef(Date.now());
 
-  // When the backend emits SSE stage events, activeStageId drives the active
-  // stage directly. When it is absent (old backend / flag off), the time-estimate
-  // animation below keeps working unchanged as a fallback.
+  // SSE per-stage events are only emitted when AGENTIC_RAG_ENABLED and are not
+  // yet plumbed into this component, so activeStageId has no source today. Keep
+  // it null → the time-estimate animation below drives the active stage (the
+  // documented fallback). When stage events are wired, pass activeStageId in as
+  // a prop and this logic activates automatically.
+  const activeStageId: string | null = null;
   const sseIdx = activeStageId != null
     ? PIPELINE_STAGES.findIndex((s) => s.id === activeStageId)
     : -1;
@@ -1044,16 +1047,19 @@ function DocumentChat({
     // async closure, so we need a plain variable to carry it into AssistantMessage.
     let localSynthesisInfo: SynthesisInfo | null = null;
 
+    // Shared request body for both the streaming and the non-streaming fallback.
+    const body = JSON.stringify({
+      query: q,
+      document_types: selectedTypes.length > 0 ? selectedTypes : undefined,
+      top_k: 3,
+      use_reranker: true,
+    });
+
     try {
       const resp = await fetch("/api/v1/query/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          query: q,
-          document_types: selectedTypes.length > 0 ? selectedTypes : undefined,
-          top_k: 3,
-          use_reranker: true,
-        }),
+        body,
         signal: abortRef.current.signal,
       });
 
@@ -1115,6 +1121,7 @@ function DocumentChat({
           } catch { /* ignore malformed SSE lines */ }
         }
       }
+      }  // close else block
 
       const assistantMsg: AssistantMessage = {
         role: "assistant",

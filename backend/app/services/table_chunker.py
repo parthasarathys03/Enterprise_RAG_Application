@@ -220,6 +220,7 @@ def chunk_tables(
         summary_texts.append(build_table_summary_text(table))
 
         rows = table.rows or []
+        headers = table.headers or []
         if not rows:
             # 0 data rows → no children
             continue
@@ -239,12 +240,30 @@ def chunk_tables(
             import math
             rows_needed = math.ceil(len(rows) / max_windows_per_table)
             effective_max_rows = max(rows_needed, max_rows)
+            # The token budget must ALSO permit that many rows per window, else it
+            # stays the binding constraint and the window count never drops (the
+            # coarsening would silently no-op). Raise max_tokens to fit the widest
+            # `effective_max_rows` rows plus the header context line.
+            widest_row_words = max(
+                (_word_count(serialize_row(headers, r)) for r in rows), default=1
+            )
+            caption_part = table.caption or f"Table {table.table_index}"
+            header_line = (
+                f"Table: {caption_part} | "
+                f"Columns: {', '.join(headers) if headers else '(no headers)'}"
+            )
+            header_words = _word_count(header_line)
+            needed_words = header_words + effective_max_rows * widest_row_words
+            effective_max_tokens = max(max_tokens, math.ceil(needed_words / _WORDS_PER_TOKEN) + 1)
             coarsened = True
-            trial_chunks = build_row_windows(table, max_tokens, effective_max_rows, overlap_rows)
+            trial_chunks = build_row_windows(
+                table, effective_max_tokens, effective_max_rows, overlap_rows
+            )
             logger.info(
-                "table_chunker: table %d had %d windows (cap=%d) → coarsened to %d rows/window → %d windows",
+                "table_chunker: table %d had %d windows (cap=%d) → coarsened to "
+                "%d rows/window (budget %d tok) → %d windows",
                 table.table_index, n_windows, max_windows_per_table,
-                effective_max_rows, len(trial_chunks),
+                effective_max_rows, effective_max_tokens, len(trial_chunks),
             )
 
         if coarsened:
