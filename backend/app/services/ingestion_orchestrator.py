@@ -326,6 +326,28 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                 except Exception as exc:
                     logger.warning("[%s] table crop upload failed (%d): %s", document_id, t.table_index, exc)
 
+        # Task 1: reconstruct table crops with the VLM (original image + Docling text
+        # as OCR evidence) so table_store receives clean structured rows/cells rather
+        # than raw OCR / TableFormer output. Mutates parsed_doc.tables in place; on any
+        # failure the Docling extraction is kept (no regression). Bounded-parallel.
+        table_vlm_analyses: dict = {}
+        if any(getattr(t, "image_png_bytes", None) for t in parsed_doc.tables):
+            try:
+                from app.services.table_reconstruction import reconstruct_tables_with_vlm
+                table_vlm_analyses = reconstruct_tables_with_vlm(
+                    parsed_doc, max_workers=_settings.VLM_MAX_CONCURRENCY,
+                )
+            except Exception as _tv_exc:
+                logger.warning("[%s] table-crop VLM reconstruction failed (non-fatal): %s",
+                               document_id, _tv_exc)
+            # Enrich the image_store repository row with the VLM output when present.
+            for _r in table_image_records:
+                _a = table_vlm_analyses.get(_r["table_index"])
+                if _a and _a.get("structured_content"):
+                    _r["vlm_ocr_text"] = _a.get("vlm_ocr_text", "") or _r.get("ocr_text", "")
+                    _r["structured_content"] = _a.get("structured_content", "")
+                    _r["processing_status"] = "VLM_PROCESSED"
+
         store_chunks(
             document_id=document_id,
             document_type=router_result.document_type,
@@ -579,13 +601,24 @@ def _prepare_image_record(img, document_id: str, bucket: str, prefilter=None):
     if img.bbox:
         bbox = {"x1": img.bbox.x1, "y1": img.bbox.y1, "x2": img.bbox.x2, "y2": img.bbox.y2}
 
-    fallback_content = raw_ocr if decision.processing_status == STATUS_OCR_ONLY else ""
-    fallback_analysis = {
-        "structured_content": fallback_content, "vlm_ocr_text": "",
-        "detected_store": "image_store", "confidence": 0.0,
-        "reason_for_store_selection": decision.skip_reason or "pre-filtered (no VLM)",
-        "content_type": ("text" if decision.processing_status == STATUS_OCR_ONLY else "figure"),
-    }
+    # OCR_ONLY images carry real document text (no visual structure) — route that
+    # text to vector_store so it stays searchable (Task 3: "images containing
+    # document text → vector_store"). SKIPPED images (logos/icons/blanks/etc.) are
+    # non-informative and stay in image_store as pure repository rows.
+    if decision.processing_status == STATUS_OCR_ONLY:
+        fallback_analysis = {
+            "structured_content": raw_ocr, "vlm_ocr_text": "",
+            "detected_store": "vector_store", "confidence": 0.0,
+            "reason_for_store_selection": "OCR-only text label routed to vector_store",
+            "content_type": "text",
+        }
+    else:
+        fallback_analysis = {
+            "structured_content": "", "vlm_ocr_text": "",
+            "detected_store": "image_store", "confidence": 0.0,
+            "reason_for_store_selection": decision.skip_reason or "pre-filtered (skipped)",
+            "content_type": "figure",
+        }
 
     return {
         "img": img,
@@ -649,10 +682,14 @@ def _run_vlm_for_pending(document_id: str, index: int, pending: dict) -> dict:
         return analyze_image(img.png_bytes, pending["raw_ocr"])
     except Exception as exc:
         logger.warning("[%s] analyze_image failed (img %d): %s", document_id, img.image_index, exc)
+        # Kept image, VLM crashed — keep its OCR text searchable in vector_store
+        # rather than orphaning it in image_store (consistent with analyze_image's
+        # own fail-open fallback).
         return {
             "structured_content": pending["raw_ocr"], "vlm_ocr_text": "",
-            "detected_store": "image_store", "confidence": 0.0,
-            "reason_for_store_selection": "analyze failed", "content_type": "figure",
+            "detected_store": "vector_store", "confidence": 0.0,
+            "reason_for_store_selection": "analyze failed; routed OCR to vector_store",
+            "content_type": "text",
         }
 
 

@@ -641,7 +641,12 @@ def store_table_crop_images(document_id: str, records: list[dict], embeddings) -
     for rec, _emb in rec_emb:
         bbox_json = json.dumps(rec["bbox"]) if isinstance(rec.get("bbox"), dict) else rec.get("bbox")
         ocr_text = rec.get("ocr_text")
-        structured_content = rec.get("ocr_text") or rec.get("caption") or ""
+        # When the table crop was reconstructed by the VLM (Task 1) the orchestrator
+        # passes vlm_ocr_text / structured_content / processing_status on the record;
+        # otherwise fall back to the OCR mirror + OCR_ONLY (pre-VLM behaviour).
+        vlm_ocr_text = rec.get("vlm_ocr_text") or ocr_text
+        structured_content = rec.get("structured_content") or rec.get("ocr_text") or rec.get("caption") or ""
+        processing_status = rec.get("processing_status") or "OCR_ONLY"
         img_rows.append((
             document_id,                                                           # document_id
             _TABLE_CROP_IMAGE_STORE_OFFSET + rec["table_index"],                   # image_index
@@ -652,14 +657,14 @@ def store_table_crop_images(document_id: str, records: list[dict], embeddings) -
             "image/png",                                                           # mime_type
             None,                                                                  # width
             None,                                                                  # height
-            ocr_text,                                                              # ocr_text
-            ocr_text,                                                              # vlm_ocr_text (no VLM for crops; mirror OCR)
+            ocr_text,                                                              # ocr_text (raw)
+            vlm_ocr_text,                                                          # vlm_ocr_text (VLM transcription if run, else OCR mirror)
             structured_content,                                                    # structured_content
             json.dumps({"source": "table_crop", "table_index": rec["table_index"]}),  # image_metadata (::jsonb)
             "table",                                                               # content_type
             "table_store",                                                         # detected_store
             None,                                                                  # stored_in (NULL — crop is a visual mirror, not routed)
-            "OCR_ONLY",                                                            # processing_status (crop has OCR, no VLM)
+            processing_status,                                                     # processing_status
             None,                                                                  # skip_reason
             "table_crop",                                                          # filter_stage
             "table",                                                               # image_type

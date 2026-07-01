@@ -93,10 +93,11 @@ def test_analyze_image_no_endpoint_returns_fallback():
         s.GEMMA4_BASE_URL = ""
         out = ias.analyze_image(b"\x89PNG-fake", raw_ocr)
     assert out["structured_content"] == raw_ocr
-    assert out["detected_store"] == "image_store"
+    # A kept image stays searchable: OCR text routes to vector_store, not image_store.
+    assert out["detected_store"] == "vector_store"
     assert out["confidence"] == 0.0
     assert "reason_for_store_selection" in out
-    assert out["content_type"] == "figure"
+    assert out["content_type"] == "text"
 
 
 def test_analyze_image_no_endpoint_empty_ocr_returns_empty_structured_content():
@@ -104,7 +105,9 @@ def test_analyze_image_no_endpoint_empty_ocr_returns_empty_structured_content():
         s.GEMMA4_BASE_URL = ""
         out = ias.analyze_image(b"\x89PNG-fake", "")
     assert out["structured_content"] == ""
-    assert out["detected_store"] == "image_store"
+    # Floor is vector_store even with empty OCR; empty content is simply skipped by
+    # the downstream copy step, so nothing informative is orphaned.
+    assert out["detected_store"] == "vector_store"
 
 
 # ---------------------------------------------------------------------------
