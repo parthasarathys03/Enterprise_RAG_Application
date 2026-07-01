@@ -40,6 +40,13 @@ def _mock_gemma(content: str):
     return client
 
 
+def _mock_gemma_chat(content: str):
+    """Patch target for app.services.clause_enrichment_service.gemma_client.chat
+    that simply returns `content` (mirrors gemma_client.chat's return contract:
+    a stripped string)."""
+    return MagicMock(return_value=content)
+
+
 def _enrichment_json(**overrides):
     base = {
         "clause_type": "obligation",
@@ -244,9 +251,9 @@ class TestEnrichClausesBatch:
         assert result[0].clause_type == "general"
         assert result[0].risk_level is None
 
-    @patch("app.services.clause_enrichment_service.httpx.Client")
-    def test_successful_single_clause(self, mock_cls):
-        mock_cls.return_value = _mock_gemma(json.dumps([_enrichment_json()]))
+    @patch("app.services.clause_enrichment_service.gemma_client.chat")
+    def test_successful_single_clause(self, mock_chat):
+        mock_chat.return_value = json.dumps([_enrichment_json()])
         clauses = [_clause(0)]
         result = enrich_clauses_batch(clauses)
         assert result is clauses  # same list, mutated in place
@@ -255,29 +262,25 @@ class TestEnrichClausesBatch:
         assert result[0].obligor == "Vendor"
         assert result[0].key_dates == {"due": "2025-06-30"}
 
-    @patch("app.services.clause_enrichment_service.httpx.Client")
-    def test_http_error_uses_fallback(self, mock_cls):
-        client = MagicMock()
-        client.__enter__ = MagicMock(return_value=client)
-        client.__exit__ = MagicMock(return_value=False)
-        client.post.side_effect = httpx.HTTPError("connection refused")
-        mock_cls.return_value = client
+    @patch("app.services.clause_enrichment_service.gemma_client.chat")
+    def test_http_error_uses_fallback(self, mock_chat):
+        mock_chat.side_effect = httpx.HTTPError("connection refused")
 
         clauses = [_clause(0)]
         result = enrich_clauses_batch(clauses)
         assert result[0].clause_type == "general"
         assert result[0].risk_level is None
 
-    @patch("app.services.clause_enrichment_service.httpx.Client")
-    def test_invalid_json_from_gemma_uses_fallback(self, mock_cls):
-        mock_cls.return_value = _mock_gemma("I cannot process this request.")
+    @patch("app.services.clause_enrichment_service.gemma_client.chat")
+    def test_invalid_json_from_gemma_uses_fallback(self, mock_chat):
+        mock_chat.return_value = "I cannot process this request."
         clauses = [_clause(0)]
         result = enrich_clauses_batch(clauses)
         assert result[0].clause_type == "general"
 
     @patch("app.services.clause_enrichment_service.time.sleep")
-    @patch("app.services.clause_enrichment_service.httpx.Client")
-    def test_retry_then_success(self, mock_cls, mock_sleep):
+    @patch("app.services.clause_enrichment_service.gemma_client.chat")
+    def test_retry_then_success(self, mock_chat, mock_sleep):
         call_count = [0]
         good = json.dumps([_enrichment_json(clause_type="warranty", risk_level="low",
                                             risk_rationale="r", obligor=None, obligee=None,
@@ -287,45 +290,29 @@ class TestEnrichClausesBatch:
             call_count[0] += 1
             if call_count[0] < 2:
                 raise httpx.HTTPError("timeout")
-            resp = MagicMock()
-            resp.json.return_value = {"choices": [{"message": {"content": good}}]}
-            resp.raise_for_status = MagicMock()
-            return resp
+            return good
 
-        client = MagicMock()
-        client.__enter__ = MagicMock(return_value=client)
-        client.__exit__ = MagicMock(return_value=False)
-        client.post.side_effect = side_effect
-        mock_cls.return_value = client
+        mock_chat.side_effect = side_effect
 
         clauses = [_clause(0)]
         result = enrich_clauses_batch(clauses)
         assert result[0].clause_type == "warranty"
         assert mock_sleep.called  # retry sleep happened
 
-    @patch("app.services.clause_enrichment_service.httpx.Client")
-    def test_seven_clauses_split_into_two_batches(self, mock_cls):
+    @patch("app.services.clause_enrichment_service.gemma_client.chat")
+    def test_seven_clauses_split_into_two_batches(self, mock_chat):
         """7 clauses → batch of 5 + batch of 2, both enriched."""
         good_5 = json.dumps([_enrichment_json(clause_type="obligation")] * 5)
-        good_2 = json.dumps([_enrichment_json(clause_type="termination", risk_level="low",
-                                               risk_rationale="r", obligor=None, obligee=None,
-                                               parties_mentioned=[], key_dates={}, monetary_values=[])] * 2)
         call_count = [0]
 
         def side_effect(*args, **kwargs):
-            resp = MagicMock()
-            resp.raise_for_status = MagicMock()
+            nonlocal_count = call_count
             # First batch call returns 5-item array, second returns 2-item array
             # (order non-deterministic due to threads; return a safe 5-item array always)
-            resp.json.return_value = {"choices": [{"message": {"content": good_5}}]}
             call_count[0] += 1
-            return resp
+            return good_5
 
-        client = MagicMock()
-        client.__enter__ = MagicMock(return_value=client)
-        client.__exit__ = MagicMock(return_value=False)
-        client.post.side_effect = side_effect
-        mock_cls.return_value = client
+        mock_chat.side_effect = side_effect
 
         clauses = [_clause(i) for i in range(7)]
         result = enrich_clauses_batch(clauses)
@@ -333,8 +320,8 @@ class TestEnrichClausesBatch:
         assert all(c.clause_type == "obligation" for c in result)
         assert call_count[0] == 2  # 2 batches
 
-    @patch("app.services.clause_enrichment_service.httpx.Client")
-    def test_one_batch_failure_does_not_affect_others(self, mock_cls):
+    @patch("app.services.clause_enrichment_service.gemma_client.chat")
+    def test_one_batch_failure_does_not_affect_others(self, mock_chat):
         """Batch 0 fails, batch 1 succeeds → batch 0 clauses get fallback."""
         call_count = [0]
         good = json.dumps([_enrichment_json(clause_type="right")] * 5)
@@ -343,16 +330,9 @@ class TestEnrichClausesBatch:
             call_count[0] += 1
             if call_count[0] == 1:
                 raise httpx.HTTPError("timeout")
-            resp = MagicMock()
-            resp.raise_for_status = MagicMock()
-            resp.json.return_value = {"choices": [{"message": {"content": good}}]}
-            return resp
+            return good
 
-        client = MagicMock()
-        client.__enter__ = MagicMock(return_value=client)
-        client.__exit__ = MagicMock(return_value=False)
-        client.post.side_effect = side_effect
-        mock_cls.return_value = client
+        mock_chat.side_effect = side_effect
 
         clauses = [_clause(i) for i in range(10)]
         result = enrich_clauses_batch(clauses)
@@ -362,9 +342,9 @@ class TestEnrichClausesBatch:
         assert types <= {"right", "general"}
         assert "right" in types  # at least one successful batch
 
-    @patch("app.services.clause_enrichment_service.httpx.Client")
-    def test_returns_same_list_instance(self, mock_cls):
-        mock_cls.return_value = _mock_gemma(json.dumps([_enrichment_json()]))
+    @patch("app.services.clause_enrichment_service.gemma_client.chat")
+    def test_returns_same_list_instance(self, mock_chat):
+        mock_chat.return_value = json.dumps([_enrichment_json()])
         clauses = [_clause(0)]
         result = enrich_clauses_batch(clauses)
         assert result is clauses

@@ -218,9 +218,16 @@ class TestGenericDispatch:
             _image_row(img_id="id-1", img_idx=1, detected_store="clause_store"),
         ]
 
-        arr = MagicMock()
-        arr.tolist.return_value = _fake_embedding()
-        fake_embed = MagicMock(return_value=[arr])
+        # embeddings are now computed in ONE batched call — return one vector
+        # per input text so the two work-list entries stay aligned.
+        def fake_embed_impl(texts):
+            out = []
+            for _ in texts:
+                arr = MagicMock()
+                arr.tolist.return_value = _fake_embedding()
+                out.append(arr)
+            return out
+        fake_embed = MagicMock(side_effect=fake_embed_impl)
 
         handlers = {"vector_store": handler_a, "clause_store": handler_b}
 
@@ -267,9 +274,16 @@ class TestAtomicityAndErrorIsolation:
             "table_store": handler_ok,
         }
 
-        arr = MagicMock()
-        arr.tolist.return_value = _fake_embedding()
-        fake_embed = MagicMock(return_value=[arr])
+        # embeddings are now computed in ONE batched call — return one vector
+        # per input text so all three work-list entries stay aligned.
+        def fake_embed_impl(texts):
+            out = []
+            for _ in texts:
+                arr = MagicMock()
+                arr.tolist.return_value = _fake_embedding()
+                out.append(arr)
+            return out
+        fake_embed = MagicMock(side_effect=fake_embed_impl)
 
         with patch("app.services.storage_service.get_db", _simple_get_db(rows)), \
              patch("app.services.store_router.get_handler", side_effect=lambda s: handlers.get(s)), \

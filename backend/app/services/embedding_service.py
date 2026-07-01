@@ -72,3 +72,66 @@ def warmup() -> None:
     """Pre-load the model at worker startup to avoid cold start on first task."""
     _get_model()
     logger.info("Embedding model warmed up.")
+
+
+def _get_tokenizer():
+    """Return the underlying HuggingFace tokenizer from the loaded SentenceTransformer.
+
+    SentenceTransformer exposes the tokenizer either as ``model.tokenizer``
+    (most versions) or on the first Transformer module (``model[0].tokenizer``).
+    Reuses the already-loaded model — never triggers a second model load.
+    """
+    model = _get_model()
+    tokenizer = getattr(model, "tokenizer", None)
+    if tokenizer is not None:
+        return tokenizer
+    # Fallback: first module in the SentenceTransformer pipeline (Transformer block)
+    try:
+        return model[0].tokenizer
+    except Exception:
+        return None
+
+
+def count_tokens(text: str) -> int:
+    """Count real BGE subword tokens for ``text`` (no special tokens added).
+
+    Lazily reuses the already-loaded model/tokenizer — does not force a second
+    model load. Empty/whitespace/None input returns 0.
+    """
+    if not text or not text.strip():
+        return 0
+
+    tokenizer = _get_tokenizer()
+    if tokenizer is None:
+        # Extremely defensive fallback — should not happen in practice.
+        logger.warning("BGE tokenizer unavailable; falling back to whitespace count.")
+        return len(text.split())
+
+    encoded = tokenizer(text, add_special_tokens=False)
+    input_ids = encoded["input_ids"] if isinstance(encoded, dict) else encoded.input_ids
+    return len(input_ids)
+
+
+def truncate_to_tokens(text: str, max_tokens: int) -> str:
+    """Truncate ``text`` (on whitespace boundaries) so its BGE token count <= max_tokens.
+
+    Simple greedy approach: binary-search-free, just trims whole whitespace
+    tokens from the end until the real token count fits. Adequate for the
+    occasional oversized-sentence edge case — not a hot path.
+    """
+    if not text or not text.strip() or max_tokens <= 0:
+        return ""
+
+    words = text.split()
+    if count_tokens(text) <= max_tokens:
+        return text
+
+    lo, hi = 0, len(words)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        candidate = " ".join(words[:mid])
+        if count_tokens(candidate) <= max_tokens:
+            lo = mid
+        else:
+            hi = mid - 1
+    return " ".join(words[:lo])

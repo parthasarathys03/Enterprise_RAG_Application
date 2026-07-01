@@ -119,6 +119,21 @@ class Settings(BaseSettings):
     PREFILTER_LOWINFO_MAX_COLORS: int = 16     # ... and few colors
     PREFILTER_TEXT_MIN_OCR_CHARS: int = 12     # OCR_ONLY: real text, no visual structure
 
+    # ── Ingestion safety & performance (A+B) ──────────────────
+    # Real BGE tokenizer for chunk token counts instead of whitespace word-count.
+    # False restores the old len(text.split()) approximation. When True, chunkers
+    # count/limit by the actual BGE subword tokenizer so CHUNK_MAX_TOKENS truly holds.
+    CHUNK_USE_REAL_TOKENIZER: bool = True
+    # Max characters of OCR text appended to the VLM prompt. Unbounded OCR could
+    # overflow the model context and silently truncate the useful instructions.
+    VLM_OCR_MAX_CHARS: int = 8000
+    # Max VLM image analyses in flight at once during ingestion. Bounds pressure on
+    # the CDAC endpoint while still overlapping the per-image latency. 1 = sequential.
+    VLM_MAX_CONCURRENCY: int = 4
+    # Max characters of retrieved context assembled into a synthesis prompt. Keeps
+    # the Gemma prompt within a safe context budget (~4 chars/token heuristic).
+    SYNTHESIS_CONTEXT_MAX_CHARS: int = 12000
+
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def parse_cors(cls, v):
