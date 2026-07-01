@@ -1,11 +1,16 @@
 """
 Docling-based document parser.
-Converts a PDF file into a ParsedDocument containing text blocks and tables.
+Converts a document file into a ParsedDocument containing text blocks and tables.
 
-Large documents are parsed in PAGE CHUNKS (see parse_document_chunked): bounded
-memory, live per-page progress, and one bad chunk can't sink a 300-page job.
-A whole-document Docling pass (_parse_with_docling) and a PyMuPDF text dump
-(_parse_fallback) remain as ordered fallbacks.
+PDF path (default):
+  parse_document → parse_document_chunked (bounded memory, live progress)
+                 → _parse_with_docling  (whole-doc fallback)
+                 → _parse_fallback      (PyMuPDF text dump, last resort)
+
+Non-PDF path (DOCX / PPTX / XLSX / HTML / MD):
+  parse_document → _parse_non_pdf       (single Docling pass, no fitz/PyMuPDF)
+
+Non-PDF failures propagate cleanly — never call fitz on non-PDF content.
 """
 import io
 import logging
@@ -27,6 +32,9 @@ from app.models.document import (
 
 logger = logging.getLogger(__name__)
 
+# Extensions handled natively by this parser.
+SUPPORTED_EXTS = {".pdf", ".docx", ".pptx", ".xlsx", ".html", ".htm", ".md"}
+
 
 def _simple_token_count(text: str) -> int:
     return max(1, len(text.split()))
@@ -47,16 +55,29 @@ def parse_document(
     prescan: Optional[list] = None,
 ) -> ParsedDocument:
     """
-    Parse a PDF. Order of attempts (each falls back to the next on failure):
-      1. parse_document_chunked — page-chunked Docling, bounded memory + live
-         progress via on_progress(pages_done, total_pages, per_page_list).
+    Parse a document.  Routing is by file extension:
+
+    .pdf → page-chunked Docling path (bounded memory + live progress):
+      1. parse_document_chunked — page-chunked Docling.
       2. _parse_with_docling   — whole-document Docling (one pass).
-      3. _parse_fallback       — PyMuPDF raw-text dump.
+      3. _parse_fallback       — PyMuPDF raw-text dump (last resort).
+
+    .docx / .pptx / .xlsx / .html / .htm / .md → _parse_non_pdf:
+      Single Docling pass; reuses _extract_items / _extract_tables unchanged.
+      Failures propagate cleanly — never falls back to fitz for non-PDF.
     """
     path = Path(file_path)
     if not path.exists():
         raise ParsingError(path.name, "File not found")
 
+    ext = path.suffix.lower()
+
+    if ext != ".pdf":
+        # Non-PDF: single Docling pass via the multi-format converter.
+        # Let any exception bubble up — the orchestrator marks the doc failed.
+        return _parse_non_pdf(path, doc_id)
+
+    # PDF: chunked path with fallbacks.
     try:
         return parse_document_chunked(path, doc_id, prescan=prescan, on_progress=on_progress)
     except Exception as exc:
@@ -92,6 +113,201 @@ def _make_converter():
     )
     return DocumentConverter(
         format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)}
+    )
+
+
+def _make_converter_multi():
+    """Build a Docling DocumentConverter that handles PDF (with full pipeline
+    options) plus DOCX / PPTX / XLSX / HTML / MD using Docling defaults.
+
+    PDF keeps all existing options (artifacts dir, OCR, table-structure,
+    image generation, scale) exactly as in _make_converter().  The other
+    formats are registered with Docling's default pipeline so no extra
+    configuration is needed — passing only the PDF format_options is
+    sufficient; Docling accepts the remaining InputFormats without explicit
+    options when they are listed in allowed_formats."""
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
+
+    artifacts_dir = Path(__file__).resolve().parent.parent.parent / "docling_models"
+    artifacts_dir.mkdir(exist_ok=True)
+
+    from app.config import settings
+    pipeline_options = PdfPipelineOptions(
+        do_ocr=settings.DOCLING_DO_OCR,
+        do_table_structure=settings.DOCLING_DO_TABLE_STRUCTURE,
+        artifacts_path=artifacts_dir,
+        generate_picture_images=True,
+        generate_table_images=True,
+        images_scale=settings.DOCLING_IMAGES_SCALE,
+    )
+    return DocumentConverter(
+        allowed_formats=[
+            InputFormat.PDF,
+            InputFormat.DOCX,
+            InputFormat.PPTX,
+            InputFormat.XLSX,
+            InputFormat.HTML,
+            InputFormat.MD,
+        ],
+        format_options={
+            InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options),
+        },
+    )
+
+
+def _ensure_html_body(path: Path) -> Path:
+    """Return a path to an HTML file guaranteed to have a <body> element.
+
+    Docling's HTML backend calls ``soup.body.find_all(...)`` unconditionally.
+    If the file has no <body> tag (fragment, XHTML, partial page) soup.body
+    is None and parsing crashes with AttributeError.  We parse with
+    BeautifulSoup, wrap the content if necessary, and write a fixed temp file.
+    The caller is responsible for deleting the returned path when it differs
+    from the original.
+    """
+    from bs4 import BeautifulSoup
+
+    raw = path.read_bytes()
+    soup = BeautifulSoup(raw, "html.parser")
+    if soup.body is not None:
+        # Already has a body — return original path, no temp needed.
+        return path
+
+    logger.debug("HTML file %s has no <body> — wrapping content before Docling parse", path.name)
+    # Grab whatever is at the top level; preserve existing <html> wrapper if any.
+    inner = str(soup) if soup.html is None else str(soup.html)
+    wrapped = f"<html><body>{inner}</body></html>"
+    tmp = tempfile.NamedTemporaryFile(suffix=".html", delete=False, mode="w", encoding="utf-8")
+    tmp.write(wrapped)
+    tmp.close()
+    return Path(tmp.name)
+
+
+def _parse_html_fallback(path: Path, doc_id: str) -> ParsedDocument:
+    """BeautifulSoup plain-text fallback when Docling fails on HTML."""
+    from bs4 import BeautifulSoup
+
+    raw = path.read_bytes()
+    soup = BeautifulSoup(raw, "html.parser")
+    # Remove script/style noise.
+    for tag in soup(["script", "style"]):
+        tag.decompose()
+    raw_text = soup.get_text(separator="\n", strip=True)
+    blocks = [
+        TextBlock(
+            text=para,
+            page_number=1,
+            block_type="paragraph",
+            token_count=_simple_token_count(para),
+        )
+        for para in raw_text.split("\n")
+        if para.strip()
+    ]
+    return ParsedDocument(
+        doc_id=doc_id,
+        filename=path.name,
+        raw_text=raw_text,
+        text_blocks=blocks,
+        tables=[],
+        page_count=1,
+        word_count=len(raw_text.split()),
+        has_tables=False,
+        has_images=False,
+        image_page_numbers=[],
+        images=[],
+        metadata={},
+    )
+
+
+def _parse_non_pdf(path: Path, doc_id: str) -> ParsedDocument:
+    """Single Docling pass for DOCX / PPTX / XLSX / HTML / MD.
+
+    Reuses _extract_items() and _extract_tables() unchanged — they are
+    format-agnostic helpers that operate on any Docling document object.
+    Builds a ParsedDocument with the same fields as _parse_with_docling().
+
+    Never calls fitz / PyMuPDF.  Any exception propagates to the caller
+    (ingestion_orchestrator marks the job as failed at the parsing stage).
+
+    Excel oversized-table guard: when a table has more rows than
+    XLSX_MAX_ROWS_PER_SHEET, its table_metadata is annotated with
+    {"oversized": True, "row_count": N} so downstream observability /
+    feature 1.5 can act on it.  Data is NOT truncated.
+
+    HTML resilience: Docling's HTML backend requires a <body> element.
+    Files that lack one are preprocessed via _ensure_html_body() before
+    the converter sees them.  If Docling still fails, _parse_html_fallback()
+    extracts plain text via BeautifulSoup (no tables/images, but never 500s).
+    """
+    from app.config import settings as _settings
+
+    ext = path.suffix.lower()
+    fixed_path: Path | None = None  # temp file to clean up (HTML only)
+
+    if ext in (".html", ".htm"):
+        fixed_path = _ensure_html_body(path)
+        parse_path = fixed_path
+    else:
+        parse_path = path
+
+    try:
+        converter = _make_converter_multi()
+        doc = converter.convert(str(parse_path)).document
+    except Exception as _docling_exc:
+        if fixed_path and fixed_path != path:
+            try:
+                os.unlink(fixed_path)
+            except OSError:
+                pass
+        if ext in (".html", ".htm"):
+            logger.warning(
+                "[%s] Docling HTML parse failed (%s) — using BeautifulSoup fallback",
+                doc_id, _docling_exc,
+            )
+            return _parse_html_fallback(path, doc_id)
+        raise
+    finally:
+        if fixed_path and fixed_path != path:
+            try:
+                os.unlink(fixed_path)
+            except OSError:
+                pass
+
+    text_blocks, raw_parts, images, image_pages = _extract_items(doc)
+    tables = _extract_tables(doc)
+
+    # Oversized-table guard (Excel-aware, non-destructive).
+    xlsx_max = _settings.XLSX_MAX_ROWS_PER_SHEET
+    for tbl in tables:
+        row_count = len(tbl.rows) if tbl.rows else 0
+        if row_count > xlsx_max:
+            if tbl.table_metadata is None:
+                tbl.table_metadata = {}
+            tbl.table_metadata["oversized"] = True
+            tbl.table_metadata["row_count"] = row_count
+            logger.warning(
+                "[%s] Table %d has %d rows (> XLSX_MAX_ROWS_PER_SHEET=%d); flagged as oversized",
+                doc_id, tbl.table_index, row_count, xlsx_max,
+            )
+
+    raw_text = "\n\n".join(raw_parts)
+    page_count = len(doc.pages) if hasattr(doc, "pages") and doc.pages else 1
+
+    return ParsedDocument(
+        doc_id=doc_id,
+        filename=path.name,
+        raw_text=raw_text,
+        text_blocks=text_blocks,
+        tables=tables,
+        page_count=page_count,
+        word_count=len(raw_text.split()),
+        has_tables=len(tables) > 0,
+        has_images=len(image_pages) > 0,
+        image_page_numbers=sorted(image_pages),
+        images=images,
+        metadata=_docling_metadata(doc),
     )
 
 

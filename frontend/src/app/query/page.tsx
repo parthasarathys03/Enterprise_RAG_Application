@@ -54,6 +54,11 @@ interface AssistantMessage {
   totalRetrieved: number;
   notes: string | null;
   isError?: boolean;
+  agenticStats?: {
+    raven?: { reframed?: string; sub_queries?: string[]; used_fallback?: boolean };
+    loops?: number;
+    hybrid?: boolean;
+  } | null;
 }
 
 type ChatMessage = UserMessage | AssistantMessage;
@@ -588,6 +593,21 @@ const PIPELINE_STAGES: { id: string; label: string; detail: string; estimatedMs:
     detail: "Converting question to 1024-dim BGE vector",
     estimatedMs: 300,
   },
+  // Agentic stages (raven, hybrid, spyder) — inserted by SSE stage events when
+  // AGENTIC_RAG_ENABLED=True. They appear here as fallback time-estimate entries
+  // so the animation degrades gracefully when the backend flag is off.
+  {
+    id: "raven",
+    label: "Reframing query",
+    detail: "RAVEN expanding and decomposing the query",
+    estimatedMs: 800,
+  },
+  {
+    id: "hybrid",
+    label: "Hybrid keyword + semantic search",
+    detail: "Fusing HNSW vector search with full-text GIN keyword search",
+    estimatedMs: 1500,
+  },
   {
     id: "retrieve",
     label: "Searching documents",
@@ -601,6 +621,12 @@ const PIPELINE_STAGES: { id: string; label: string; detail: string; estimatedMs:
     estimatedMs: 400,
   },
   {
+    id: "spyder",
+    label: "Refining results",
+    detail: "SPYDER judging retrieval sufficiency",
+    estimatedMs: 600,
+  },
+  {
     id: "synthesize",
     label: "Gemma 4 synthesizing",
     detail: "Building answer from retrieved context",
@@ -608,12 +634,22 @@ const PIPELINE_STAGES: { id: string; label: string; detail: string; estimatedMs:
   },
 ];
 
-function QueryTimeline() {
+function QueryTimeline({ activeStageId }: { activeStageId?: string | null }) {
   const [activeIdx, setActiveIdx] = useState(0);
   const [elapsedMs, setElapsedMs] = useState(0);
   const startRef = useRef(Date.now());
 
+  // When the backend emits SSE stage events, activeStageId drives the active
+  // stage directly. When it is absent (old backend / flag off), the time-estimate
+  // animation below keeps working unchanged as a fallback.
+  const sseIdx = activeStageId != null
+    ? PIPELINE_STAGES.findIndex((s) => s.id === activeStageId)
+    : -1;
+  const resolvedActiveIdx = sseIdx >= 0 ? sseIdx : activeIdx;
+
   useEffect(() => {
+    // Only run the time-estimate animation when no SSE stage events are arriving.
+    if (activeStageId != null) return;
     const id = setInterval(() => {
       const ms = Date.now() - startRef.current;
       setElapsedMs(ms);
@@ -625,10 +661,10 @@ function QueryTimeline() {
       }
     }, 80);
     return () => clearInterval(id);
-  }, []);
+  }, [activeStageId]);
 
   const preSynthMs = PIPELINE_STAGES.slice(0, -1).reduce((s, st) => s + st.estimatedMs, 0);
-  const synthElapsed = activeIdx === PIPELINE_STAGES.length - 1
+  const synthElapsed = resolvedActiveIdx === PIPELINE_STAGES.length - 1
     ? Math.max(0, elapsedMs - preSynthMs)
     : 0;
 
@@ -639,8 +675,8 @@ function QueryTimeline() {
       </p>
       <div className="space-y-0">
         {PIPELINE_STAGES.map((stage, idx) => {
-          const isDone = idx < activeIdx;
-          const isActive = idx === activeIdx;
+          const isDone = idx < resolvedActiveIdx;
+          const isActive = idx === resolvedActiveIdx;
 
           return (
             <div key={stage.id} className="flex items-start gap-3">
@@ -738,6 +774,9 @@ function DocumentChat({
   const [editText, setEditText] = useState("");
   const [isPending, setIsPending] = useState(false);
   const [streamingText, setStreamingText] = useState<string | null>(null);
+  // Tracks the latest SSE stage event stage id for QueryTimeline.
+  // Null when no agentic stage events have arrived (old backend / flag off).
+  const [activeStageId, setActiveStageId] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   // Abort any in-flight stream on unmount
@@ -832,52 +871,85 @@ function DocumentChat({
   const executeQuery = async (q: string, sid: string | null, isNewSession: boolean) => {
     setIsPending(true);
     setStreamingText("");
+    setActiveStageId(null);
     abortRef.current = new AbortController();
 
     let fullText = "";
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let doneData: any = null;
 
+    const body = JSON.stringify({
+      query: q,
+      document_types: selectedTypes.length > 0 ? selectedTypes : undefined,
+      top_k: 3,
+      use_reranker: true,
+    });
+
     try {
       const resp = await fetch("/api/v1/query/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          query: q,
-          document_types: selectedTypes.length > 0 ? selectedTypes : undefined,
-          top_k: 3,
-          use_reranker: true,
-        }),
+        body,
         signal: abortRef.current.signal,
       });
 
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      // Stream endpoint missing (e.g. backend not restarted after it was added)
+      // → fall back to the non-streaming /query endpoint so chat still works.
+      if (resp.status === 404) {
+        const fb = await fetch("/api/v1/query", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+          signal: abortRef.current.signal,
+        });
+        if (!fb.ok) throw new Error(`HTTP ${fb.status}`);
+        const json = await fb.json();
+        fullText = json.answer ?? "";
+        setStreamingText(fullText);
+        doneData = {
+          confidence: json.confidence,
+          citations: json.citations,
+          processing_time_seconds: json.processing_time_seconds,
+          retrieval_stats: json.retrieval_stats,
+          notes: json.notes,
+        };
+      } else {
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 
-      const reader = resp.body!.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
+        const reader = resp.body!.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
 
-      // eslint-disable-next-line no-constant-condition
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) {
-          if (!line.startsWith("data: ")) continue;
-          const data = line.slice(6).trim();
-          if (data === "[DONE]") break;
-          if (!data) continue;
-          try {
-            const event = JSON.parse(data);
-            if (event.type === "token") {
-              fullText += event.text;
-              setStreamingText(fullText);
-            } else if (event.type === "done") {
-              doneData = event;
-            }
-          } catch { /* ignore malformed SSE lines */ }
+        // eslint-disable-next-line no-constant-condition
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            if (!line.startsWith("data: ")) continue;
+            const data = line.slice(6).trim();
+            if (data === "[DONE]") break;
+            if (!data) continue;
+            try {
+              const event = JSON.parse(data);
+              if (event.type === "token") {
+                fullText += event.text;
+                setStreamingText(fullText);
+              } else if (event.type === "done") {
+                doneData = event;
+              } else if (event.type === "stage" && typeof event.stage === "string") {
+                // Agentic SSE stage event — advance the QueryTimeline indicator.
+                // stage may be "raven", "hybrid", "spyder" (with loop n) or any
+                // future stage. Falls back to time-estimate animation if absent.
+                const stageLabel = event.stage === "spyder" && event.loop > 1
+                  ? `spyder`  // same id; label shown is the static one
+                  : event.stage;
+                setActiveStageId(stageLabel);
+              }
+            } catch { /* ignore malformed SSE lines */ }
+          }
         }
       }
 
@@ -890,6 +962,8 @@ function DocumentChat({
         storesSearched: doneData?.retrieval_stats?.stores_searched ?? [],
         totalRetrieved: doneData?.retrieval_stats?.total_retrieved ?? 0,
         notes: doneData?.notes ?? null,
+        // Optional agentic stats — present only when AGENTIC_RAG_ENABLED=True.
+        agenticStats: doneData?.agentic_stats ?? null,
       };
 
       if (sid === sessionIdRef.current) {
@@ -1205,6 +1279,24 @@ function DocumentChat({
                             );
                           })}
 
+                          {/* Agentic stats badge — visible only when backend flag is on */}
+                          {msg.agenticStats && (
+                            <span
+                              className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border bg-violet-500/10 text-violet-400 border-violet-500/20"
+                              title={
+                                msg.agenticStats.raven?.reframed
+                                  ? `RAVEN reframed: "${msg.agenticStats.raven.reframed}"`
+                                  : "Agentic RAG"
+                              }
+                            >
+                              <Zap className="h-2.5 w-2.5" />
+                              Agentic
+                              {(msg.agenticStats.loops ?? 0) > 0 && (
+                                <span className="opacity-70">×{msg.agenticStats.loops}</span>
+                              )}
+                            </span>
+                          )}
+
                           {/* Copy response */}
                           <button
                             type="button"
@@ -1311,7 +1403,7 @@ function DocumentChat({
                     <span className="inline-block w-1.5 h-4 bg-blue-400 animate-pulse ml-0.5 rounded-sm align-middle" />
                   </>
                 ) : (
-                  <QueryTimeline />
+                  <QueryTimeline activeStageId={activeStageId} />
                 )}
               </div>
             </div>

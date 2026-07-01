@@ -29,7 +29,10 @@ class InvalidFileTypeError(HTTPException):
     def __init__(self, mime_type: str):
         super().__init__(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail=f"File type '{mime_type}' not supported. Only PDF files are accepted.",
+            detail=(
+                f"File type '{mime_type}' not supported. "
+                "Accepted formats: PDF, DOCX, PPTX, XLSX, HTML, Markdown."
+            ),
         )
 
 

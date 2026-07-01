@@ -68,7 +68,18 @@ def get_db() -> Generator[psycopg2.extensions.connection, None, None]:
     conn = None
     try:
         conn = _get_valid_conn(pool)
-        register_vector(conn)
+        try:
+            register_vector(conn)
+        except psycopg2.ProgrammingError as _ve:
+            if "vector type not found" in str(_ve):
+                conn.rollback()
+                logger.warning(
+                    "pgvector extension not found in database — "
+                    "run: CREATE EXTENSION IF NOT EXISTS vector; "
+                    "Vector operations will fail until it is enabled."
+                )
+            else:
+                raise
         yield conn
         conn.commit()
     except Exception:

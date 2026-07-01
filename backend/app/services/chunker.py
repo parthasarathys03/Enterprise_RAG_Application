@@ -127,6 +127,8 @@ def _chunk_semantic(parsed_doc: ParsedDocument) -> list[Chunk]:
     - Splits oversized units at sentence boundaries
     - Applies sentence-level overlap between adjacent chunks
     - Enriches each chunk with section breadcrumb context prefix
+    - Fallback: if chunking yields nothing but raw_text exists, emit the whole
+      document as one chunk (handles short files below MIN_CHUNK_SIZE_TOKENS).
     """
     target = settings.CHUNK_SIZE_TOKENS
     overlap_tokens = settings.CHUNK_OVERLAP_TOKENS
@@ -134,10 +136,34 @@ def _chunk_semantic(parsed_doc: ParsedDocument) -> list[Chunk]:
 
     logical_units = _build_logical_units(parsed_doc.text_blocks)
     if not logical_units:
-        return []
+        # No logical units at all — fall through to raw_text fallback below.
+        raw_chunks = []
+    else:
+        raw_chunks = _units_to_raw_chunks(logical_units, target, min_tokens)
 
-    raw_chunks = _units_to_raw_chunks(logical_units, target, min_tokens)
     chunks = _apply_overlap_and_enrich(raw_chunks, overlap_tokens, min_tokens)
+
+    # Fallback: very short documents (below min_tokens after all filtering) would
+    # produce 0 chunks.  Emit the whole raw_text as a single chunk so the document
+    # is still queryable.
+    if not chunks and parsed_doc.raw_text and parsed_doc.raw_text.strip():
+        fallback_text = parsed_doc.raw_text.strip()
+        chunks = [Chunk(
+            chunk_index=0,
+            chunk_text=fallback_text,
+            page_number=1,
+            page_numbers=[1],
+            section_title=None,
+            section_level=None,
+            semantic_type="paragraph",
+            keywords=_extract_keywords(fallback_text),
+            token_count=_token_count(fallback_text),
+            chunk_metadata={"block_types": ["paragraph"], "has_image_content": False,
+                            "fallback_whole_doc": True},
+        )]
+        logger.debug("[%s] Short document fallback: emitting whole raw_text as 1 chunk (%d tokens)",
+                     parsed_doc.doc_id, _token_count(fallback_text))
+
     return chunks
 
 

@@ -30,9 +30,32 @@ def _clear_existing_chunks(document_id: str) -> None:
     separate, earlier pipeline stage (1b) and own their own idempotency via
     store_images(); clearing image_store here would wipe the images that stage
     already inserted for this same document during this run."""
+    # Ordered so FK children are deleted before parents (table_chunk_store
+    # references table_store).  Only tables that exist are deleted — guards
+    # against migration 008 (table_chunk_store) not yet applied.
+    _CLEAR_TABLES = (
+        "table_chunk_store", "vector_store", "table_store",
+        "clause_store", "document_store",
+    )
     with get_db() as conn:
         with conn.cursor() as cur:
-            for table in ("vector_store", "table_store", "clause_store", "document_store"):
+            cur.execute(
+                """
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = 'manthan_rag_working'
+                  AND table_name = ANY(%s)
+                """,
+                (list(_CLEAR_TABLES),),
+            )
+            existing = {row[0] for row in cur.fetchall()}
+            for table in _CLEAR_TABLES:
+                if table not in existing:
+                    logger.warning(
+                        "Skipping clear for %s — table not found "
+                        "(migration may be pending).", table
+                    )
+                    continue
                 cur.execute(
                     f"DELETE FROM manthan_rag_working.{table} WHERE document_id = %s",
                     (document_id,),
@@ -49,7 +72,7 @@ def store_chunks(
     clause_embeddings: np.ndarray | None = None,
     table_image_paths: dict | None = None,
     table_embeddings: np.ndarray | None = None,
-) -> None:
+) -> dict[str, list[str]]:
     """Route content to stores by *content type*, not by document_type alone.
 
     Text routes by the document's nature (legal→clause_store, research→
@@ -58,31 +81,46 @@ def store_chunks(
     regardless of its document_type — so a policy/legal/research PDF no longer
     silently drops its tables. Images are handled even earlier (stage 1b →
     image_store) and are not touched here.
+
+    Returns a dict mapping store name → list of inserted Postgres UUID strings
+    (only stores that were actually written to are included).
     """
     _clear_existing_chunks(document_id)
 
+    stored_ids: dict[str, list[str]] = {}
+
     # ── TEXT — routed by document nature ──────────────────────────────
     if document_type == "legal" and legal_clauses and clause_embeddings is not None:
-        _store_clauses(document_id, legal_clauses, clause_embeddings, parsed_doc)
+        ids = _store_clauses(document_id, legal_clauses, clause_embeddings, parsed_doc)
+        if ids:
+            stored_ids["clause_store"] = ids
     elif document_type == "research":
-        _store_research_chunks(document_id, chunks, embeddings)
+        ids = _store_research_chunks(document_id, chunks, embeddings)
+        if ids:
+            stored_ids["document_store"] = ids
     else:
         # policy / financial / entity / legal-without-extracted-clauses
         if chunks and len(embeddings) > 0:
-            _store_vector_chunks(document_id, chunks, embeddings)
+            ids = _store_vector_chunks(document_id, chunks, embeddings)
+            if ids:
+                stored_ids["vector_store"] = ids
 
     # ── TABLES — universal content stream (any document type) ─────────
     if parsed_doc.tables:
-        _store_tables(document_id, parsed_doc, table_image_paths, table_embeddings)
+        ids = _store_tables(document_id, parsed_doc, table_image_paths, table_embeddings)
+        if ids:
+            stored_ids["table_store"] = ids
+
+    return stored_ids
 
 
 def _store_vector_chunks(
     document_id: str,
     chunks: list[Chunk],
     embeddings: np.ndarray,
-) -> None:
+) -> list[str]:
     if not chunks:
-        return
+        return []
 
     rows = []
     for i, (chunk, emb) in enumerate(zip(chunks, embeddings)):
@@ -110,22 +148,27 @@ def _store_vector_chunks(
         ))
 
     with get_db() as conn:
-        psycopg2.extras.execute_values(
-            conn.cursor(),
-            """
-            INSERT INTO manthan_rag_working.vector_store
-                (document_id, chunk_index, chunk_text, chunk_word_count, chunk_char_count,
-                 page_number, page_numbers, bbox, section_title, section_level,
-                 semantic_type, keywords, embedding, chunk_metadata)
-            VALUES %s
-            """,
-            rows,
-            template="""(
-                %s, %s, %s, %s, %s, %s, %s::int[], %s::jsonb, %s, %s, %s, %s::text[], %s::vector, %s::jsonb
-            )""",
-            page_size=500,
-        )
+        with conn.cursor() as cur:
+            result = psycopg2.extras.execute_values(
+                cur,
+                """
+                INSERT INTO manthan_rag_working.vector_store
+                    (document_id, chunk_index, chunk_text, chunk_word_count, chunk_char_count,
+                     page_number, page_numbers, bbox, section_title, section_level,
+                     semantic_type, keywords, embedding, chunk_metadata)
+                VALUES %s
+                RETURNING id
+                """,
+                rows,
+                template="""(
+                    %s, %s, %s, %s, %s, %s, %s::int[], %s::jsonb, %s, %s, %s, %s::text[], %s::vector, %s::jsonb
+                )""",
+                page_size=500,
+                fetch=True,
+            )
+    ids = [str(r[0]) for r in result]
     logger.info("Stored %d vector chunks for document %s", len(rows), document_id)
+    return ids
 
 
 def _store_tables(
@@ -133,10 +176,11 @@ def _store_tables(
     parsed_doc: ParsedDocument,
     image_paths: dict | None = None,
     table_embeddings: np.ndarray | None = None,
-) -> None:
+) -> list[str]:
     image_paths = image_paths or {}
     # Embeddings are positional, aligned with parsed_doc.tables order (same order
     # the orchestrator embeds them in). Missing/short → NULL embedding (defensive).
+    # Embeddings are written for ALL document types (not financial-only).
     have_embeddings = table_embeddings is not None and len(table_embeddings) >= len(parsed_doc.tables)
     rows = []
     for i, table in enumerate(parsed_doc.tables):
@@ -180,21 +224,26 @@ def _store_tables(
         ))
 
     with get_db() as conn:
-        psycopg2.extras.execute_values(
-            conn.cursor(),
-            """
-            INSERT INTO manthan_rag_working.table_store
-                (document_id, table_index, table_title, page_number, bbox,
-                 raw_text, markdown_text, json_data, csv_data,
-                 row_count, col_count, has_numeric_data, has_currency, has_percentages,
-                 image_storage_path, embedding)
-            VALUES %s
-            """,
-            rows,
-            template="(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s::vector)",
-            page_size=200,
-        )
+        with conn.cursor() as cur:
+            result = psycopg2.extras.execute_values(
+                cur,
+                """
+                INSERT INTO manthan_rag_working.table_store
+                    (document_id, table_index, table_title, page_number, bbox,
+                     raw_text, markdown_text, json_data, csv_data,
+                     row_count, col_count, has_numeric_data, has_currency, has_percentages,
+                     image_storage_path, embedding)
+                VALUES %s
+                RETURNING id
+                """,
+                rows,
+                template="(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s::vector)",
+                page_size=200,
+                fetch=True,
+            )
+    ids = [str(r[0]) for r in result]
     logger.info("Stored %d tables for document %s", len(rows), document_id)
+    return ids
 
 
 def _store_clauses(
@@ -202,7 +251,7 @@ def _store_clauses(
     clauses: list[LegalClause],
     embeddings: np.ndarray,
     parsed_doc: ParsedDocument,
-) -> None:
+) -> list[str]:
     rows = []
     for clause, emb in zip(clauses, embeddings):
         rows.append((
@@ -228,38 +277,43 @@ def _store_clauses(
         ))
 
     with get_db() as conn:
-        psycopg2.extras.execute_values(
-            conn.cursor(),
-            """
-            INSERT INTO manthan_rag_working.clause_store
-                (document_id, clause_index, clause_number, clause_title,
-                 clause_text, clause_word_count, clause_type,
-                 risk_level, risk_rationale,
-                 obligor, obligee, parties_mentioned,
-                 key_dates, monetary_values,
-                 page_number, page_numbers, section_path,
-                 embedding, clause_metadata)
-            VALUES %s
-            """,
-            rows,
-            template=(
-                "(%s, %s, %s, %s, %s, %s, %s,"
-                " %s, %s,"
-                " %s, %s, %s::text[],"
-                " %s::jsonb, %s::jsonb,"
-                " %s, %s::int[], %s::text[],"
-                " %s::vector, %s::jsonb)"
-            ),
-            page_size=200,
-        )
+        with conn.cursor() as cur:
+            result = psycopg2.extras.execute_values(
+                cur,
+                """
+                INSERT INTO manthan_rag_working.clause_store
+                    (document_id, clause_index, clause_number, clause_title,
+                     clause_text, clause_word_count, clause_type,
+                     risk_level, risk_rationale,
+                     obligor, obligee, parties_mentioned,
+                     key_dates, monetary_values,
+                     page_number, page_numbers, section_path,
+                     embedding, clause_metadata)
+                VALUES %s
+                RETURNING id
+                """,
+                rows,
+                template=(
+                    "(%s, %s, %s, %s, %s, %s, %s,"
+                    " %s, %s,"
+                    " %s, %s, %s::text[],"
+                    " %s::jsonb, %s::jsonb,"
+                    " %s, %s::int[], %s::text[],"
+                    " %s::vector, %s::jsonb)"
+                ),
+                page_size=200,
+                fetch=True,
+            )
+    ids = [str(r[0]) for r in result]
     logger.info("Stored %d clauses for document %s", len(rows), document_id)
+    return ids
 
 
 def _store_research_chunks(
     document_id: str,
     chunks: list[Chunk],
     embeddings: np.ndarray,
-) -> None:
+) -> list[str]:
     rows = []
     for chunk, emb in zip(chunks, embeddings):
         rows.append((
@@ -274,19 +328,24 @@ def _store_research_chunks(
         ))
 
     with get_db() as conn:
-        psycopg2.extras.execute_values(
-            conn.cursor(),
-            """
-            INSERT INTO manthan_rag_working.document_store
-                (document_id, chunk_index, chunk_text, chunk_type,
-                 page_number, section_title, embedding, chunk_metadata)
-            VALUES %s
-            """,
-            rows,
-            template="(%s, %s, %s, %s, %s, %s, %s::vector, %s::jsonb)",
-            page_size=500,
-        )
+        with conn.cursor() as cur:
+            result = psycopg2.extras.execute_values(
+                cur,
+                """
+                INSERT INTO manthan_rag_working.document_store
+                    (document_id, chunk_index, chunk_text, chunk_type,
+                     page_number, section_title, embedding, chunk_metadata)
+                VALUES %s
+                RETURNING id
+                """,
+                rows,
+                template="(%s, %s, %s, %s, %s, %s, %s::vector, %s::jsonb)",
+                page_size=500,
+                fetch=True,
+            )
+    ids = [str(r[0]) for r in result]
     logger.info("Stored %d research chunks for document %s", len(rows), document_id)
+    return ids
 
 
 def _table_image_path(document_id: str, table_index: int) -> str:

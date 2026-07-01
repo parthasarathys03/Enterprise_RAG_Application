@@ -13,9 +13,9 @@ interface Props {
 
 /**
  * Compact drag-and-drop target matching the "Manage RAG Pipelines" design.
- * Backend ingestion accepts PDF only (ALLOWED_MIME_TYPES = {"application/pdf"}),
- * so the dropzone restricts to .pdf and rejects everything else client-side
- * with a clear message — preventing silent "failed" pipeline runs.
+ * Backend ingestion accepts PDF, DOCX, PPTX, XLSX, HTML, and Markdown.
+ * The dropzone mirrors this on the client side to catch obvious mismatches
+ * before the request is sent — the backend remains the authoritative gate.
  */
 export function FileDropzone({ onFiles, disabled, maxSizeMB = 100 }: Props) {
   const [rejected, setRejected] = useState<string[]>([]);
@@ -33,7 +33,7 @@ export function FileDropzone({ onFiles, disabled, maxSizeMB = 100 }: Props) {
             if (reason?.code === "file-too-large")
               return `${r.file.name} — exceeds ${maxSizeMB} MB`;
             if (reason?.code === "file-invalid-type")
-              return `${r.file.name} — not a PDF`;
+              return `${r.file.name} — unsupported format (PDF, DOCX, PPTX, XLSX, HTML, MD)`;
             return `${r.file.name} — ${reason?.message ?? "rejected"}`;
           })
         );
@@ -44,7 +44,14 @@ export function FileDropzone({ onFiles, disabled, maxSizeMB = 100 }: Props) {
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
-    accept: { "application/pdf": [".pdf"] },
+    accept: {
+      "application/pdf": [".pdf"],
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"],
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation": [".pptx"],
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"],
+      "text/html": [".html", ".htm"],
+      "text/markdown": [".md"],
+    },
     maxSize: maxSizeMB * 1024 * 1024,
     disabled,
     multiple: true,
@@ -67,11 +74,11 @@ export function FileDropzone({ onFiles, disabled, maxSizeMB = 100 }: Props) {
           <Upload className="h-7 w-7 text-gray-400 dark:text-gray-500" />
           <p className="text-base font-semibold text-gray-700 dark:text-gray-300">
             {isDragActive
-              ? "Drop PDF files here"
-              : "Drag & drop PDFs, or click to browse"}
+              ? "Drop files here"
+              : "Drag & drop files, or click to browse"}
           </p>
           <p className="text-sm text-gray-400 dark:text-gray-500">
-            PDF only — up to {maxSizeMB} MB per file
+            PDF, DOCX, PPTX, XLSX, HTML, MD — up to {maxSizeMB} MB per file
           </p>
         </div>
       </div>
@@ -80,7 +87,7 @@ export function FileDropzone({ onFiles, disabled, maxSizeMB = 100 }: Props) {
         <div className="flex items-start gap-2 rounded-lg bg-red-50 dark:bg-red-950 border border-red-200 dark:border-red-900 px-3 py-2 text-xs text-red-600 dark:text-red-300">
           <AlertCircle className="h-4 w-4 mt-0.5 flex-shrink-0" />
           <div className="space-y-0.5">
-            <p className="font-medium">Some files were rejected (PDF only):</p>
+            <p className="font-medium">Some files were rejected (unsupported format or too large):</p>
             {rejected.map((m, i) => (
               <p key={i}>{m}</p>
             ))}

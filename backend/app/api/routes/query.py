@@ -110,6 +110,7 @@ class QueryResponse(BaseModel):
     query: str
     processing_time_seconds: float
     notes: Optional[str] = None
+    agentic_stats: Optional[dict] = None
 
 
 @router.post("/query", response_model=QueryResponse)
@@ -117,7 +118,11 @@ async def query_documents(req: QueryRequest):
     """Async handler — blocking DB/rerank work runs in a thread pool so the
     event loop stays free to accept new connections from other users. The Gemma
     call uses an AsyncClient + semaphore so concurrent requests queue gracefully
-    instead of exhausting threads or flooding the CDAC endpoint."""
+    instead of exhausting threads or flooding the CDAC endpoint.
+
+    When AGENTIC_RAG_ENABLED=True the retrieve→graph_expand→_rank_chunks block
+    is replaced by agentic_pipeline.run() which runs RAVEN + bounded hybrid loop
+    + SPYDER. The synthesis and response shape are unchanged."""
     start = time.time()
 
     if req.document_types:
@@ -125,76 +130,188 @@ async def query_documents(req: QueryRequest):
         if invalid:
             raise HTTPException(status_code=400, detail=f"Invalid document_types: {sorted(invalid)}")
 
-    # Retrieval: blocking psycopg2 + BGE embedding — run in thread pool
-    try:
-        _t = time.time()
-        retrieved = await asyncio.to_thread(
-            retriever_service.retrieve,
-            query=req.query,
-            document_types=req.document_types,
-            document_id=req.document_id,
-            top_k_per_store=10,
-        )
-        logger.info("STAGE retrieve: %.2fs (%d chunks)", time.time() - _t, len(retrieved))
-    except OSError as e:
-        # Windows error 1455 = page file too small to create a new thread.
-        # Threads should have been pre-created at startup so this should not
-        # happen, but guard against it so the user gets a retriable 503.
-        if getattr(e, "winerror", None) == 1455 or "paging file" in str(e).lower():
-            logger.error("Windows page-file exhaustion during retrieval: %s", e)
-            raise HTTPException(
-                status_code=503,
-                detail="Server is under memory pressure — please retry in a moment.",
-            )
-        logger.exception("Retrieval failed (OSError)")
-        raise HTTPException(status_code=500, detail=f"Retrieval failed: {e}")
-    except Exception as e:
-        logger.exception("Retrieval failed")
-        raise HTTPException(status_code=500, detail=f"Retrieval failed: {e}")
+    agentic_stats: Optional[dict] = None
 
-    # Multi-PDF graph expansion (best-effort, no-op when Neo4j down). Skip when
-    # the caller pinned a single document — expanding to other docs is wrong then.
-    graph_expanded = 0
-    if retrieved and not req.document_id:
+    if settings.AGENTIC_RAG_ENABLED:
+        # ── Agentic path: RAVEN → hybrid loop → SPYDER ───────────────────────
+        from app.services.agents import agentic_pipeline
         try:
             _t = time.time()
-            extra = await asyncio.to_thread(
-                retriever_service.graph_expanded_chunks,
-                req.query, retrieved,
+            final_chunks, agentic_stats = await agentic_pipeline.run(
+                query=req.query,
                 document_types=req.document_types,
+                document_id=req.document_id,
+                top_k=req.top_k,
+                use_reranker=req.use_reranker,
             )
-            if extra:
-                retrieved.extend(extra)
-                graph_expanded = len(extra)
-                logger.info("STAGE graph-expand: %.2fs (+%d chunks)", time.time() - _t, graph_expanded)
+            logger.info(
+                "STAGE agentic: %.2fs (loops=%d chunks=%d)",
+                time.time() - _t,
+                agentic_stats.get("loops", 0),
+                len(final_chunks),
+            )
         except Exception as e:
-            logger.warning("Graph expansion skipped: %s", e)
+            logger.exception("Agentic pipeline failed")
+            raise HTTPException(status_code=500, detail=f"Agentic pipeline failed: {e}")
 
-    total_retrieved = len(retrieved)
+        if not final_chunks:
+            return QueryResponse(
+                answer=(
+                    "No relevant documents found. "
+                    "Please upload relevant documents or try a broader query."
+                ),
+                confidence=0.0,
+                citations=[],
+                retrieval_stats={"total_retrieved": 0, "after_reranking": 0, "stores_searched": []},
+                query=req.query,
+                processing_time_seconds=round(time.time() - start, 2),
+                agentic_stats=agentic_stats,
+            )
 
-    if not retrieved:
-        return QueryResponse(
-            answer=(
-                "No relevant documents found. "
-                "Please upload relevant documents or try a broader query."
-            ),
-            confidence=0.0,
-            citations=[],
-            retrieval_stats={"total_retrieved": 0, "after_reranking": 0, "stores_searched": []},
-            query=req.query,
-            processing_time_seconds=round(time.time() - start, 2),
+        stores_searched = list({c.store_type for c in final_chunks})
+        pool_size = len(final_chunks)
+        total_retrieved = len(final_chunks)
+
+    else:
+        # ── Classic path (unchanged) ──────────────────────────────────────────
+        # Retrieval: blocking psycopg2 + BGE embedding — run in thread pool
+        try:
+            _t = time.time()
+            retrieved = await asyncio.to_thread(
+                retriever_service.retrieve,
+                query=req.query,
+                document_types=req.document_types,
+                document_id=req.document_id,
+                top_k_per_store=10,
+            )
+            logger.info("STAGE retrieve: %.2fs (%d chunks)", time.time() - _t, len(retrieved))
+        except OSError as e:
+            # Windows error 1455 = page file too small to create a new thread.
+            # Threads should have been pre-created at startup so this should not
+            # happen, but guard against it so the user gets a retriable 503.
+            if getattr(e, "winerror", None) == 1455 or "paging file" in str(e).lower():
+                logger.error("Windows page-file exhaustion during retrieval: %s", e)
+                raise HTTPException(
+                    status_code=503,
+                    detail="Server is under memory pressure — please retry in a moment.",
+                )
+            logger.exception("Retrieval failed (OSError)")
+            raise HTTPException(status_code=500, detail=f"Retrieval failed: {e}")
+        except Exception as e:
+            logger.exception("Retrieval failed")
+            raise HTTPException(status_code=500, detail=f"Retrieval failed: {e}")
+
+        # ── GraphRAG local/global routing (Feature 1.3) ──────────────────────
+        # Gate: GRAPHRAG_ENABLED AND graph available AND not pinned to one doc.
+        graph_mode = "none"
+        global_answer: Optional[dict] = None
+        graph_expanded = 0
+
+        if settings.GRAPHRAG_ENABLED and not req.document_id:
+            try:
+                from app.services import graph_service as _gs
+                if _gs.is_available():
+                    from app.services.graphrag_retriever import route_graphrag
+                    graph_mode = await asyncio.to_thread(route_graphrag, req.query)
+                    logger.info("STAGE graphrag-route: mode=%s", graph_mode)
+            except Exception as _gr_exc:
+                logger.warning("GraphRAG routing failed (non-fatal): %s", _gr_exc)
+                graph_mode = "none"
+
+        if graph_mode == "global":
+            # Global map-reduce: answer comes from community summaries
+            try:
+                _t = time.time()
+                from app.services.graphrag_retriever import global_search
+                global_answer = await global_search(req.query, max_communities=settings.GRAPHRAG_GLOBAL_MAX_COMMUNITIES)
+                logger.info("STAGE graphrag-global: %.2fs answer_len=%d",
+                            time.time() - _t, len(global_answer.get("answer", "")))
+            except Exception as _gs_exc:
+                logger.warning("GraphRAG global_search failed (non-fatal): %s", _gs_exc)
+                global_answer = None
+
+            if global_answer and global_answer.get("answer"):
+                # Return global answer in same QueryResponse shape
+                retrieval_stats_global: dict = {
+                    "total_retrieved": 0,
+                    "pool_size": 0,
+                    "after_reranking": 0,
+                    "stores_searched": ["graph_communities"],
+                    "graph_mode": "global",
+                    "used_communities": global_answer.get("used_communities", []),
+                }
+                return QueryResponse(
+                    answer=global_answer["answer"],
+                    confidence=0.6,
+                    citations=[],
+                    retrieval_stats=retrieval_stats_global,
+                    query=req.query,
+                    processing_time_seconds=round(time.time() - start, 2),
+                    notes="Answer synthesized from knowledge graph community summaries.",
+                )
+
+        elif graph_mode == "local":
+            # Local entity-centric: merge graph chunks into the rerank pool
+            try:
+                _t = time.time()
+                graph_chunks = await asyncio.to_thread(
+                    retriever_service.graphrag_local_chunks,
+                    req.query, req.document_types,
+                )
+                if graph_chunks:
+                    # Dedup by chunk_id
+                    existing_ids = {c.chunk_id for c in retrieved}
+                    new_chunks = [c for c in graph_chunks if c.chunk_id not in existing_ids]
+                    retrieved.extend(new_chunks)
+                    graph_expanded = len(new_chunks)
+                    logger.info("STAGE graphrag-local: %.2fs (+%d graph chunks)",
+                                time.time() - _t, graph_expanded)
+            except Exception as _gl_exc:
+                logger.warning("GraphRAG local_search failed (non-fatal): %s", _gl_exc)
+
+        # Multi-PDF graph expansion (best-effort, no-op when Neo4j down). Skip when
+        # the caller pinned a single document — expanding to other docs is wrong then.
+        # Also skip if graph_mode handled expansion above.
+        if graph_mode == "none" and retrieved and not req.document_id:
+            try:
+                _t = time.time()
+                extra = await asyncio.to_thread(
+                    retriever_service.graph_expanded_chunks,
+                    req.query, retrieved,
+                    document_types=req.document_types,
+                )
+                if extra:
+                    retrieved.extend(extra)
+                    graph_expanded = len(extra)
+                    logger.info("STAGE graph-expand: %.2fs (+%d chunks)", time.time() - _t, graph_expanded)
+            except Exception as e:
+                logger.warning("Graph expansion skipped: %s", e)
+
+        total_retrieved = len(retrieved)
+
+        if not retrieved:
+            return QueryResponse(
+                answer=(
+                    "No relevant documents found. "
+                    "Please upload relevant documents or try a broader query."
+                ),
+                confidence=0.0,
+                citations=[],
+                retrieval_stats={"total_retrieved": 0, "after_reranking": 0, "stores_searched": []},
+                query=req.query,
+                processing_time_seconds=round(time.time() - start, 2),
+            )
+
+        # Balanced per-store pool → cross-encoder rerank (CPU-heavy) — thread pool
+        _t = time.time()
+        final_chunks, pool_size = await asyncio.to_thread(
+            _rank_chunks, req.query, retrieved, req.top_k, req.use_reranker
         )
+        logger.info("STAGE rank: %.2fs (pool=%d)", time.time() - _t, pool_size)
 
-    # Balanced per-store pool → cross-encoder rerank (CPU-heavy) — thread pool
-    _t = time.time()
-    final_chunks, pool_size = await asyncio.to_thread(
-        _rank_chunks, req.query, retrieved, req.top_k, req.use_reranker
-    )
-    logger.info("STAGE rank: %.2fs (pool=%d)", time.time() - _t, pool_size)
+        stores_searched = list({c.store_type for c in retrieved})
 
-    stores_searched = list({c.store_type for c in retrieved})
-
-    # Synthesis — async Gemma call (non-blocking, semaphore-limited)
+    # ── Synthesis — same for both paths ──────────────────────────────────────
     try:
         _t = time.time()
         synthesis = await synthesis_service.synthesize(req.query, final_chunks)
@@ -211,20 +328,25 @@ async def query_documents(req: QueryRequest):
     bucket = settings.SUPABASE_STORAGE_BUCKET
     citations = [_citation_from_chunk(c, bucket) for c in final_chunks]
 
+    retrieval_stats: dict = {
+        "total_retrieved": total_retrieved,
+        "pool_size": pool_size,
+        "after_reranking": len(final_chunks),
+        "stores_searched": stores_searched,
+    }
+    if not settings.AGENTIC_RAG_ENABLED:
+        retrieval_stats["graph_expanded"] = graph_expanded  # type: ignore[name-defined]
+        retrieval_stats["graph_mode"] = graph_mode  # type: ignore[name-defined]
+
     return QueryResponse(
         answer=synthesis["answer"],
         confidence=synthesis["confidence"],
         citations=citations,
-        retrieval_stats={
-            "total_retrieved": total_retrieved,
-            "pool_size": pool_size,
-            "after_reranking": len(final_chunks),
-            "stores_searched": stores_searched,
-            "graph_expanded": graph_expanded,
-        },
+        retrieval_stats=retrieval_stats,
         query=req.query,
         processing_time_seconds=round(time.time() - start, 2),
         notes=synthesis.get("notes"),
+        agentic_stats=agentic_stats,
     )
 
 
@@ -234,7 +356,14 @@ _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 @router.post("/query/stream")
 async def query_documents_stream(req: QueryRequest):
     """SSE streaming variant — emits token deltas then a final metadata event.
-    The frontend uses this for real-time display; /query returns a full JSON object."""
+    The frontend uses this for real-time display; /query returns a full JSON object.
+
+    When AGENTIC_RAG_ENABLED=True:
+    - Before token streaming, stage events are emitted:
+      {"type":"stage","stage":"raven"|"hybrid"|"spyder","loop":n,"detail":{...}}
+    - The done event gains an "agentic_stats" key.
+    - The existing token/done contract is unchanged so old frontend keeps working.
+    """
     start = time.time()
 
     if req.document_types:
@@ -242,76 +371,227 @@ async def query_documents_stream(req: QueryRequest):
         if invalid:
             raise HTTPException(status_code=400, detail=f"Invalid document_types: {sorted(invalid)}")
 
-    try:
-        retrieved = await asyncio.to_thread(
-            retriever_service.retrieve,
-            query=req.query,
-            document_types=req.document_types,
-            document_id=req.document_id,
-            top_k_per_store=10,
-        )
-    except Exception as e:
-        logger.exception("Retrieval failed (stream)")
-        raise HTTPException(status_code=500, detail=f"Retrieval failed: {e}")
+    agentic_stats: Optional[dict] = None
 
-    if not retrieved:
-        async def _no_docs():
-            yield f"data: {_json.dumps({'type': 'token', 'text': 'No relevant documents found. Please upload relevant documents or try a broader query.'})}\n\n"
-            yield f"data: {_json.dumps({'type': 'done', 'citations': [], 'confidence': 0.0, 'retrieval_stats': {'total_retrieved': 0, 'after_reranking': 0, 'stores_searched': []}, 'query': req.query, 'processing_time_seconds': round(time.time() - start, 2)})}\n\n"
-            yield "data: [DONE]\n\n"
-        return StreamingResponse(_no_docs(), media_type="text/event-stream", headers=_SSE_HEADERS)
+    if settings.AGENTIC_RAG_ENABLED:
+        # ── Agentic path ──────────────────────────────────────────────────────
+        from app.services.agents import agentic_pipeline
 
-    if not req.document_id:
+        # Stage events queue: on_stage callback deposits events here;
+        # the SSE generator drains them before streaming tokens.
+        stage_events: list = []
+
+        async def on_stage(stage_name: str, detail: dict) -> None:
+            loop_n = detail.get("loop", 0)
+            stage_events.append({"type": "stage", "stage": stage_name, "loop": loop_n, "detail": detail})
+
         try:
-            extra = await asyncio.to_thread(
-                retriever_service.graph_expanded_chunks,
-                req.query, retrieved,
+            final_chunks, agentic_stats = await agentic_pipeline.run(
+                query=req.query,
                 document_types=req.document_types,
+                document_id=req.document_id,
+                top_k=req.top_k,
+                use_reranker=req.use_reranker,
+                on_stage=on_stage,
             )
-            if extra:
-                retrieved.extend(extra)
         except Exception as e:
-            logger.warning("Graph expansion skipped: %s", e)
+            logger.exception("Agentic pipeline failed (stream)")
+            raise HTTPException(status_code=500, detail=f"Agentic pipeline failed: {e}")
 
-    final_chunks, pool_size = await asyncio.to_thread(
-        _rank_chunks, req.query, retrieved, req.top_k, req.use_reranker
-    )
-    stores_searched = list({c.store_type for c in retrieved})
-    bucket = settings.SUPABASE_STORAGE_BUCKET
-    citations = [_citation_from_chunk(c, bucket) for c in final_chunks]
+        if not final_chunks:
+            async def _no_docs_agentic():
+                yield f"data: {_json.dumps({'type': 'token', 'text': 'No relevant documents found. Please upload relevant documents or try a broader query.'})}\n\n"
+                yield f"data: {_json.dumps({'type': 'done', 'citations': [], 'confidence': 0.0, 'retrieval_stats': {'total_retrieved': 0, 'after_reranking': 0, 'stores_searched': []}, 'query': req.query, 'processing_time_seconds': round(time.time() - start, 2), 'agentic_stats': agentic_stats})}\n\n"
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(_no_docs_agentic(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
-    async def _stream():
-        # Python async generators forbid `yield` inside `finally` (SyntaxError).
-        # Use a flag instead so the done event is always sent after try/except.
-        synthesis_ok = True
+        stores_searched = list({c.store_type for c in final_chunks})
+        pool_size = len(final_chunks)
+        total_retrieved = len(final_chunks)
+        bucket = settings.SUPABASE_STORAGE_BUCKET
+        citations = [_citation_from_chunk(c, bucket) for c in final_chunks]
+
+        async def _stream_agentic():
+            # Emit all queued stage events first (pre-synthesis progress)
+            for ev in stage_events:
+                yield f"data: {_json.dumps(ev)}\n\n"
+
+            synthesis_ok = True
+            try:
+                async for token in synthesis_service.synthesize_stream(req.query, final_chunks):
+                    yield f"data: {_json.dumps({'type': 'token', 'text': token})}\n\n"
+            except Exception:
+                logger.exception("Streaming synthesis error (agentic)")
+                synthesis_ok = False
+                yield f"data: {_json.dumps({'type': 'token', 'text': 'Answer synthesis failed. Please review the citations below.'})}\n\n"
+
+            confidence = (
+                min(round(sum(c.relevance_score for c in final_chunks) / len(final_chunks), 2), 1.0)
+                if final_chunks else 0.0
+            )
+            done_payload = {
+                "type": "done",
+                "citations": [c.model_dump() for c in citations],
+                "confidence": confidence,
+                "retrieval_stats": {
+                    "total_retrieved": total_retrieved,
+                    "pool_size": pool_size,
+                    "after_reranking": len(final_chunks),
+                    "stores_searched": stores_searched,
+                },
+                "query": req.query,
+                "processing_time_seconds": round(time.time() - start, 2),
+                "notes": None if synthesis_ok else "Synthesis error — citations shown below.",
+                "agentic_stats": agentic_stats,
+            }
+            yield f"data: {_json.dumps(done_payload)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(_stream_agentic(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+    else:
+        # ── Classic path (unchanged) ──────────────────────────────────────────
         try:
-            async for token in synthesis_service.synthesize_stream(req.query, final_chunks):
-                yield f"data: {_json.dumps({'type': 'token', 'text': token})}\n\n"
-        except Exception:
-            logger.exception("Streaming synthesis error")
-            synthesis_ok = False
-            yield f"data: {_json.dumps({'type': 'token', 'text': 'Answer synthesis failed. Please review the citations below.'})}\n\n"
+            retrieved = await asyncio.to_thread(
+                retriever_service.retrieve,
+                query=req.query,
+                document_types=req.document_types,
+                document_id=req.document_id,
+                top_k_per_store=10,
+            )
+        except Exception as e:
+            logger.exception("Retrieval failed (stream)")
+            raise HTTPException(status_code=500, detail=f"Retrieval failed: {e}")
 
-        # Always send the done event — whether synthesis succeeded or not.
-        confidence = (
-            min(round(sum(c.relevance_score for c in final_chunks) / len(final_chunks), 2), 1.0)
-            if final_chunks else 0.0
+        if not retrieved:
+            async def _no_docs():
+                yield f"data: {_json.dumps({'type': 'token', 'text': 'No relevant documents found. Please upload relevant documents or try a broader query.'})}\n\n"
+                yield f"data: {_json.dumps({'type': 'done', 'citations': [], 'confidence': 0.0, 'retrieval_stats': {'total_retrieved': 0, 'after_reranking': 0, 'stores_searched': []}, 'query': req.query, 'processing_time_seconds': round(time.time() - start, 2)})}\n\n"
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(_no_docs(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+        # ── GraphRAG routing (stream path) ────────────────────────────────────
+        stream_graph_mode = "none"
+        stream_graph_expanded = 0
+        stream_global_answer: Optional[dict] = None
+
+        if settings.GRAPHRAG_ENABLED and not req.document_id:
+            try:
+                from app.services import graph_service as _gs_stream
+                if _gs_stream.is_available():
+                    from app.services.graphrag_retriever import route_graphrag as _rg
+                    stream_graph_mode = await asyncio.to_thread(_rg, req.query)
+            except Exception as _sgr_exc:
+                logger.warning("GraphRAG routing (stream) failed: %s", _sgr_exc)
+
+        if stream_graph_mode == "global":
+            try:
+                from app.services.graphrag_retriever import global_search as _global_s
+
+                async def _stream_global():
+                    try:
+                        _ga = await _global_s(req.query, max_communities=settings.GRAPHRAG_GLOBAL_MAX_COMMUNITIES)
+                        answer_text = _ga.get("answer", "") if _ga else ""
+                        if not answer_text:
+                            answer_text = "No relevant information found in knowledge graph communities."
+                        yield f"data: {_json.dumps({'type': 'token', 'text': answer_text})}\n\n"
+                        done_payload_g = {
+                            "type": "done",
+                            "citations": [],
+                            "confidence": 0.6,
+                            "retrieval_stats": {
+                                "total_retrieved": 0,
+                                "pool_size": 0,
+                                "after_reranking": 0,
+                                "stores_searched": ["graph_communities"],
+                                "graph_mode": "global",
+                                "used_communities": (_ga or {}).get("used_communities", []),
+                            },
+                            "query": req.query,
+                            "processing_time_seconds": round(time.time() - start, 2),
+                            "notes": "Answer synthesized from knowledge graph community summaries.",
+                        }
+                        yield f"data: {_json.dumps(done_payload_g)}\n\n"
+                        yield "data: [DONE]\n\n"
+                    except Exception as _gse:
+                        logger.warning("GraphRAG global stream failed: %s", _gse)
+                        yield f"data: {_json.dumps({'type': 'token', 'text': 'Global graph search failed — please try again.'})}\n\n"
+                        yield f"data: {_json.dumps({'type': 'done', 'citations': [], 'confidence': 0.0, 'retrieval_stats': {}, 'query': req.query, 'processing_time_seconds': round(time.time() - start, 2)})}\n\n"
+                        yield "data: [DONE]\n\n"
+
+                return StreamingResponse(_stream_global(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+            except Exception as _g_imp_exc:
+                logger.warning("GraphRAG global stream import failed: %s", _g_imp_exc)
+
+        elif stream_graph_mode == "local":
+            try:
+                graph_chunks_s = await asyncio.to_thread(
+                    retriever_service.graphrag_local_chunks,
+                    req.query, req.document_types,
+                )
+                if graph_chunks_s:
+                    existing_ids_s = {c.chunk_id for c in retrieved}
+                    new_s = [c for c in graph_chunks_s if c.chunk_id not in existing_ids_s]
+                    retrieved.extend(new_s)
+                    stream_graph_expanded = len(new_s)
+            except Exception as _sl_exc:
+                logger.warning("GraphRAG local (stream) failed: %s", _sl_exc)
+
+        if stream_graph_mode == "none" and not req.document_id:
+            try:
+                extra = await asyncio.to_thread(
+                    retriever_service.graph_expanded_chunks,
+                    req.query, retrieved,
+                    document_types=req.document_types,
+                )
+                if extra:
+                    retrieved.extend(extra)
+                    stream_graph_expanded = len(extra)
+            except Exception as e:
+                logger.warning("Graph expansion skipped: %s", e)
+
+        final_chunks, pool_size = await asyncio.to_thread(
+            _rank_chunks, req.query, retrieved, req.top_k, req.use_reranker
         )
-        done_payload = {
-            "type": "done",
-            "citations": [c.model_dump() for c in citations],
-            "confidence": confidence,
-            "retrieval_stats": {
-                "total_retrieved": len(retrieved),
-                "pool_size": pool_size,
-                "after_reranking": len(final_chunks),
-                "stores_searched": stores_searched,
-            },
-            "query": req.query,
-            "processing_time_seconds": round(time.time() - start, 2),
-            "notes": None if synthesis_ok else "Synthesis error — citations shown below.",
-        }
-        yield f"data: {_json.dumps(done_payload)}\n\n"
-        yield "data: [DONE]\n\n"
+        stores_searched = list({c.store_type for c in retrieved})
+        bucket = settings.SUPABASE_STORAGE_BUCKET
+        citations = [_citation_from_chunk(c, bucket) for c in final_chunks]
 
-    return StreamingResponse(_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+        async def _stream():
+            # Python async generators forbid `yield` inside `finally` (SyntaxError).
+            # Use a flag instead so the done event is always sent after try/except.
+            synthesis_ok = True
+            try:
+                async for token in synthesis_service.synthesize_stream(req.query, final_chunks):
+                    yield f"data: {_json.dumps({'type': 'token', 'text': token})}\n\n"
+            except Exception:
+                logger.exception("Streaming synthesis error")
+                synthesis_ok = False
+                yield f"data: {_json.dumps({'type': 'token', 'text': 'Answer synthesis failed. Please review the citations below.'})}\n\n"
+
+            # Always send the done event — whether synthesis succeeded or not.
+            confidence = (
+                min(round(sum(c.relevance_score for c in final_chunks) / len(final_chunks), 2), 1.0)
+                if final_chunks else 0.0
+            )
+            done_payload = {
+                "type": "done",
+                "citations": [c.model_dump() for c in citations],
+                "confidence": confidence,
+                "retrieval_stats": {
+                    "total_retrieved": len(retrieved),
+                    "pool_size": pool_size,
+                    "after_reranking": len(final_chunks),
+                    "stores_searched": stores_searched,
+                    "graph_expanded": stream_graph_expanded,
+                    "graph_mode": stream_graph_mode,
+                },
+                "query": req.query,
+                "processing_time_seconds": round(time.time() - start, 2),
+                "notes": None if synthesis_ok else "Synthesis error — citations shown below.",
+            }
+            yield f"data: {_json.dumps(done_payload)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
