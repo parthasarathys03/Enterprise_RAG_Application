@@ -510,9 +510,8 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
   // instead of only after the user clicks at the end. On completion, settle on
   // the final "storing" result. Stops the moment the user clicks a card.
   useEffect(() => {
-    if (userPinnedRef.current) return;
     if (isFailed) {
-      if (failedStage) setSelectedStage(failedStage);
+      if (failedStage) { userPinnedRef.current = false; setSelectedStage(failedStage); }
       return;
     }
     // Completed: keep whatever the live follow last landed on. Don't force a
@@ -520,6 +519,13 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
     if (isCompleted) return;
     const cur = doc.current_stage;
     if (cur && cur !== "done" && displayedStages.includes(cur as PipelineStage)) {
+      // A new stage just went LIVE. Resume auto-follow even if the user pinned an
+      // earlier stage — a click pins only WITHIN the current stage; once the
+      // pipeline advances we move the panel to the live stage so each stage's
+      // streaming output (per-page parsing table, per-figure image grid) shows
+      // up on its own. This effect only fires on an actual current_stage change,
+      // so it never yanks the view mid-stage.
+      userPinnedRef.current = false;
       setSelectedStage(cur);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -544,7 +550,11 @@ function StageFlow({ doc }: { doc: PipelineDocumentDetail }) {
           const isDone = (idx < activeIdx || isCompleted) && !isError;
           const isCurrent = stage === doc.current_stage && !isDone && !isFailed;
           const isPending = !isDone && !isCurrent && !isError;
-          const isClickable = isDone || isError || (stage === "parsing" && isCurrent);
+          // parsing and images stream live detail (per-page table / per-figure
+          // grid) while running, so they're inspectable mid-flight — not just
+          // once done. Other stages only become clickable when complete.
+          const isClickable =
+            isDone || isError || ((stage === "parsing" || stage === "images") && isCurrent);
           const isExpanded = selectedStage === stage;
           const c = STAGE_COLORS[stage] ?? STAGE_COLORS.done;
 

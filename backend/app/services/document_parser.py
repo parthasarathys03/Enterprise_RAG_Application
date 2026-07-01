@@ -89,9 +89,25 @@ def parse_document(
         return _parse_fallback(path, doc_id)
 
 
-def _make_converter():
+def _resolve_do_ocr(path: Optional[Path]) -> bool:
+    """OCR decision. settings.DOCLING_DO_OCR is the master switch.
+
+    OCR is honoured whenever enabled — we do NOT skip it based on a text-layer
+    probe. A doc-average "has text layer" heuristic silently dropped real tables:
+    a page whose tables are baked into a rendered graphic (e.g. a designed
+    newsletter) carries enough title/header text to look text-based, yet its
+    table CELLS need OCR. Without it Docling returns 0×0 grids and the tables
+    vanish. Correctness (every table extracted) beats the parse-time saving."""
+    from app.config import settings
+
+    return bool(settings.DOCLING_DO_OCR)
+
+
+def _make_converter(do_ocr: Optional[bool] = None):
     """Build a Docling converter from settings. Models load once and the
-    converter is reused across page chunks (no per-chunk 1.3 GB reload)."""
+    converter is reused across page chunks (no per-chunk 1.3 GB reload).
+
+    do_ocr overrides the OCR setting per document (see _resolve_do_ocr)."""
     from docling.document_converter import DocumentConverter, PdfFormatOption
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import PdfPipelineOptions
@@ -104,7 +120,7 @@ def _make_converter():
 
     from app.config import settings
     pipeline_options = PdfPipelineOptions(
-        do_ocr=settings.DOCLING_DO_OCR,
+        do_ocr=settings.DOCLING_DO_OCR if do_ocr is None else do_ocr,
         do_table_structure=settings.DOCLING_DO_TABLE_STRUCTURE,
         artifacts_path=artifacts_dir,
         generate_picture_images=True,
@@ -364,8 +380,20 @@ def _extract_items(doc, page_offset: int = 0, image_index_start: int = 0):
 
 def _extract_tables(doc, page_offset: int = 0, table_index_start: int = 0) -> list[ExtractedTable]:
     tables: list[ExtractedTable] = []
-    for idx, table in enumerate(doc.tables):
+    for table in doc.tables:
         headers, rows = _parse_table_data(table)
+        # Docling's TableFormer flags chart/figure regions (bar charts, pie
+        # charts, icon clusters) as tables but extracts no cell grid → 0×0.
+        # These produce empty "No table data" entries and placeholder table-crop
+        # images. Skip them: their visual content is captured by the image
+        # pipeline (VLM → image_store) instead. A real data table always has at
+        # least a header row or a body row.
+        if not headers and not rows:
+            logger.info(
+                "Skipping empty-grid table on page %s (no cell data — likely a chart/figure)",
+                _get_table_page(table) + page_offset,
+            )
+            continue
         table_png = None
         try:
             tpil = table.get_image(doc)
@@ -374,7 +402,8 @@ def _extract_tables(doc, page_offset: int = 0, table_index_start: int = 0) -> li
         except Exception:
             table_png = None
         tables.append(ExtractedTable(
-            table_index=table_index_start + idx,
+            # Contiguous index even when earlier tables were skipped.
+            table_index=table_index_start + len(tables),
             page_number=_get_table_page(table) + page_offset,
             headers=headers,
             rows=rows,
@@ -400,7 +429,7 @@ def _docling_metadata(doc) -> dict:
 def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
     """Whole-document pass (single Docling convert). Fallback for the chunked
     path; correct but no progress and unbounded memory on huge PDFs."""
-    converter = _make_converter()
+    converter = _make_converter(do_ocr=_resolve_do_ocr(path))
     doc = converter.convert(str(path)).document
 
     text_blocks, raw_parts, images, image_pages = _extract_items(doc)
@@ -466,7 +495,7 @@ def parse_document_chunked(
     whole-document parse (caveat: a table spanning a chunk boundary splits)."""
     import fitz  # PyMuPDF — page splitting
 
-    converter = _make_converter()
+    converter = _make_converter(do_ocr=_resolve_do_ocr(path))
     src = fitz.open(str(path))
     try:
         total = src.page_count

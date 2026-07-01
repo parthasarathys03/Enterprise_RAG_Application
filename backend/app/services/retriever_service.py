@@ -12,7 +12,11 @@ logger = logging.getLogger(__name__)
 
 RETRIEVAL_TOP_K_PER_STORE = 15
 
-ALL_STORE_KEYS = ["vector", "clause", "research", "table", "image"]
+# image_store is intentionally NOT here: it is a pure extraction repository with
+# no embedding column (migration 008). Image-derived content that is searchable
+# was cross-stored into vector/table/clause/document by store_image_derived_chunks
+# and is retrieved from those stores instead.
+ALL_STORE_KEYS = ["vector", "clause", "research", "table"]
 
 # Below this intent confidence we don't trust the narrowed store set — search all
 # stores instead (recall-safe). At/above it, honor the intent's minimal set so a
@@ -30,7 +34,6 @@ def _select_stores(document_types, use_intent: bool, intent: dict | None) -> dic
             "clause": "legal" in document_types,
             "research": "research" in document_types,
             "table": "financial" in document_types,
-            "image": any(dt in document_types for dt in ["policy", "financial", "research"]),
         }
     if use_intent and intent and intent.get("confidence", 0.0) >= INTENT_CONFIDENCE_THRESHOLD:
         stores = set(intent.get("stores") or ALL_STORE_KEYS)
@@ -94,7 +97,6 @@ def retrieve(
         "clause": _query_clause_store,
         "research": _query_document_store,
         "table": _query_table_store,
-        "image": _query_image_store,
     }
 
     # Fan out the per-store searches concurrently. They were previously run
@@ -491,229 +493,8 @@ def _query_table_store_parent_only(
     ]
 
 
-def _rows_to_image_chunks(rows: list) -> list:
-    out = []
-    for r in rows:
-        structured = r[2] or ""
-        ocr = r[3] or ""
-        out.append(RetrievedChunk(
-            chunk_id=r[0], document_id=r[1],
-            text=(structured + ("\n" + ocr if ocr else "")).strip() or "(image)",
-            caption=None, ocr_text=ocr or None,
-            page_number=r[4], image_storage_path=r[5],
-            distance=float(r[6]),
-            document_filename=r[7], document_type=r[8],
-            pdf_storage_path=r[9], pdf_bucket=r[10], bbox=r[11],
-            store_type="image",
-        ))
-    return out
-
-
-def graphrag_local_chunks(
-    query: str,
-    document_types: Optional[list] = None,
-) -> list:
-    """Feature 1.3 GraphRAG local search — entity-centric chunk retrieval.
-
-    Calls graphrag_retriever.local_search to get {pg_id, document_id, store, score}
-    records from Neo4j, then hydrates each pg_id to a RetrievedChunk by re-querying
-    the appropriate Postgres store with WHERE id = ANY(%s).
-
-    Returns [] when GRAPHRAG_ENABLED=False, graph unavailable, or on any error.
-    """
-    from app.config import settings as _cfg
-    if not _cfg.GRAPHRAG_ENABLED:
-        return []
-
-    try:
-        from app.services.graphrag_retriever import local_search
-        graph_results = local_search(
-            query=query,
-            document_types=document_types,
-            top_k_entities=_cfg.GRAPHRAG_LOCAL_TOP_ENTITIES,
-            hops=_cfg.GRAPHRAG_LOCAL_HOPS,
-        )
-        if not graph_results:
-            return []
-
-        # Group pg_ids by store for batch hydration
-        by_store: dict[str, list[dict]] = {}
-        for r in graph_results:
-            store = r.get("store", "vector_store")
-            by_store.setdefault(store, []).append(r)
-
-        # Map store name → hydration function
-        _hydrators = {
-            "vector_store": _hydrate_vector_store,
-            "clause_store": _hydrate_clause_store,
-            "document_store": _hydrate_document_store,
-            "table_store": _hydrate_table_store,
-        }
-
-        chunks: list = []
-        with get_db() as conn:
-            for store_name, records in by_store.items():
-                hydrate_fn = _hydrators.get(store_name)
-                if hydrate_fn is None:
-                    continue
-                pg_ids = [r["pg_id"] for r in records if r.get("pg_id")]
-                if not pg_ids:
-                    continue
-                score_map = {r["pg_id"]: r.get("score", 0.5) for r in records}
-                try:
-                    hydrated = hydrate_fn(conn, pg_ids)
-                    for c in hydrated:
-                        # Use graph score as distance proxy (inverted: high score = low distance)
-                        c.distance = 1.0 - score_map.get(c.chunk_id, 0.5)
-                    chunks.extend(hydrated)
-                except Exception as exc:
-                    logger.warning("graphrag hydration failed for %s: %s", store_name, exc)
-
-        logger.info("graphrag_local_chunks: %d chunks from graph", len(chunks))
-        return chunks
-
-    except Exception as exc:
-        logger.warning("graphrag_local_chunks failed (non-fatal): %s", exc)
-        return []
-
-
-def _hydrate_vector_store(conn, pg_ids: list[str]) -> list:
-    """Hydrate vector_store rows by id. Returns RetrievedChunk list."""
-    sql = """
-        SELECT
-            vs.id::text, vs.document_id::text, vs.chunk_text,
-            vs.page_number, vs.section_title,
-            0.0 AS distance,
-            dr.original_filename, dr.document_type,
-            dr.storage_path, dr.storage_bucket, vs.bbox
-        FROM manthan_rag_working.vector_store vs
-        JOIN manthan_rag_working.document_registry dr ON dr.id = vs.document_id
-        WHERE vs.id = ANY(%s::uuid[])
-    """
-    with conn.cursor() as cur:
-        cur.execute(sql, (pg_ids,))
-        rows = cur.fetchall()
-    return [
-        RetrievedChunk(
-            chunk_id=r[0], document_id=r[1], text=r[2],
-            page_number=r[3], section_title=r[4],
-            distance=float(r[5]),
-            document_filename=r[6], document_type=r[7],
-            pdf_storage_path=r[8], pdf_bucket=r[9], bbox=r[10],
-            store_type="vector",
-        )
-        for r in rows
-    ]
-
-
-def _hydrate_clause_store(conn, pg_ids: list[str]) -> list:
-    """Hydrate clause_store rows by id."""
-    sql = """
-        SELECT
-            cs.id::text, cs.document_id::text, cs.clause_text,
-            cs.page_number, cs.clause_type, cs.risk_level,
-            0.0 AS distance,
-            dr.original_filename, dr.document_type,
-            dr.storage_path, dr.storage_bucket
-        FROM manthan_rag_working.clause_store cs
-        JOIN manthan_rag_working.document_registry dr ON dr.id = cs.document_id
-        WHERE cs.id = ANY(%s::uuid[])
-    """
-    with conn.cursor() as cur:
-        cur.execute(sql, (pg_ids,))
-        rows = cur.fetchall()
-    return [
-        RetrievedChunk(
-            chunk_id=r[0], document_id=r[1], text=r[2],
-            page_number=r[3], clause_type=r[4], risk_level=r[5],
-            distance=float(r[6]),
-            document_filename=r[7], document_type=r[8],
-            pdf_storage_path=r[9], pdf_bucket=r[10],
-            store_type="clause",
-        )
-        for r in rows
-    ]
-
-
-def _hydrate_document_store(conn, pg_ids: list[str]) -> list:
-    """Hydrate document_store rows by id."""
-    sql = """
-        SELECT
-            ds.id::text, ds.document_id::text, ds.chunk_text,
-            ds.page_number, ds.chunk_type, ds.section_title, ds.source_doi,
-            0.0 AS distance,
-            dr.original_filename, dr.document_type,
-            dr.storage_path, dr.storage_bucket
-        FROM manthan_rag_working.document_store ds
-        JOIN manthan_rag_working.document_registry dr ON dr.id = ds.document_id
-        WHERE ds.id = ANY(%s::uuid[])
-    """
-    with conn.cursor() as cur:
-        cur.execute(sql, (pg_ids,))
-        rows = cur.fetchall()
-    return [
-        RetrievedChunk(
-            chunk_id=r[0], document_id=r[1], text=r[2],
-            page_number=r[3], chunk_type=r[4], section_title=r[5], source_doi=r[6],
-            distance=float(r[7]),
-            document_filename=r[8], document_type=r[9],
-            pdf_storage_path=r[10], pdf_bucket=r[11],
-            store_type="research",
-        )
-        for r in rows
-    ]
-
-
-def _hydrate_table_store(conn, pg_ids: list[str]) -> list:
-    """Hydrate table_store rows by id."""
-    sql = """
-        SELECT
-            ts.id::text, ts.document_id::text,
-            COALESCE(ts.table_summary, ts.raw_text, '') AS text,
-            ts.page_number, ts.markdown_text,
-            0.0 AS distance,
-            dr.original_filename, dr.document_type,
-            dr.storage_path, dr.storage_bucket, ts.bbox
-        FROM manthan_rag_working.table_store ts
-        JOIN manthan_rag_working.document_registry dr ON dr.id = ts.document_id
-        WHERE ts.id = ANY(%s::uuid[])
-    """
-    with conn.cursor() as cur:
-        cur.execute(sql, (pg_ids,))
-        rows = cur.fetchall()
-    return [
-        RetrievedChunk(
-            chunk_id=r[0], document_id=r[1], text=r[2],
-            page_number=r[3], table_markdown=r[4],
-            distance=float(r[5]),
-            document_filename=r[6], document_type=r[7],
-            pdf_storage_path=r[8], pdf_bucket=r[9], bbox=r[10],
-            store_type="table",
-        )
-        for r in rows
-    ]
-
-
-def _query_image_store(conn, embedding: np.ndarray, document_types, document_id, top_k: int) -> list:
-    type_sql, type_params = _type_filter(document_types)
-    doc_sql, doc_params = _doc_filter(document_id, "img")
-    emb = _emb_str(embedding)
-    sql = f"""
-        SELECT
-            img.id::text, img.document_id::text, img.structured_content, img.ocr_text,
-            img.page_number, img.storage_path,
-            (img.embedding <=> %s::vector) AS distance,
-            dr.original_filename, dr.document_type,
-            dr.storage_path, dr.storage_bucket, img.bbox
-        FROM manthan_rag_working.image_store img
-        JOIN manthan_rag_working.document_registry dr ON dr.id = img.document_id
-        WHERE dr.status = 'completed' AND img.embedding IS NOT NULL
-        {type_sql} {doc_sql}
-        ORDER BY img.embedding <=> %s::vector
-        LIMIT %s
-    """
-    params = [emb] + type_params + doc_params + [emb, top_k]
-    with conn.cursor() as cur:
-        cur.execute(sql, params)
-        rows = cur.fetchall()
-    return _rows_to_image_chunks(rows)
+# NOTE: image_store is no longer a searchable store. It has no embedding column
+# (migration 008) and is a pure extraction repository. The former
+# _query_image_store / _rows_to_image_chunks were removed: image-derived content
+# that should be searchable is cross-stored into vector/table/clause/document by
+# store_image_derived_chunks and retrieved from those stores.

@@ -187,10 +187,24 @@ export interface DocumentImage {
   caption: string;
   ocr_text: string;
   image_url: string | null;
+  processing_status: "SKIPPED" | "OCR_ONLY" | "VLM_PROCESSED";
+  skip_reason: string | null;
+  filter_stage: string | null;
+  image_type: string | null;
+}
+export interface ImageMetrics {
+  total: number;
+  vlm_processed: number;
+  ocr_only: number;
+  skipped: number;
+  vlm_avoided_pct: number;
+  by_stage: Record<string, number>;
+  by_type: Record<string, number>;
 }
 export interface DocumentImagesResponse {
   items: DocumentImage[];
   total: number;
+  metrics?: ImageMetrics; // optional for backward-compat during deploy
 }
 
 export type ChunkStore = "vector" | "table" | "clause" | "research";

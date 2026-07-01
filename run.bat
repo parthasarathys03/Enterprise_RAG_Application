@@ -44,4 +44,8 @@ echo.
 echo Ctrl+C stops the frontend.  Run stop.bat to kill everything.
 echo.
 cd /d "%~dp0frontend"
+REM  `npm install` first so a freshly-pulled dependency (e.g. a new
+REM  tailwind plugin) can't 500 the whole UI. No-op when deps are in
+REM  sync, so the cost is only paid right after a pull.
+call npm install
 npm run dev

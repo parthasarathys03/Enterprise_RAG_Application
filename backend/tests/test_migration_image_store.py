@@ -1,21 +1,25 @@
 """Schema migration checks for image_store.
 
-caption column was DROPPED; structured_content + detected_store were ADDED;
-ocr_text is retained (now stores raw OCR).
+caption was DROPPED; structured_content + detected_store were ADDED; ocr_text is
+retained (raw OCR). image_store is now a PURE repository (migrations 008/009):
+embedding + from_image_store were DROPPED (semantic data lives in the destination
+stores), and stored_in is nullable (NULL until a destination row is created).
 """
 import pytest
 from app.db.connection import get_db
 
-# Required columns in the new schema
+# Required columns in the pure-repository schema (no embedding) + prefilter
+# tracking columns (migration 010).
 REQUIRED = {
     "id", "document_id", "image_index", "page_number", "bbox",
     "storage_path", "storage_bucket", "mime_type", "width", "height",
     "ocr_text", "vlm_ocr_text", "structured_content", "detected_store",
-    "embedding", "image_metadata", "content_type", "stored_in", "created_at",
+    "image_metadata", "content_type", "stored_in", "created_at",
+    "processing_status", "skip_reason", "filter_stage", "image_type",
 }
 
-# caption was removed in the schema rework
-REMOVED = {"caption"}
+# caption (schema rework), embedding + from_image_store (migration 008) removed.
+REMOVED = {"caption", "embedding", "from_image_store"}
 
 
 @pytest.mark.slow

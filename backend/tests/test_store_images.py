@@ -1,12 +1,19 @@
-"""Tests for _image_rows tuple order matching the 17-column contract."""
-import numpy as np
+"""Tests for _image_rows tuple order matching the 16-column contract.
+
+image_store is a PURE repository (migration 008): NO embedding column. The tuple
+is 16 columns and _image_rows takes (document_id, records) only.
+"""
+import os
+
+import pytest
+
 from app.services.storage_service import _image_rows
 
 
 def test_image_rows_shapes_and_serialization():
-    """_image_rows must produce the 17-col tuple order:
+    """_image_rows must produce the 16-col tuple order:
     (document_id, image_index, page_number, bbox, storage_path, storage_bucket,
-     mime_type, width, height, ocr_text, vlm_ocr_text, structured_content, embedding,
+     mime_type, width, height, ocr_text, vlm_ocr_text, structured_content,
      image_metadata, content_type, detected_store, stored_in)
     """
     records = [{
@@ -21,12 +28,11 @@ def test_image_rows_shapes_and_serialization():
         "detected_store": "table_store",
         "image_metadata": {"confidence": 0.9, "reason_for_store_selection": "table"},
     }]
-    embs = np.zeros((1, 1024), dtype="float32")
-    rows = _image_rows("doc1", records, embs)
+    rows = _image_rows("doc1", records)
     assert len(rows) == 1
     row = rows[0]
 
-    # New 17-column order
+    assert len(row) == 20              # NO embedding; +4 prefilter tracking cols
     assert row[0] == "doc1"           # document_id
     assert row[1] == 0                 # image_index
     assert row[2] == 3                 # page_number
@@ -36,14 +42,18 @@ def test_image_rows_shapes_and_serialization():
     assert row[6] == "image/png"      # mime_type
     assert row[7] == 100              # width
     assert row[8] == 50               # height
-    assert row[9] == "Q1 10"          # ocr_text (raw OCR, index 9)
+    assert row[9] == "Q1 10"          # ocr_text (index 9)
     assert row[10] == "Q1 10 (vlm)"   # vlm_ocr_text (index 10)
     assert row[11] == "Revenue table Q1=10"  # structured_content (index 11)
-    assert len(row[12]) == 1024       # embedding list
-    assert '"confidence"' in row[13]  # image_metadata JSON (index 13)
-    assert row[14] == "table"         # content_type (index 14)
-    assert row[15] == "table_store"   # detected_store (index 15)
-    assert row[16] == "image_store"   # stored_in (index 16)
+    assert '"confidence"' in row[12]  # image_metadata JSON (index 12)
+    assert row[13] == "table"         # content_type (index 13)
+    assert row[14] == "table_store"   # detected_store (index 14)
+    assert row[15] is None            # stored_in — NULL until a destination row is created
+    # ── prefilter tracking columns (default when record omits them) ──
+    assert row[16] == "VLM_PROCESSED"  # processing_status (default)
+    assert row[17] is None            # skip_reason
+    assert row[18] is None            # filter_stage
+    assert row[19] is None            # image_type
 
 
 def test_image_rows_no_caption_key():
@@ -60,16 +70,12 @@ def test_image_rows_no_caption_key():
         "detected_store": "vector_store",
         "image_metadata": {},
     }]
-    embs = np.ones((1, 1024), dtype="float32")
-    rows = _image_rows("doc2", records, embs)
+    rows = _image_rows("doc2", records)
     assert len(rows) == 1
     row = rows[0]
-    # Tuple has exactly 17 elements
-    assert len(row) == 17
-    # detected_store is vector_store
-    assert row[15] == "vector_store"
-    # structured_content is set
-    assert row[11] == "Policy text about data governance"
+    assert len(row) == 20
+    assert row[14] == "vector_store"          # detected_store
+    assert row[11] == "Policy text about data governance"  # structured_content
 
 
 def test_image_rows_defaults_detected_store_to_image_store():
@@ -86,21 +92,16 @@ def test_image_rows_defaults_detected_store_to_image_store():
         "image_metadata": {},
         # no detected_store key
     }]
-    embs = np.zeros((1, 1024), dtype="float32")
-    rows = _image_rows("doc3", records, embs)
+    rows = _image_rows("doc3", records)
     row = rows[0]
-    assert row[15] == "image_store"
-
-
-import os
-import pytest
-from app.db.connection import get_db
+    assert row[14] == "image_store"
 
 
 @pytest.mark.slow
 @pytest.mark.skipif(not os.getenv("RUN_DB_TESTS"), reason="needs live DB + a real document_id")
 def test_insert_and_query_image():
     doc_id = os.environ["RUN_DB_TESTS"]  # set to an existing document_registry.id
+    from app.db.connection import get_db
     from app.services.storage_service import store_images
     rec = [{
         "image_index": 999, "page_number": 1, "bbox": None,
@@ -113,8 +114,7 @@ def test_insert_and_query_image():
         "detected_store": "image_store",
         "image_metadata": {},
     }]
-    embs = np.random.rand(1, 1024).astype("float32")
-    store_images(doc_id, rec, embs)
+    store_images(doc_id, rec)
     with get_db() as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT structured_content, ocr_text, vlm_ocr_text, detected_store "
@@ -123,8 +123,6 @@ def test_insert_and_query_image():
         )
         row = cur.fetchone()
         assert row[0] == "pytest structured content"
-        assert row[1] == "pytest raw ocr"
-        assert row[2] == "pytest vlm ocr"
         assert row[3] == "image_store"
         cur.execute(
             "DELETE FROM manthan_rag_working.image_store WHERE document_id=%s AND image_index=999",

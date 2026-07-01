@@ -9,10 +9,13 @@ def test_rule_based_legal_query():
     assert out["confidence"] >= 0.6
 
 
-def test_rule_based_visual_query_includes_image_and_table():
+def test_rule_based_visual_query_routes_to_searchable_stores():
+    # image_store is not searchable (migration 008). Visual queries route to the
+    # stores where image-derived content actually lives: table + vector.
     out = intent._rule_based_intent("show me the revenue chart and the figures")
-    assert "image" in out["stores"]
+    assert "image" not in out["stores"]
     assert "table" in out["stores"]
+    assert "vector" in out["stores"]
 
 
 def test_rule_based_research_query():
@@ -23,7 +26,7 @@ def test_rule_based_research_query():
 
 def test_rule_based_ambiguous_searches_all_stores():
     out = intent._rule_based_intent("tell me something")
-    assert set(out["stores"]) == {"vector", "clause", "research", "table", "image"}
+    assert set(out["stores"]) == {"vector", "clause", "research", "table"}
     assert out["doc_types"] is None
     assert out["confidence"] < 0.6
 

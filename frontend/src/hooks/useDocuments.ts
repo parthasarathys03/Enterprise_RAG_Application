@@ -64,11 +64,18 @@ export function usePageStats(id: string | null) {
   });
 }
 
-export function useDocumentImages(id: string | null) {
+export function useDocumentImages(
+  id: string | null,
+  refetchInterval: number | false = false,
+) {
   return useQuery({
     queryKey: ["document-images", id],
     queryFn: () => apiClient.getDocumentImages(id!),
     enabled: !!id,
+    // Poll while the images stage is live so each figure appears the moment the
+    // worker stores it, instead of all at once when the stage finishes.
+    refetchInterval,
+    refetchIntervalInBackground: true,
   });
 }
 

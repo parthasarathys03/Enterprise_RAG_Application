@@ -6,44 +6,51 @@ import json
 
 class Settings(BaseSettings):
     # ── Supabase ──────────────────────────────────────────────
-    SUPABASE_HOST: str
-    SUPABASE_PORT: int
-    SUPABASE_DB: str
-    SUPABASE_USER: str
-    SUPABASE_PASSWORD: str
-    SUPABASE_SCHEMA: str
-    SUPABASE_URL: str
-    SUPABASE_ANON_KEY: str
-    SUPABASE_SERVICE_KEY: str
-    SUPABASE_STORAGE_BUCKET: str
-    DB_SSLMODE: str
+    SUPABASE_HOST: str = "aws-1-ap-south-1.pooler.supabase.com"
+    SUPABASE_PORT: int = 6543
+    SUPABASE_DB: str = "postgres"
+    SUPABASE_USER: str = "postgres.uyukrupvxcrvihwntzjp"
+    SUPABASE_PASSWORD: str = ""
+    SUPABASE_SCHEMA: str = "manthan_rag_working"
+    SUPABASE_URL: str = ""
+    SUPABASE_ANON_KEY: str = ""
+    SUPABASE_SERVICE_KEY: str = ""
+    SUPABASE_STORAGE_BUCKET: str = "rag-documents"
+    DB_SSLMODE: str = "require"
 
     # ── CDAC Gemma 4 ──────────────────────────────────────────
-    GEMMA4_BASE_URL: str
+    GEMMA4_BASE_URL: str = ""
     GEMMA4_API_KEY: str = ""
-    GEMMA4_MODEL_NAME: str
-    GEMMA4_TIMEOUT_SECONDS: int
-    GEMMA4_CONNECT_TIMEOUT_SECONDS: int
-    GEMMA4_MAX_RETRIES: int
-    GEMMA4_MAX_TOKENS: int
-    GEMMA4_MAX_CONCURRENT: int
-    INTENT_USE_LLM: bool
+    GEMMA4_MODEL_NAME: str = "gemma-4-27b-it"
+    GEMMA4_TIMEOUT_SECONDS: int = 120          # read timeout (model generation)
+    GEMMA4_CONNECT_TIMEOUT_SECONDS: int = 10   # fail fast when the endpoint is down
+    GEMMA4_MAX_RETRIES: int = 2                # retries on transient 5xx / connect errors
+    GEMMA4_MAX_TOKENS: int = 800               # 800 tokens covers most RAG answers; 2048 caused ~3× latency
+    # Max parallel Gemma calls from the async query path. Excess requests queue
+    # rather than flooding the CDAC endpoint with parallel connections.
+    GEMMA4_MAX_CONCURRENT: int = 5
+    # Use the LLM to classify query intent (which stores to search). Off by
+    # default: it adds a full Gemma round-trip on the critical path, and the
+    # rule-based fallback is instant and recall-safe (searches all stores when
+    # ambiguous). Turn on only if store routing precision matters more than latency.
+    INTENT_USE_LLM: bool = False
 
     # ── Embeddings / Reranker ─────────────────────────────────
-    BGE_MODEL_NAME: str
-    RERANKER_NAME: str
-    EMBEDDING_BATCH_SIZE: int
-    EMBEDDING_DEVICE: str
+    BGE_MODEL_NAME: str = "BAAI/bge-large-en-v1.5"
+    RERANKER_NAME: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    EMBEDDING_BATCH_SIZE: int = 32
+    EMBEDDING_DEVICE: str = "cpu"
 
     # ── Redis / Celery ────────────────────────────────────────
-    REDIS_URL: str
-    CELERY_BROKER_URL: str
-    CELERY_RESULT_BACKEND: str
+    REDIS_URL: str = "redis://localhost:6379/0"
+    CELERY_BROKER_URL: str = "redis://localhost:6379/0"
+    CELERY_RESULT_BACKEND: str = "redis://localhost:6379/1"
 
     # ── Neo4j (optional — disabled unless NEO4J_ENABLED=true) ─
+    # Graph features no-op until opted in, so nothing breaks when Neo4j isn't running.
     NEO4J_ENABLED: bool = False
-    NEO4J_URI: str = ""
-    NEO4J_USER: str = ""
+    NEO4J_URI: str = "bolt://localhost:7687"
+    NEO4J_USER: str = "neo4j"
     NEO4J_PASSWORD: str = ""
 
     # ── Agentic RAG (Feature 1.1) — all default OFF/conservative ─
@@ -56,20 +63,70 @@ class Settings(BaseSettings):
     HYBRID_RRF_K: int = 60
 
     # ── App ───────────────────────────────────────────────────
-    APP_ENV: str
-    LOG_LEVEL: str
-    MAX_UPLOAD_SIZE_MB: int
-    CORS_ORIGINS: list[str]
+    APP_ENV: str = "development"
+    LOG_LEVEL: str = "INFO"
+    MAX_UPLOAD_SIZE_MB: int = 100
+    CORS_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:3001"]
 
     # ── Chunking ──────────────────────────────────────────────
-    CHUNK_SIZE_TOKENS: int
-    CHUNK_OVERLAP_TOKENS: int
-    MIN_CHUNK_SIZE_TOKENS: int
+    CHUNK_SIZE_TOKENS: int = 512
+    CHUNK_OVERLAP_TOKENS: int = 64       # retained; used only on the legacy fixed-size path
+    MIN_CHUNK_SIZE_TOKENS: int = 50
+
+    # ── Semantic chunking (LlamaIndex-style breakpoint detection) ─────────────
+    # Master toggle — False restores the old fixed-size sentence-overlap path.
+    # Defaults MUST be present so a missing .env key never kills worker boot.
+    CHUNK_USE_SEMANTIC: bool = True
+    # Cosine-distance percentile above which a sentence boundary becomes a chunk
+    # break.  95 = cut only the top 5 % most dissimilar consecutive sentences.
+    CHUNK_SEMANTIC_BREAKPOINT_PERCENTILE: int = 95
+    # Hard ceiling on chunk size (tokens).  Chunks that exceed this are
+    # force-split at the next-best interior breakpoint.
+    CHUNK_MAX_TOKENS: int = 1024
+    # How many chunks to send to Gemma per enrichment call.  Larger batches
+    # reduce API round-trips; smaller batches lower per-call latency variance.
+    CHUNK_ENRICH_BATCH_SIZE: int = 8
 
     # ── Docling parsing ───────────────────────────────────────
-    DOCLING_DO_OCR: bool
-    DOCLING_DO_TABLE_STRUCTURE: bool
-    DOCLING_IMAGES_SCALE: float
+    # OCR is the dominant parsing cost (~180s for a 5-page image/table-heavy
+    # PDF on CPU). Keep it on for scanned docs; set DOCLING_DO_OCR=false to
+    # parse text-layer PDFs in seconds. images_scale trades crop quality for
+    # render speed (2.0 = sharp but slow, 1.0 = fast).
+    DOCLING_DO_OCR: bool = True
+    DOCLING_DO_TABLE_STRUCTURE: bool = True
+    DOCLING_IMAGES_SCALE: float = 2.0
+
+    # ── Image pre-filter (before the VLM) ─────────────────────
+    # A cheap PIL/numpy pipeline decides SKIP / OCR_ONLY / VLM_PROCESSED so the
+    # expensive VLM (and OCR) is not run on junk (logos, icons, blanks,
+    # separators, duplicates). Fail-open: any error defaults to VLM_PROCESSED so
+    # an informative image is never dropped by a filter bug. Tunable thresholds:
+    PREFILTER_ENABLED: bool = True
+    PREFILTER_MIN_DIM: int = 24            # px; smaller on either side -> tiny -> skip
+    PREFILTER_MIN_AREA: int = 1600         # px^2 (40x40); below -> tiny -> skip
+    PREFILTER_BLANK_STD: float = 6.0       # grayscale std below -> blank -> skip
+    PREFILTER_SEPARATOR_ASPECT: float = 12.0   # max/min dim above + thin -> separator
+    PREFILTER_SEPARATOR_THIN_DIM: int = 40     # px; short side of a wide separator bar
+                                               # (> MIN_DIM so it isn't pre-empted by 'tiny')
+    PREFILTER_DUP_HAMMING: int = 5         # aHash hamming distance <= this -> duplicate
+    # Pre-OCR decorative-icon detection (Stage 1) — saves the OCR pass too, not just
+    # the VLM call. Deliberately MORE conservative than the post-OCR icon rule
+    # (smaller area) because here we cannot confirm "no text" via OCR. Real charts/
+    # tables are far larger, so a very small area is a high-confidence decorative
+    # signal on its own.
+    PREFILTER_VERY_SMALL_AREA: int = 6000      # px^2 (~77x77); below -> obvious icon (no OCR)
+    PREFILTER_LOWCOMPLEXITY_EDGE: float = 0.01 # near-flat graphic: almost no edges ...
+    PREFILTER_LOWCOMPLEXITY_COLORS: int = 6    # ... and very few colours -> skip pre-OCR
+    # Decorative icon/logo = SMALL + (almost) no text. Real charts/tables are far
+    # larger (tens of thousands to millions of px^2) and carry axis/cell text, so
+    # area+OCR separate them cleanly. Colour count is NOT used: real rasterised
+    # icons are antialiased/gradient-filled and can have MANY colours.
+    PREFILTER_ICON_MAX_AREA: int = 10000   # px^2 (~100x100); above this -> not a decorative icon
+    PREFILTER_ICON_MAX_OCR_CHARS: int = 6  # decorative icon carries ~no text
+    PREFILTER_LOWINFO_MAX_OCR_CHARS: int = 8   # low-info skip: almost no text ...
+    PREFILTER_LOWINFO_MAX_EDGE: float = 0.02   # ... and almost no structure ...
+    PREFILTER_LOWINFO_MAX_COLORS: int = 16     # ... and few colors
+    PREFILTER_TEXT_MIN_OCR_CHARS: int = 12     # OCR_ONLY: real text, no visual structure
 
     # ── Multi-format ingestion (Feature 1.2) ──────────────────
     ALLOWED_UPLOAD_EXTS: list[str] = [".pdf", ".docx", ".pptx", ".xlsx", ".html", ".htm", ".md"]

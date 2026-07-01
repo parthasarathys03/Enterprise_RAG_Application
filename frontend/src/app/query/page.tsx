@@ -27,6 +27,8 @@ import {
   Check,
   RotateCcw,
   Pencil,
+  Sparkles,
+  Cpu,
 } from "lucide-react";
 import { apiClient } from "@/lib/api-client";
 import type {
@@ -38,6 +40,13 @@ import type {
 import { cn } from "@/lib/utils";
 
 // ── Local types ────────────────────────────────────────────────────────────────
+
+interface SynthesisInfo {
+  model: string;
+  maxTokens: number;
+  chunksUsed: number;
+  storesSearched: string[];
+}
 
 interface UserMessage {
   role: "user";
@@ -54,23 +63,19 @@ interface AssistantMessage {
   totalRetrieved: number;
   notes: string | null;
   isError?: boolean;
-  agenticStats?: {
-    raven?: { reframed?: string; sub_queries?: string[]; used_fallback?: boolean };
-    loops?: number;
-    hybrid?: boolean;
-  } | null;
+  synthesisInfo?: SynthesisInfo;
 }
 
 type ChatMessage = UserMessage | AssistantMessage;
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 
-const STORE_META: Record<string, { label: string; color: string; icon: typeof BookOpen }> = {
-  vector:   { label: "Semantic", color: "bg-blue-500/10 text-blue-400 border-blue-500/20",     icon: Zap },
-  clause:   { label: "Legal",    color: "bg-purple-500/10 text-purple-400 border-purple-500/20", icon: Shield },
-  research: { label: "Research", color: "bg-amber-500/10 text-amber-400 border-amber-500/20",   icon: BookOpen },
-  table:    { label: "Table",    color: "bg-emerald-500/10 text-emerald-400 border-emerald-500/20", icon: FileText },
-  image:    { label: "Image",    color: "bg-pink-500/10 text-pink-400 border-pink-500/20",      icon: FileText },
+const STORE_META: Record<string, { label: string; color: string; icon: typeof BookOpen; title: string }> = {
+  vector:   { label: "Document", title: "Semantic vector search on document text",     color: "bg-blue-500/10 text-blue-400 border-blue-500/20",      icon: Zap },
+  clause:   { label: "Legal",    title: "Legal clause store",                           color: "bg-purple-500/10 text-purple-400 border-purple-500/20", icon: Shield },
+  research: { label: "Research", title: "Research & academic content store",            color: "bg-amber-500/10 text-amber-400 border-amber-500/20",   icon: BookOpen },
+  table:    { label: "Table",    title: "Structured table data store",                  color: "bg-emerald-500/10 text-emerald-400 border-emerald-500/20", icon: FileText },
+  image:    { label: "Image",    title: "Image & figure store",                         color: "bg-pink-500/10 text-pink-400 border-pink-500/20",      icon: FileText },
 };
 
 const SUGGESTED = [
@@ -134,34 +139,99 @@ function formatSessionDate(iso: string) {
 // citation numbers — just what the user reads, paste-ready.
 function markdownToPlainText(md: string): string {
   let t = md;
-  // citation markers: [2], [12], runs like [1][2] — in a RAG answer [n] is
-  // always a source ref, so strip every one (with any leading space).
-  t = t.replace(/[ \t]*\[\d+\]/g, "");
-  // fenced code blocks → keep inner text
-  t = t.replace(/```[a-zA-Z0-9]*\n?([\s\S]*?)```/g, "$1");
-  // images ![alt](url) → alt ; links [text](url) → text
-  t = t.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
-  t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
-  // headings: drop leading #'s
-  t = t.replace(/^#{1,6}\s+/gm, "");
-  // blockquote markers
-  t = t.replace(/^\s*>\s?/gm, "");
-  // bold/italic/strikethrough markers
-  t = t.replace(/(\*\*|__)(.*?)\1/g, "$2");
-  t = t.replace(/(\*|_)(.*?)\1/g, "$2");
-  t = t.replace(/~~(.*?)~~/g, "$1");
-  // inline code backticks
-  t = t.replace(/`([^`]*)`/g, "$1");
-  // unordered list markers → bullet
-  t = t.replace(/^\s*[-*+]\s+/gm, "• ");
-  // table separator rows (|---|---|)
-  t = t.replace(/^\s*\|?[\s:|-]+\|?\s*$/gm, "");
-  // table cell pipes → spaced
-  t = t.replace(/^\s*\|(.+)\|\s*$/gm, (_m, row) =>
+  t = t.replace(/[ \t]*\[\d+\]/g, "");                                        // citation refs
+  t = t.replace(/```[a-zA-Z0-9]*\r?\n?([\s\S]*?)```/g, "$1");                // fenced code → body
+  t = t.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");                             // images → alt
+  t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");                             // links → text
+  t = t.replace(/^#{1,6}\s+/gm, "");                                          // headings
+  t = t.replace(/^\s*>\s?/gm, "");                                            // blockquotes
+  t = t.replace(/\*\*\*([\s\S]+?)\*\*\*/g, "$1");                            // bold+italic
+  t = t.replace(/___?([\s\S]+?)___?/g, "$1");
+  t = t.replace(/\*\*([\s\S]+?)\*\*/g, "$1");                                // bold
+  t = t.replace(/__([\s\S]+?)__/g, "$1");
+  t = t.replace(/\*([\s\S]+?)\*/g, "$1");                                     // italic
+  t = t.replace(/_([\s\S]+?)_/g, "$1");
+  t = t.replace(/~~([\s\S]+?)~~/g, "$1");                                     // strikethrough
+  t = t.replace(/`([^`]+)`/g, "$1");                                          // inline code
+  t = t.replace(/^\s*[-*+]\s+/gm, "• ");                                      // unordered list
+  t = t.replace(/^\s*\d+\.\s+/gm, (m, off, str) => {                         // ordered list → n.
+    const num = str.slice(0, off).match(/^\s*\d+\.\s+/gm)?.length ?? 0;
+    return `${num + 1}. `;
+  });
+  t = t.replace(/^[-*_]{3,}\s*$/gm, "─────");                                // HR
+  t = t.replace(/^\s*\|[\s:|-]+\|?\s*$/gm, "");                              // table separator
+  t = t.replace(/^\s*\|(.+)\|\s*$/gm, (_m, row) =>                           // table rows
     row.split("|").map((c: string) => c.trim()).filter(Boolean).join("  "));
-  // collapse 3+ blank lines
   t = t.replace(/\n{3,}/g, "\n\n");
   return t.trim();
+}
+
+function markdownToHtml(md: string): string {
+  // Escape existing HTML entities first so we don't double-encode.
+  let h = md
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+
+  h = h.replace(/[ \t]*\[\d+\]/g, "");                                        // strip citation refs
+
+  // Code blocks must be handled before inline code / bold to avoid false matches.
+  h = h.replace(/```[a-zA-Z0-9]*\r?\n?([\s\S]*?)```/g,
+    (_m, body) => `<pre><code>${body.trim()}</code></pre>`);
+  h = h.replace(/`([^`]+)`/g, "<code>$1</code>");                             // inline code
+
+  // Images → alt; Links → anchor.
+  h = h.replace(/!\[([^\]]*)\]\(([^)]*)\)/g, "$1");
+  h = h.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+
+  // Headings (longest first to avoid ### matching #).
+  h = h.replace(/^###### (.+)$/gm, "<h6>$1</h6>");
+  h = h.replace(/^##### (.+)$/gm,  "<h5>$1</h5>");
+  h = h.replace(/^#### (.+)$/gm,   "<h4>$1</h4>");
+  h = h.replace(/^### (.+)$/gm,    "<h3>$1</h3>");
+  h = h.replace(/^## (.+)$/gm,     "<h2>$1</h2>");
+  h = h.replace(/^# (.+)$/gm,      "<h1>$1</h1>");
+
+  // Blockquotes.
+  h = h.replace(/^&gt;\s?(.+)$/gm, "<blockquote>$1</blockquote>");
+
+  // Bold+italic before bold/italic alone.
+  h = h.replace(/\*\*\*([\s\S]+?)\*\*\*/g, "<strong><em>$1</em></strong>");
+  h = h.replace(/___([\s\S]+?)___/g,        "<strong><em>$1</em></strong>");
+  h = h.replace(/\*\*([\s\S]+?)\*\*/g,      "<strong>$1</strong>");
+  h = h.replace(/__([\s\S]+?)__/g,          "<strong>$1</strong>");
+  h = h.replace(/\*([\s\S]+?)\*/g,          "<em>$1</em>");
+  h = h.replace(/_([\s\S]+?)_/g,            "<em>$1</em>");
+  h = h.replace(/~~([\s\S]+?)~~/g,          "<s>$1</s>");
+
+  // Horizontal rules.
+  h = h.replace(/^[-*_]{3,}\s*$/gm, "<hr>");
+
+  // Lists — convert markers then wrap consecutive <li> in <ul>/<ol>.
+  h = h.replace(/^[ \t]*[-*+] (.+)$/gm,    "<li>$1</li>");
+  h = h.replace(/^[ \t]*(\d+)\. (.+)$/gm,  "<li>$2</li>");
+  h = h.replace(/(<li>[\s\S]+?<\/li>)(\n|$)/g, "$1\n");
+  h = h.replace(/((?:<li>.*\n?)+)/g, (m) => `<ul>${m}</ul>`);
+
+  // Tables — remove separator rows, convert data rows.
+  h = h.replace(/^\|?[\s:|-]+\|?\s*\n/gm, "");
+  h = h.replace(/^\|(.+)\|\s*$/gm, (_m, row) => {
+    const cells = row.split("|").map((c: string) => c.trim()).filter(Boolean);
+    return "<tr>" + cells.map((c: string) => `<td style="padding:2px 8px">${c}</td>`).join("") + "</tr>";
+  });
+  h = h.replace(/((?:<tr>.*\n?)+)/g, (m) =>
+    `<table border="1" cellspacing="0" cellpadding="0" style="border-collapse:collapse">${m}</table>`);
+
+  // Paragraphs — split on blank lines; skip block-level elements.
+  const blocks = h.split(/\n{2,}/);
+  h = blocks.map((block) => {
+    const b = block.trim();
+    if (!b) return "";
+    if (/^<(h[1-6]|ul|ol|pre|table|blockquote|hr)[\s>]/.test(b)) return b;
+    return `<p>${b.replace(/\n/g, "<br>")}</p>`;
+  }).filter(Boolean).join("\n");
+
+  return h;
 }
 
 // ── Markdown: answer ───────────────────────────────────────────────────────────
@@ -584,57 +654,49 @@ function RecentChatsSidebar({
   );
 }
 
+// Model names are fetched from /health at runtime so this panel always
+// reflects the actual backend config instead of hardcoded stale strings.
+function buildPipelineStages(embeddingModel: string, rerankerName: string) {
+  return [
+    {
+      id: "embed",
+      label: "Embedding query",
+      model: embeddingModel || "BGE-large-en-v1.5",
+      detail: "Converting question to 1024-dim BGE vector",
+      estimatedMs: 300,
+    },
+    {
+      id: "retrieve",
+      label: "Searching documents",
+      model: "pgvector · HNSW",
+      detail: "Parallel HNSW vector search across knowledge stores",
+      estimatedMs: 1200,
+    },
+    {
+      id: "rerank",
+      label: "Re-ranking results",
+      model: rerankerName || "MiniLM-L-6-v2",
+      detail: `Cross-encoder scoring · ${rerankerName || "MiniLM-L-6-v2"}`,
+      estimatedMs: 400,
+    },
+    {
+      id: "synthesize",
+      label: "Gemma 4 synthesizing",
+      model: "",
+      detail: "Building answer from retrieved context",
+      estimatedMs: Infinity,
+    },
+  ];
+}
+
 // ── Query pipeline timeline ───────────────────────────────────────────────────
 
-const PIPELINE_STAGES: { id: string; label: string; detail: string; estimatedMs: number }[] = [
-  {
-    id: "embed",
-    label: "Embedding query",
-    detail: "Converting question to 1024-dim BGE vector",
-    estimatedMs: 300,
-  },
-  // Agentic stages (raven, hybrid, spyder) — inserted by SSE stage events when
-  // AGENTIC_RAG_ENABLED=True. They appear here as fallback time-estimate entries
-  // so the animation degrades gracefully when the backend flag is off.
-  {
-    id: "raven",
-    label: "Reframing query",
-    detail: "RAVEN expanding and decomposing the query",
-    estimatedMs: 800,
-  },
-  {
-    id: "hybrid",
-    label: "Hybrid keyword + semantic search",
-    detail: "Fusing HNSW vector search with full-text GIN keyword search",
-    estimatedMs: 1500,
-  },
-  {
-    id: "retrieve",
-    label: "Searching documents",
-    detail: "Parallel HNSW vector search across knowledge stores",
-    estimatedMs: 1200,
-  },
-  {
-    id: "rerank",
-    label: "Re-ranking results",
-    detail: "Cross-encoder scoring · MiniLM-L-6-v2",
-    estimatedMs: 400,
-  },
-  {
-    id: "spyder",
-    label: "Refining results",
-    detail: "SPYDER judging retrieval sufficiency",
-    estimatedMs: 600,
-  },
-  {
-    id: "synthesize",
-    label: "Gemma 4 synthesizing",
-    detail: "Building answer from retrieved context",
-    estimatedMs: Infinity,
-  },
-];
-
-function QueryTimeline({ activeStageId }: { activeStageId?: string | null }) {
+function QueryTimeline({ synthesisInfo, embeddingModel, rerankerName }: {
+  synthesisInfo: SynthesisInfo | null;
+  embeddingModel: string;
+  rerankerName: string;
+}) {
+  const PIPELINE_STAGES = buildPipelineStages(embeddingModel, rerankerName);
   const [activeIdx, setActiveIdx] = useState(0);
   const [elapsedMs, setElapsedMs] = useState(0);
   const startRef = useRef(Date.now());
@@ -661,7 +723,8 @@ function QueryTimeline({ activeStageId }: { activeStageId?: string | null }) {
       }
     }, 80);
     return () => clearInterval(id);
-  }, [activeStageId]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const preSynthMs = PIPELINE_STAGES.slice(0, -1).reduce((s, st) => s + st.estimatedMs, 0);
   const synthElapsed = resolvedActiveIdx === PIPELINE_STAGES.length - 1
@@ -726,11 +789,96 @@ function QueryTimeline({ activeStageId }: { activeStageId?: string | null }) {
                   )}
                 </div>
                 {isActive && (
-                  <p className="text-[10px] text-gray-400 dark:text-gray-500 mt-0.5 leading-relaxed">
-                    {stage.detail}
-                  </p>
+                  <>
+                    <p className="text-[10px] text-gray-400 dark:text-gray-500 mt-0.5 leading-relaxed">
+                      {stage.detail}
+                    </p>
+                    {stage.id === "synthesize" && synthesisInfo && (
+                      <div className="flex flex-wrap gap-1 mt-1.5">
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-500/10 border border-blue-500/20 text-[9px] font-mono text-blue-400">
+                          <Cpu className="h-2 w-2" />
+                          {synthesisInfo.model}
+                        </span>
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-gray-500/10 border border-gray-500/20 text-[9px] font-mono text-gray-400">
+                          {synthesisInfo.chunksUsed} ctx chunks
+                        </span>
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-gray-500/10 border border-gray-500/20 text-[9px] font-mono text-gray-400">
+                          {synthesisInfo.maxTokens} tok budget
+                        </span>
+                        {synthesisInfo.storesSearched.length > 0 && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-gray-500/10 border border-gray-500/20 text-[9px] font-mono text-gray-400">
+                            {synthesisInfo.storesSearched.length} store{synthesisInfo.storesSearched.length !== 1 ? "s" : ""}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// ── Static pipeline (shown in every completed answer) ─────────────────────────
+
+const STAGE_STYLE: Record<string, { bg: string; border: string; numBg: string; label: string; dot: string; short: string }> = {
+  embed:     { bg: "bg-blue-500/10",   border: "border-blue-500/30",   numBg: "bg-blue-500/20",   label: "text-blue-400",   dot: "bg-blue-500",   short: "Embedding"  },
+  retrieve:  { bg: "bg-cyan-500/10",   border: "border-cyan-500/30",   numBg: "bg-cyan-500/20",   label: "text-cyan-400",   dot: "bg-cyan-500",   short: "Retrieval"  },
+  rerank:    { bg: "bg-amber-500/10",  border: "border-amber-500/30",  numBg: "bg-amber-500/20",  label: "text-amber-400",  dot: "bg-amber-500",  short: "Re-ranking" },
+  synthesize:{ bg: "bg-violet-500/10", border: "border-violet-500/30", numBg: "bg-violet-500/20", label: "text-violet-400", dot: "bg-violet-500", short: "Synthesis"  },
+};
+
+function StaticPipeline({ synthesisInfo, embeddingModel, rerankerName }: {
+  synthesisInfo?: SynthesisInfo | null;
+  embeddingModel: string;
+  rerankerName: string;
+}) {
+  const PIPELINE_STAGES = buildPipelineStages(embeddingModel, rerankerName);
+  return (
+    <div className="py-3 border-b border-gray-200/70 dark:border-gray-700/30">
+      <p className="text-[11px] font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-3">
+        Processing pipeline
+      </p>
+      <div className="flex items-stretch overflow-x-auto pb-1 gap-0">
+        {PIPELINE_STAGES.map((stage, idx) => {
+          const s = STAGE_STYLE[stage.id];
+          const model = stage.id === "synthesize"
+            ? (synthesisInfo?.model || stage.model)
+            : stage.model;
+          return (
+            <div key={stage.id} className="flex items-center flex-shrink-0">
+              {/* Stage card */}
+              <div className={cn("flex flex-col gap-2 px-4 py-3 rounded-xl border-2 w-[155px]", s.bg, s.border)}>
+                {/* Number badge */}
+                <span className={cn(
+                  "inline-flex items-center justify-center w-6 h-6 rounded-full text-[10px] font-bold self-start",
+                  s.numBg, s.label
+                )}>
+                  {idx + 1}
+                </span>
+                {/* Stage label */}
+                <span className={cn("text-[13px] font-bold leading-tight", s.label)}>{s.short}</span>
+                {/* Model name */}
+                {model && (
+                  <div className={cn("flex items-center gap-1.5 px-2 py-1 rounded-md", s.numBg)}>
+                    <div className={cn("w-1.5 h-1.5 rounded-full flex-shrink-0", s.dot)} />
+                    <span className={cn("text-[10px] font-mono font-medium truncate", s.label)}>
+                      {model}
+                    </span>
+                  </div>
+                )}
+              </div>
+              {/* Arrow connector */}
+              {idx < PIPELINE_STAGES.length - 1 && (
+                <div className="flex items-center flex-shrink-0 px-1.5 self-center">
+                  <div className="w-4 h-0.5 bg-gray-300 dark:bg-gray-600 rounded-full" />
+                  <ChevronRight className="h-4 w-4 text-gray-400 dark:text-gray-500 -ml-1" />
+                </div>
+              )}
             </div>
           );
         })}
@@ -752,6 +900,8 @@ interface DocumentChatProps {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   isSwitchingSession: boolean;
+  embeddingModel: string;
+  rerankerName: string;
 }
 
 function DocumentChat({
@@ -765,6 +915,8 @@ function DocumentChat({
   sidebarOpen,
   onToggleSidebar,
   isSwitchingSession,
+  embeddingModel,
+  rerankerName,
 }: DocumentChatProps) {
   const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
   const [input, setInput] = useState("");
@@ -774,9 +926,7 @@ function DocumentChat({
   const [editText, setEditText] = useState("");
   const [isPending, setIsPending] = useState(false);
   const [streamingText, setStreamingText] = useState<string | null>(null);
-  // Tracks the latest SSE stage event stage id for QueryTimeline.
-  // Null when no agentic stage events have arrived (old backend / flag off).
-  const [activeStageId, setActiveStageId] = useState<string | null>(null);
+  const [synthesisInfo, setSynthesisInfo] = useState<SynthesisInfo | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   // Abort any in-flight stream on unmount
@@ -797,6 +947,7 @@ function DocumentChat({
     setSaveError(null);
     setEditingIdx(null);
     setEditText("");
+    setSynthesisInfo(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetSignal]);
 
@@ -808,11 +959,23 @@ function DocumentChat({
     sessionIdRef.current = sessionId;
   }, [sessionId]);
 
-  const copyToClipboard = (text: string, idx: number) => {
-    navigator.clipboard.writeText(markdownToPlainText(text)).then(() => {
-      setCopiedIdx(idx);
-      setTimeout(() => setCopiedIdx(null), 2000);
-    });
+  const copyToClipboard = async (text: string, idx: number) => {
+    const plain = markdownToPlainText(text);
+    try {
+      // Write both HTML (preserves bold/structure in rich editors) and plain text
+      // (no markdown symbols for terminals / plain-text targets).
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          "text/html":  new Blob([markdownToHtml(text)], { type: "text/html" }),
+          "text/plain": new Blob([plain],               { type: "text/plain" }),
+        }),
+      ]);
+    } catch {
+      // ClipboardItem not supported (Firefox < 127, some mobile) — fall back.
+      await navigator.clipboard.writeText(plain);
+    }
+    setCopiedIdx(idx);
+    setTimeout(() => setCopiedIdx(null), 2000);
   };
 
   const startEdit = (idx: number, content: string) => {
@@ -871,25 +1034,26 @@ function DocumentChat({
   const executeQuery = async (q: string, sid: string | null, isNewSession: boolean) => {
     setIsPending(true);
     setStreamingText("");
-    setActiveStageId(null);
+    setSynthesisInfo(null);
     abortRef.current = new AbortController();
 
     let fullText = "";
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let doneData: any = null;
-
-    const body = JSON.stringify({
-      query: q,
-      document_types: selectedTypes.length > 0 ? selectedTypes : undefined,
-      top_k: 3,
-      use_reranker: true,
-    });
+    // Track synthesis metadata locally — state updates don't reflect inside this
+    // async closure, so we need a plain variable to carry it into AssistantMessage.
+    let localSynthesisInfo: SynthesisInfo | null = null;
 
     try {
       const resp = await fetch("/api/v1/query/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body,
+        body: JSON.stringify({
+          query: q,
+          document_types: selectedTypes.length > 0 ? selectedTypes : undefined,
+          top_k: 3,
+          use_reranker: true,
+        }),
         signal: abortRef.current.signal,
       });
 
@@ -920,36 +1084,35 @@ function DocumentChat({
         const decoder = new TextDecoder();
         let buffer = "";
 
-        // eslint-disable-next-line no-constant-condition
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
-          for (const line of lines) {
-            if (!line.startsWith("data: ")) continue;
-            const data = line.slice(6).trim();
-            if (data === "[DONE]") break;
-            if (!data) continue;
-            try {
-              const event = JSON.parse(data);
-              if (event.type === "token") {
-                fullText += event.text;
-                setStreamingText(fullText);
-              } else if (event.type === "done") {
-                doneData = event;
-              } else if (event.type === "stage" && typeof event.stage === "string") {
-                // Agentic SSE stage event — advance the QueryTimeline indicator.
-                // stage may be "raven", "hybrid", "spyder" (with loop n) or any
-                // future stage. Falls back to time-estimate animation if absent.
-                const stageLabel = event.stage === "spyder" && event.loop > 1
-                  ? `spyder`  // same id; label shown is the static one
-                  : event.stage;
-                setActiveStageId(stageLabel);
-              }
-            } catch { /* ignore malformed SSE lines */ }
-          }
+      // eslint-disable-next-line no-constant-condition
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const data = line.slice(6).trim();
+          if (data === "[DONE]") break;
+          if (!data) continue;
+          try {
+            const event = JSON.parse(data);
+            if (event.type === "token") {
+              fullText += event.text;
+              setStreamingText(fullText);
+            } else if (event.type === "synthesis_start") {
+              localSynthesisInfo = {
+                model: event.model ?? "Gemma 4",
+                maxTokens: event.max_tokens ?? 0,
+                chunksUsed: event.chunks_used ?? 0,
+                storesSearched: event.stores_searched ?? [],
+              };
+              setSynthesisInfo(localSynthesisInfo);
+            } else if (event.type === "done") {
+              doneData = event;
+            }
+          } catch { /* ignore malformed SSE lines */ }
         }
       }
 
@@ -962,8 +1125,7 @@ function DocumentChat({
         storesSearched: doneData?.retrieval_stats?.stores_searched ?? [],
         totalRetrieved: doneData?.retrieval_stats?.total_retrieved ?? 0,
         notes: doneData?.notes ?? null,
-        // Optional agentic stats — present only when AGENTIC_RAG_ENABLED=True.
-        agenticStats: doneData?.agentic_stats ?? null,
+        synthesisInfo: localSynthesisInfo ?? undefined,
       };
 
       if (sid === sessionIdRef.current) {
@@ -1235,7 +1397,31 @@ function DocumentChat({
 
                   {/* Stats bar */}
                   {!msg.isError && (
-                    <div className="px-5 py-2.5 bg-gray-100/80 dark:bg-gray-900/40 border-t border-gray-200 dark:border-gray-700/30">
+                    <div className="px-5 py-2.5 bg-gray-100/80 dark:bg-gray-900/40 border-t border-gray-200 dark:border-gray-700/30 space-y-2">
+                      {/* Model attribution */}
+                      {msg.synthesisInfo && (
+                        <div className="flex items-center flex-wrap gap-x-2 gap-y-1 pb-2 border-b border-gray-200/70 dark:border-gray-700/30">
+
+                          <div className="flex items-center gap-1">
+                            <Sparkles className="h-2.5 w-2.5 text-blue-400" />
+                            <span className="text-[10px] font-mono font-semibold text-blue-400">{msg.synthesisInfo.model}</span>
+                          </div>
+                          <span className="text-[10px] text-gray-300 dark:text-gray-600 select-none">·</span>
+                          <span className="text-[10px] text-gray-400 dark:text-gray-500">{msg.synthesisInfo.chunksUsed} chunks synthesized</span>
+                          <span className="text-[10px] text-gray-300 dark:text-gray-600 select-none">·</span>
+                          <span className="text-[10px] text-gray-400 dark:text-gray-500">{msg.synthesisInfo.maxTokens} tok budget</span>
+                          {msg.synthesisInfo.storesSearched.length > 0 && (
+                            <>
+                              <span className="text-[10px] text-gray-300 dark:text-gray-600 select-none">·</span>
+                              <span className="text-[10px] text-gray-400 dark:text-gray-500">
+                                {msg.synthesisInfo.storesSearched.join(", ")}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      )}
+                      {/* Pipeline stages — always shown as completed */}
+                      <StaticPipeline synthesisInfo={msg.synthesisInfo} embeddingModel={embeddingModel} rerankerName={rerankerName} />
                       <div className="flex items-center justify-between gap-3">
                         <div className="flex items-center gap-3">
                           {(() => {
@@ -1261,15 +1447,16 @@ function DocumentChat({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1">
+                        <div className="flex items-center gap-1" title="Knowledge stores searched for this query">
                           {msg.storesSearched.map((s) => {
                             const meta = STORE_META[s] ?? STORE_META.vector;
                             const Icon = meta.icon;
                             return (
                               <span
                                 key={s}
+                                title={meta.title}
                                 className={cn(
-                                  "inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border",
+                                  "inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border cursor-default",
                                   meta.color
                                 )}
                               >
@@ -1399,11 +1586,31 @@ function DocumentChat({
               <div className="bg-gray-50 dark:bg-gray-800/40 border border-gray-200 dark:border-gray-700/40 rounded-2xl rounded-tl-md overflow-hidden backdrop-blur-sm px-5 py-4">
                 {streamingText.length > 0 ? (
                   <>
+                    {synthesisInfo && (
+                      <div className="flex items-center flex-wrap gap-x-2 gap-y-1 mb-3 pb-2.5 border-b border-gray-200 dark:border-gray-700/40">
+                        <div className="flex items-center gap-1.5">
+                          <Sparkles className="h-3 w-3 text-blue-400 flex-shrink-0" />
+                          <span className="text-[10px] font-mono font-semibold text-blue-400">{synthesisInfo.model}</span>
+                        </div>
+                        <span className="text-[10px] text-gray-300 dark:text-gray-600 select-none">·</span>
+                        <span className="text-[10px] text-gray-400 dark:text-gray-500">{synthesisInfo.chunksUsed} chunks in context</span>
+                        <span className="text-[10px] text-gray-300 dark:text-gray-600 select-none">·</span>
+                        <span className="text-[10px] text-gray-400 dark:text-gray-500">{synthesisInfo.maxTokens} token budget</span>
+                        {synthesisInfo.storesSearched.length > 0 && (
+                          <>
+                            <span className="text-[10px] text-gray-300 dark:text-gray-600 select-none">·</span>
+                            <span className="text-[10px] text-gray-400 dark:text-gray-500">
+                              {synthesisInfo.storesSearched.join(", ")}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    )}
                     <RenderedAnswer content={streamingText} />
                     <span className="inline-block w-1.5 h-4 bg-blue-400 animate-pulse ml-0.5 rounded-sm align-middle" />
                   </>
                 ) : (
-                  <QueryTimeline activeStageId={activeStageId} />
+                  <QueryTimeline synthesisInfo={synthesisInfo} embeddingModel={embeddingModel} rerankerName={rerankerName} />
                 )}
               </div>
             </div>
@@ -1462,6 +1669,21 @@ export default function QueryPage() {
   const [selectedTypes] = useState<DocumentType[]>([]);
   const [switchingSession, setSwitchingSession] = useState(false);
   const [newChatKey, setNewChatKey] = useState(0);
+  // Live model names fetched from the backend /health endpoint so the pipeline
+  // display always shows what is actually configured, not a hardcoded string.
+  const [embeddingModel, setEmbeddingModel] = useState("bge-large-en-v1.5");
+  const [rerankerName, setRerankerName] = useState("ms-marco-MiniLM-L-6-v2");
+
+  useEffect(() => {
+    const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+    fetch(`${API}/api/v1/health`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.embedding_model) setEmbeddingModel(d.embedding_model);
+        if (d.reranker_name) setRerankerName(d.reranker_name);
+      })
+      .catch(() => { /* keep defaults on error */ });
+  }, []);
 
   const loadSessions = useCallback(async () => {
     setSessionsLoading(true);
@@ -1579,6 +1801,8 @@ export default function QueryPage() {
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((o) => !o)}
           isSwitchingSession={switchingSession}
+          embeddingModel={embeddingModel}
+          rerankerName={rerankerName}
         />
       </div>
     </div>

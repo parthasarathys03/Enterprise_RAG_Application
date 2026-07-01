@@ -158,25 +158,42 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                     len(parsed_doc.text_blocks), len(parsed_doc.tables))
 
         # ── Stage 1b: IMAGES (extract → OCR + VLM extraction → upload → embed → store) ──
+        # Stored INCREMENTALLY — one image at a time — so the UI's Image Analysis
+        # panel renders each figure the moment it's done instead of waiting the
+        # full ~Ns for the whole batch. progress climbs 0→100 across the N images.
         if parsed_doc.images:
             job_repo.update_job(job_id, "images", progress=0)
             t0 = time.monotonic()
             try:
                 from app.config import settings as _settings
-                from app.services.embedding_service import embed_passages as _embed
-                from app.services.storage_service import store_images
+                from app.services.storage_service import clear_document_images, append_images
+                from app.services.image_prefilter import ImagePrefilter
 
                 bucket = _settings.SUPABASE_STORAGE_BUCKET
-                records, embed_texts = _build_image_records(parsed_doc, document_id, bucket)
-                if records:
-                    img_embs = _embed(embed_texts)
-                    store_images(document_id, records, img_embs)
+                n_images = len(parsed_doc.images)
+                clear_document_images(document_id)   # once — appends below survive
+                prefilter = ImagePrefilter()         # one per doc (duplicate detection state)
+                stored = 0
+                for i, img in enumerate(parsed_doc.images):
+                    res = _build_one_image_record(img, document_id, bucket, prefilter)
+                    if res is not None:
+                        rec, _embed_text = res
+                        # image_store is a pure repository — no embedding here.
+                        # The destination-store embedding is generated later in
+                        # store_image_derived_chunks from the destination content.
+                        append_images(document_id, [rec])       # no clear — append
+                        stored += 1
+                    # bump progress after every image so the UI count climbs live
+                    job_repo.update_job(
+                        job_id, "images", progress=round((i + 1) / n_images * 100),
+                    )
+                if stored:
+                    logger.info("[%s] Stored %d/%d images (incremental)", document_id, stored, n_images)
                 else:
                     logger.warning(
                         "[%s] %d image(s) detected but 0 records built — all uploads/captions failed",
                         document_id, len(parsed_doc.images),
                     )
-                logger.info("[%s] Stored %d images", document_id, len(records))
             except Exception as img_exc:
                 logger.error("[%s] Image stage failed (non-fatal):\n%s",
                              document_id, traceback.format_exc())
@@ -589,81 +606,116 @@ def _build_graph_inputs(parsed_doc, document_id: str, filename: str, doc_type: s
     return doc_meta, entities
 
 
-def _build_image_records(parsed_doc, document_id: str, bucket: str) -> tuple[list, list]:
-    """OCR + VLM extraction + upload each extracted image. Returns (records, embed_texts).
+def _build_one_image_record(img, document_id: str, bucket: str, prefilter=None):
+    """Pre-filter + (conditional) OCR/VLM + upload for a SINGLE extracted image.
 
-    For each image:
-    1. Raw OCR via ocr_service.ocr_image()
-    2. VLM analysis via image_analysis_service.analyze_image(png_bytes, raw_ocr)
-    3. Upload PNG to Supabase Storage (skip image on failure)
-    4. Build record dict with new column contract (no caption; structured_content + detected_store)
+    Returns (record, embed_text) or None when the image must be skipped
+    (e.g. its upload failed). Per-image failures are non-fatal.
 
-    Failures for an individual image are skipped (non-fatal).
+    Steps:
+    1. Pre-filter (image_prefilter): decides SKIP / OCR_ONLY / VLM_PROCESSED.
+       OCR runs INSIDE the prefilter, and only after the Stage-1 technical filter
+       passes, so junk images cost neither OCR nor VLM.
+    2. VLM analysis (image_analysis_service.analyze_image) ONLY when the decision
+       is VLM_PROCESSED. SKIPPED / OCR_ONLY images never invoke the VLM.
+    3. Upload PNG to Supabase Storage (skip image on failure) — every kept image
+       is uploaded so it remains viewable/auditable in image_store.
+    4. Build record dict incl. the tracking fields (processing_status, skip_reason,
+       filter_stage, image_type).
     """
     from app.services.ocr_service import ocr_image
     from app.services.image_analysis_service import analyze_image
+    from app.services.image_prefilter import ImagePrefilter, STATUS_VLM, STATUS_OCR_ONLY
 
-    records: list = []
-    embed_texts: list = []
-    for img in parsed_doc.images:
-        # Step 1: raw OCR
-        try:
-            raw_ocr = ocr_image(img.png_bytes)
-        except Exception as exc:
-            logger.warning("[%s] ocr_image failed (img %d): %s", document_id, img.image_index, exc)
-            raw_ocr = ""
+    if prefilter is None:
+        prefilter = ImagePrefilter()
 
-        # Step 2: VLM analysis
+    # Step 1: pre-filter (OCR runs inside, only if Stage 1 passes)
+    decision, raw_ocr = prefilter.evaluate(img.png_bytes, lambda: ocr_image(img.png_bytes))
+
+    # Step 2: VLM ONLY when the decision says so
+    if decision.run_vlm:
         try:
             analysis = analyze_image(img.png_bytes, raw_ocr)
         except Exception as exc:
             logger.warning("[%s] analyze_image failed (img %d): %s", document_id, img.image_index, exc)
             analysis = {
-                "structured_content": raw_ocr,
-                "vlm_ocr_text": "",
-                "detected_store": "image_store",
-                "confidence": 0.0,
-                "reason_for_store_selection": "analyze failed",
-                "content_type": "figure",
+                "structured_content": raw_ocr, "vlm_ocr_text": "",
+                "detected_store": "image_store", "confidence": 0.0,
+                "reason_for_store_selection": "analyze failed", "content_type": "figure",
             }
+    else:
+        # SKIPPED or OCR_ONLY — no VLM. Keep OCR text for OCR_ONLY; figures stay
+        # in image_store (detected_store='image_store' → not routed).
+        sc = raw_ocr if decision.processing_status == STATUS_OCR_ONLY else ""
+        analysis = {
+            "structured_content": sc, "vlm_ocr_text": "",
+            "detected_store": "image_store", "confidence": 0.0,
+            "reason_for_store_selection": decision.skip_reason or "pre-filtered (no VLM)",
+            "content_type": ("text" if decision.processing_status == STATUS_OCR_ONLY else "figure"),
+        }
 
-        # Step 3: upload PNG
-        path = f"images/{document_id}/{img.image_index}.png"
-        try:
-            upload_file(bucket, path, img.png_bytes, "image/png")
-        except Exception as exc:
-            logger.warning("[%s] image upload failed (img %d): %s", document_id, img.image_index, exc)
+    # Step 3: upload PNG (every kept image — even skipped — for audit/display)
+    path = f"images/{document_id}/{img.image_index}.png"
+    try:
+        upload_file(bucket, path, img.png_bytes, "image/png")
+    except Exception as exc:
+        logger.warning("[%s] image upload failed (img %d): %s", document_id, img.image_index, exc)
+        return None
+
+    # Step 4: build record
+    bbox = None
+    if img.bbox:
+        bbox = {"x1": img.bbox.x1, "y1": img.bbox.y1, "x2": img.bbox.x2, "y2": img.bbox.y2}
+
+    structured_content = analysis["structured_content"]
+    record = {
+        "image_index": img.image_index,
+        "page_number": img.page_number,
+        "bbox": bbox,
+        "storage_path": path,
+        "storage_bucket": bucket,
+        "mime_type": "image/png",
+        "width": img.width,
+        "height": img.height,
+        "ocr_text": raw_ocr,
+        "vlm_ocr_text": analysis.get("vlm_ocr_text", ""),
+        "structured_content": structured_content,
+        "content_type": analysis["content_type"],
+        "detected_store": analysis["detected_store"],
+        "image_metadata": {
+            "confidence": analysis["confidence"],
+            "reason_for_store_selection": analysis["reason_for_store_selection"],
+            "prefilter": decision.features,
+        },
+        # ── pre-filter tracking columns ──
+        "processing_status": decision.processing_status,
+        "skip_reason": decision.skip_reason,
+        "filter_stage": decision.filter_stage,
+        "image_type": decision.image_type,
+    }
+    embed_text = (
+        (structured_content or raw_ocr or f"image page {img.page_number}").strip()
+        or f"image page {img.page_number}"
+    )
+    return record, embed_text
+
+
+def _build_image_records(parsed_doc, document_id: str, bucket: str) -> tuple[list, list]:
+    """Batch variant: pre-filter + (conditional) OCR/VLM + upload every image.
+    Returns (records, embed_texts). Thin wrapper over _build_one_image_record
+    (kept for callers that store in one shot)."""
+    from app.services.image_prefilter import ImagePrefilter
+    prefilter = ImagePrefilter()   # one per doc (duplicate detection state)
+    records: list = []
+    embed_texts: list = []
+    for img in parsed_doc.images:
+        res = _build_one_image_record(img, document_id, bucket, prefilter)
+        if res is None:
             continue
-
-        # Step 4: build record
-        bbox = None
-        if img.bbox:
-            bbox = {"x1": img.bbox.x1, "y1": img.bbox.y1, "x2": img.bbox.x2, "y2": img.bbox.y2}
-
-        structured_content = analysis["structured_content"]
-        records.append({
-            "image_index": img.image_index,
-            "page_number": img.page_number,
-            "bbox": bbox,
-            "storage_path": path,
-            "storage_bucket": bucket,
-            "mime_type": "image/png",
-            "width": img.width,
-            "height": img.height,
-            "ocr_text": raw_ocr,
-            "vlm_ocr_text": analysis.get("vlm_ocr_text", ""),
-            "structured_content": structured_content,
-            "content_type": analysis["content_type"],
-            "detected_store": analysis["detected_store"],
-            "image_metadata": {
-                "confidence": analysis["confidence"],
-                "reason_for_store_selection": analysis["reason_for_store_selection"],
-            },
-        })
-        embed_texts.append(
-            (structured_content or raw_ocr or f"image page {img.page_number}").strip()
-            or f"image page {img.page_number}"
-        )
+        rec, txt = res
+        records.append(rec)
+        embed_texts.append(txt)
     return records, embed_texts
 
 

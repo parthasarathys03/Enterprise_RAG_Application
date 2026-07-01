@@ -1,15 +1,33 @@
 """
 Enterprise-grade semantic chunker for MANTHAN RAG.
 
-Improvements over naive word-count chunker:
-- Sentence-boundary aware splits (never mid-sentence)
-- Section-boundary hard breaks (headers never merged across)
-- Context prefix enrichment (section breadcrumb prepended to each chunk)
-- List block coalescing (consecutive list items = one logical unit)
-- image_analysis blocks preserved whole
-- Sentence-level overlap (last N complete sentences, not token window)
-- Rich chunk_metadata for downstream filtering
+Two chunking paths — controlled by ``CHUNK_USE_SEMANTIC`` in config:
+
+Semantic path (default, CHUNK_USE_SEMANTIC=True):
+  - Groups blocks into logical units (section boundaries, list coalescing,
+    image-block isolation) using the unchanged _build_logical_units() pipeline.
+  - Within each logical unit, sentences are embedded with BGE and split at
+    cosine-distance breakpoints exceeding the configured percentile (LlamaIndex
+    SemanticSplitterNodeParser algorithm).
+  - No overlap.  Variable chunk size.
+  - Chunks are batch-enriched via Gemma: section_title, keywords, semantic_type.
+  - Graceful fallback to heuristics on any Gemma parse/HTTP failure.
+
+Legacy fixed-size path (CHUNK_USE_SEMANTIC=False):
+  - Sentence-boundary aware splits at a fixed token target (CHUNK_SIZE_TOKENS).
+  - Sentence-level overlap (CHUNK_OVERLAP_TOKENS).
+  - Retained verbatim so a single env-var flip reverts the behaviour without
+    a code redeploy.
+
+Other improvements preserved on both paths:
+  - Section-boundary hard breaks (headers never merged across).
+  - Context prefix enrichment (section breadcrumb prepended to each chunk).
+  - List block coalescing.
+  - image_analysis blocks preserved whole.
+  - Rich chunk_metadata for downstream filtering.
 """
+from __future__ import annotations
+
 import logging
 import re
 from typing import Optional
@@ -122,49 +140,156 @@ def extract_legal_clauses(parsed_doc: ParsedDocument) -> list[LegalClause]:
 
 def _chunk_semantic(parsed_doc: ParsedDocument) -> list[Chunk]:
     """
-    Enterprise semantic chunker.
-    - Groups blocks into logical units (respecting section boundaries and list coalescing)
-    - Splits oversized units at sentence boundaries
-    - Applies sentence-level overlap between adjacent chunks
-    - Enriches each chunk with section breadcrumb context prefix
-    - Fallback: if chunking yields nothing but raw_text exists, emit the whole
-      document as one chunk (handles short files below MIN_CHUNK_SIZE_TOKENS).
+    Dispatcher for the two chunking paths.
+
+    When ``settings.CHUNK_USE_SEMANTIC`` is True (default), uses the
+    embedding-breakpoint algorithm implemented in ``semantic_chunker.py``
+    (LlamaIndex SemanticSplitterNodeParser).  Chunk boundaries are placed where
+    consecutive sentence embeddings are most dissimilar; Gemma enriches every
+    chunk with section_title, keywords, and semantic_type.
+
+    When False, falls back to the original fixed-size sentence-boundary splitter
+    with sentence-level overlap — identical to the pre-semantic-chunking code.
+    """
+    logical_units = _build_logical_units(parsed_doc.text_blocks)
+    if not logical_units:
+        return []
+
+    if settings.CHUNK_USE_SEMANTIC:
+        return _chunk_semantic_breakpoint(logical_units)
+    else:
+        return _chunk_semantic_legacy(logical_units)
+
+
+# ── New semantic-breakpoint path ──────────────────────────────────────────────
+
+def _chunk_semantic_breakpoint(logical_units: list[_LogicalUnit]) -> list[Chunk]:
+    """Embedding-breakpoint chunker (semantic path).
+
+    Steps:
+    1. For each logical unit, split its sentences using cosine-distance
+       breakpoints from BGE embeddings (via semantic_chunker).
+    2. Image-analysis units are kept whole (never split).
+    3. Build _RawChunk objects without overlap.
+    4. Batch-enrich all chunks via Gemma; fall back to heuristics on failure.
+    5. Return final Chunk dataclass list.
+    """
+    from app.services import semantic_chunker as _sc
+    from app.services import gemma_client
+
+    # Lazy import of BGE embed function — already warm in the worker; avoids
+    # loading the 1.3 GB model in API processes that import chunker.
+    from app.services.embedding_service import embed_passages as _embed_passages
+
+    percentile = settings.CHUNK_SEMANTIC_BREAKPOINT_PERCENTILE
+    max_tokens = settings.CHUNK_MAX_TOKENS
+    min_tokens = settings.MIN_CHUNK_SIZE_TOKENS
+    batch_size = settings.CHUNK_ENRICH_BATCH_SIZE
+
+    raw_chunks: list[_RawChunk] = []
+
+    for unit in logical_units:
+        if unit.is_image_analysis:
+            # Image analysis blocks are kept intact; never split or merged.
+            rc = _RawChunk(unit)
+            rc.sentences = [unit.text]
+            raw_chunks.append(rc)
+            continue
+
+        sentences = _split_sentences(unit.text)
+        if not sentences:
+            continue
+
+        # Delegate to semantic_chunker — returns list[list[str]] (sentence groups)
+        groups = _sc.split_sentences_semantically(
+            sentences=sentences,
+            embed_fn=_embed_passages,
+            percentile=percentile,
+            max_tokens=max_tokens,
+            min_tokens=min_tokens,
+        )
+
+        for group in groups:
+            rc = _RawChunk(unit)
+            rc.sentences = group
+            # Page tracking: propagate the unit's page numbers to each chunk;
+            # per-sentence page attribution is not available at this layer.
+            raw_chunks.append(rc)
+
+    if not raw_chunks:
+        return []
+
+    # ── Gemma enrichment ──────────────────────────────────────────────────────
+    # Collect plain texts (no prefix) for the enrichment prompts.
+    core_texts = [rc.text for rc in raw_chunks]
+    section_paths = [rc.section_path for rc in raw_chunks]
+    block_types_list = [rc.block_types for rc in raw_chunks]
+
+    enrichments = _sc.enrich_chunks_with_gemma(
+        chunk_texts=core_texts,
+        section_paths=section_paths,
+        block_types_list=block_types_list,
+        gemma_chat_fn=gemma_client.chat,
+        batch_size=batch_size,
+    )
+
+    # ── Assemble final Chunk objects ──────────────────────────────────────────
+    chunks: list[Chunk] = []
+    for idx, (rc, enrichment) in enumerate(zip(raw_chunks, enrichments)):
+        core_text = rc.text
+        prefix = _build_context_prefix(rc.section_path)
+        enriched_text = prefix + core_text
+
+        # Prefer Gemma's section_title; fall back to the breadcrumb tail.
+        section_title = (
+            enrichment.get("section_title")
+            or (rc.section_path[-1] if rc.section_path else None)
+        )
+        keywords = enrichment.get("keywords") or []
+        semantic_type = enrichment.get("semantic_type") or (
+            "image_analysis" if rc.is_image_analysis else
+            ("list" if "list" in rc.block_types else "paragraph")
+        )
+        # Override semantic_type for image_analysis blocks regardless of Gemma
+        if rc.is_image_analysis:
+            semantic_type = "image_analysis"
+
+        chunks.append(Chunk(
+            chunk_index=idx,
+            chunk_text=enriched_text,
+            page_number=rc.page_number,
+            page_numbers=rc.page_numbers,
+            section_title=section_title,
+            section_level=len(rc.section_path) if rc.section_path else None,
+            semantic_type=semantic_type,
+            keywords=keywords if keywords else _extract_keywords(core_text),
+            token_count=_token_count(enriched_text),
+            chunk_metadata={
+                "section_path": rc.section_path,
+                "block_types": list(set(rc.block_types)),
+                "has_image_content": rc.is_image_analysis,
+                "overlap_applied": False,   # semantic path has no overlap
+                "enriched_by_gemma": bool(enrichment.get("section_title")),
+            },
+        ))
+
+    return chunks
+
+
+# ── Legacy fixed-size path (unchanged logic, gated behind CHUNK_USE_SEMANTIC=False) ──
+
+def _chunk_semantic_legacy(logical_units: list[_LogicalUnit]) -> list[Chunk]:
+    """
+    Original fixed-size sentence-boundary chunker with sentence-level overlap.
+    Activated when CHUNK_USE_SEMANTIC=False.  Code is unchanged from the
+    pre-semantic implementation — only refactored into its own function.
     """
     target = settings.CHUNK_SIZE_TOKENS
     overlap_tokens = settings.CHUNK_OVERLAP_TOKENS
     min_tokens = settings.MIN_CHUNK_SIZE_TOKENS
 
-    logical_units = _build_logical_units(parsed_doc.text_blocks)
-    if not logical_units:
-        # No logical units at all — fall through to raw_text fallback below.
-        raw_chunks = []
-    else:
-        raw_chunks = _units_to_raw_chunks(logical_units, target, min_tokens)
-
-    chunks = _apply_overlap_and_enrich(raw_chunks, overlap_tokens, min_tokens)
-
-    # Fallback: very short documents (below min_tokens after all filtering) would
-    # produce 0 chunks.  Emit the whole raw_text as a single chunk so the document
-    # is still queryable.
-    if not chunks and parsed_doc.raw_text and parsed_doc.raw_text.strip():
-        fallback_text = parsed_doc.raw_text.strip()
-        chunks = [Chunk(
-            chunk_index=0,
-            chunk_text=fallback_text,
-            page_number=1,
-            page_numbers=[1],
-            section_title=None,
-            section_level=None,
-            semantic_type="paragraph",
-            keywords=_extract_keywords(fallback_text),
-            token_count=_token_count(fallback_text),
-            chunk_metadata={"block_types": ["paragraph"], "has_image_content": False,
-                            "fallback_whole_doc": True},
-        )]
-        logger.debug("[%s] Short document fallback: emitting whole raw_text as 1 chunk (%d tokens)",
-                     parsed_doc.doc_id, _token_count(fallback_text))
-
-    return chunks
+    raw_chunks = _units_to_raw_chunks(logical_units, target, min_tokens)
+    return _apply_overlap_and_enrich(raw_chunks, overlap_tokens, min_tokens)
 
 
 def _chunk_financial(parsed_doc: ParsedDocument) -> list[Chunk]:

@@ -13,7 +13,10 @@ from app.services import gemma_client
 
 logger = logging.getLogger(__name__)
 
-ALL_STORES = ["vector", "clause", "research", "table", "image"]
+# image_store is NOT a searchable store (migration 008 — pure repository, no
+# embedding). Image-derived searchable content lives in the destination stores
+# (table/vector/clause/document), so visual queries route there.
+ALL_STORES = ["vector", "clause", "research", "table"]
 
 # keyword → content category. Each category maps to its MINIMAL, content-precise
 # store set so a clearly single-content query routes to one store (precision)
@@ -37,14 +40,14 @@ _POLICY_KW = ("policy", "procedure", "sop", "guideline", "compliance", "governan
 SYSTEM_PROMPT = (
     "You classify a search query to route it to the right document stores in a "
     "RAG system. Stores: vector (policy/general text), clause (legal/contract), "
-    "research (scientific papers), table (financial/numeric tables), image "
-    "(figures/charts). Respond with ONLY JSON: "
+    "research (scientific papers), table (financial/numeric tables, charts and "
+    "figures with data). Respond with ONLY JSON: "
     '{"stores": ["..."], "doc_types": ["policy|financial|legal|research|entity"] or null, '
     '"confidence": 0..1, "reasoning": "..."}. Return the MINIMAL set of stores that '
-    "clearly match the query — if it asks about a table or numbers, return just "
-    '["table"]; about a contract clause, just ["clause"]; about a figure/chart, just '
-    '["image"]. Use high confidence (>=0.8) for an unambiguous single-content query. '
-    "Only when genuinely unsure, return all stores with low confidence (<0.5)."
+    "clearly match the query — if it asks about a table, numbers, a chart or a figure, "
+    'return just ["table"]; about a contract clause, just ["clause"]. Use high '
+    "confidence (>=0.8) for an unambiguous single-content query. Only when genuinely "
+    "unsure, return all stores with low confidence (<0.5)."
 )
 
 
@@ -67,7 +70,9 @@ def _rule_based_intent(query: str) -> dict:
     if hit(_RESEARCH_KW):
         matched["research"] = {"research"}; doc_types.add("research")
     if hit(_VISUAL_KW):
-        matched["visual"] = {"image"}
+        # Charts/figures with real data were cross-stored to table_store; any
+        # descriptive text lives in vector_store. image_store is not searchable.
+        matched["visual"] = {"table", "vector"}
     if hit(_POLICY_KW):
         matched["policy"] = {"vector"}; doc_types.add("policy")
 

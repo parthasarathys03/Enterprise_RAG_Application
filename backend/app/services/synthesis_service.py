@@ -24,7 +24,7 @@ inline citations like [1], [2] pointing at the numbered sources you used.
 Return ONLY a JSON object (no markdown fences, no text before or after it):
 {{
   "answer": "<detailed answer with inline citations [1], [2], etc.>",
-  "confidence": <0.0-1.0 reflecting how well the context answers the query>,
+  "confidence": <A number 0.0-1.0. Use 0.85-1.0 when the context directly and completely answers the query. Use 0.65-0.84 when the answer is mostly covered but some details are inferred. Use 0.40-0.64 when only partial information is available. Use below 0.40 when the context is largely irrelevant.>,
   "sources_used": [<list of citation numbers actually used>],
   "notes": "<brief note about limitations or gaps, or null>"
 }}"""
@@ -44,16 +44,17 @@ async def synthesize(query: str, chunks: list) -> dict:
         }
 
     context_blocks = _build_context(chunks)
+    ret_conf = retrieval_confidence(chunks)
 
     if not settings.GEMMA4_BASE_URL:
         logger.info("GEMMA4_BASE_URL not set — using fallback synthesis")
-        return _fallback(chunks)
+        return _fallback(chunks, ret_conf)
 
     try:
-        return await _call_gemma(query, context_blocks)
+        return await _call_gemma(query, context_blocks, retrieval_confidence=ret_conf)
     except Exception as e:
         logger.warning("Gemma synthesis failed (%s), using fallback", e)
-        return _fallback(chunks)
+        return _fallback(chunks, ret_conf)
 
 
 _STORE_LABELS = {
@@ -103,7 +104,7 @@ def _content_for_chunk(chunk) -> str:
     return (chunk.text or "")[:600]
 
 
-async def _call_gemma(query: str, context_blocks: str) -> dict:
+async def _call_gemma(query: str, context_blocks: str, retrieval_confidence: float = 0.0) -> dict:
     user_prompt = _USER_TEMPLATE.format(query=query, context_blocks=context_blocks)
     raw = await gemma_client.chat_async(
         messages=[
@@ -113,22 +114,28 @@ async def _call_gemma(query: str, context_blocks: str) -> dict:
         max_tokens=settings.GEMMA4_MAX_TOKENS,
         temperature=0.1,
     )
-    return _parse_answer(raw)
+    return _parse_answer(raw, retrieval_confidence=retrieval_confidence)
 
 
-def _parse_answer(raw: str) -> dict:
+def _parse_answer(raw: str, retrieval_confidence: float = 0.0) -> dict:
     """Turn Gemma's reply into the answer dict, tolerating the model's habits.
 
     The CDAC Gemma endpoint frequently wraps JSON in markdown fences, appends a
     line of commentary after the closing brace (json.loads → 'Extra data'), or
     just answers in plain prose. We try hard to recover a structured answer, and
     when there's no parseable JSON we keep the prose itself as the answer instead
-    of throwing it away and dumping raw chunks at the user."""
+    of throwing it away and dumping raw chunks at the user.
+
+    Blends the LLM's self-rated confidence with the retrieval signal so that a
+    correct answer backed by high-scoring retrieved chunks always scores well,
+    regardless of LLM conservatism."""
     obj = _extract_first_json_object(raw)
     if obj and str(obj.get("answer", "")).strip():
+        llm_conf = _safe_float(obj.get("confidence"), retrieval_confidence)
+        blended = _blend_confidence(llm_conf, retrieval_confidence)
         return {
             "answer": _sanitize_html(str(obj["answer"]).strip()),
-            "confidence": _safe_float(obj.get("confidence"), 0.7),
+            "confidence": blended,
             "sources_used": obj.get("sources_used") or [],
             "notes": obj.get("notes"),
         }
@@ -138,9 +145,10 @@ def _parse_answer(raw: str) -> dict:
     if prose:
         # Pull any [n] citation numbers the model included inline.
         cites = sorted({int(n) for n in re.findall(r"\[(\d+)\]", prose)})
+        blended = _blend_confidence(0.65, retrieval_confidence)
         return {
             "answer": _sanitize_html(prose),
-            "confidence": 0.6,
+            "confidence": blended,
             "sources_used": cites,
             "notes": None,
         }
@@ -192,6 +200,36 @@ def _safe_float(value, default: float) -> float:
         return default
 
 
+def retrieval_confidence(chunks: list) -> float:
+    """Derive a 0-1 confidence from the reranker relevance scores of the top chunks.
+
+    Strategy: take the MAX relevance score (the best-matching chunk drives trust),
+    then blend with the mean of the top-3 to avoid a single fluke chunk inflating
+    the score. Clamp to [0, 1]."""
+    if not chunks:
+        return 0.0
+    scores = sorted(
+        (getattr(c, "relevance_score", 0.0) for c in chunks),
+        reverse=True,
+    )
+    top_score = scores[0]
+    top3_mean = sum(scores[:3]) / min(len(scores), 3)
+    # 60 % weight on best chunk, 40 % on top-3 mean
+    raw = 0.6 * top_score + 0.4 * top3_mean
+    return round(min(max(raw, 0.0), 1.0), 4)
+
+
+def _blend_confidence(llm_conf: float, retrieval_conf: float) -> float:
+    """Blend LLM self-rated confidence (40 %) with retrieval signal (60 %).
+
+    The retrieval signal is more objective (reranker CrossEncoder scores) so we
+    weight it higher. Both values are clamped to [0, 1] before blending."""
+    llm = min(max(llm_conf, 0.0), 1.0)
+    ret = min(max(retrieval_conf, 0.0), 1.0)
+    blended = 0.4 * llm + 0.6 * ret
+    return round(min(max(blended, 0.0), 1.0), 4)
+
+
 _STREAM_USER_TEMPLATE = """Query: {query}
 
 Context:
@@ -232,7 +270,7 @@ async def synthesize_stream(query: str, chunks: list):
         yield _fallback(chunks)["answer"]
 
 
-def _fallback(chunks: list) -> dict:
+def _fallback(chunks: list, ret_conf: float = 0.0) -> dict:
     parts = []
     for i, chunk in enumerate(chunks[:5], 1):
         preview = chunk.text[:400].rstrip()
@@ -244,9 +282,11 @@ def _fallback(chunks: list) -> dict:
         + "\n\n_Note: Gemma 4 synthesis is unavailable — showing direct retrieved content._"
     )
 
+    # Use retrieval confidence directly in fallback (no LLM to blend with)
+    conf = round(min(max(ret_conf, 0.5), 1.0), 4) if ret_conf > 0 else 0.5
     return {
         "answer": answer,
-        "confidence": 0.5,
+        "confidence": conf,
         "sources_used": list(range(1, len(parts) + 1)),
         "notes": "LLM synthesis unavailable. Displaying top retrieved chunks directly.",
     }

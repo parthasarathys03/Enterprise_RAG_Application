@@ -221,17 +221,52 @@ def get_page_stats(document_id: str):
     }
 
 
+def _image_metrics(items: list) -> dict:
+    """Aggregate pre-VLM filter tracking data across an image list.
+
+    Pure function (no DB/network) so it can be unit-tested directly.
+    """
+    metrics = {
+        "total": len(items),
+        "vlm_processed": 0,
+        "ocr_only": 0,
+        "skipped": 0,
+        "by_stage": {},   # filter_stage -> count (skip None)
+        "by_type": {},    # image_type -> count (skip None)
+    }
+    for it in items:
+        st = it["processing_status"]
+        if st == "VLM_PROCESSED":
+            metrics["vlm_processed"] += 1
+        elif st == "OCR_ONLY":
+            metrics["ocr_only"] += 1
+        elif st == "SKIPPED":
+            metrics["skipped"] += 1
+        stg = it.get("filter_stage")
+        if stg:
+            metrics["by_stage"][stg] = metrics["by_stage"].get(stg, 0) + 1
+        ityp = it.get("image_type")
+        if ityp:
+            metrics["by_type"][ityp] = metrics["by_type"].get(ityp, 0) + 1
+    avoided = metrics["skipped"] + metrics["ocr_only"]
+    metrics["vlm_avoided_pct"] = round(avoided / metrics["total"] * 100, 1) if metrics["total"] else 0.0
+    return metrics
+
+
 @router.get("/{document_id}/images")
 def get_document_images(document_id: str):
     """All extracted images for a document with signed URLs + structured_content/OCR.
     Powers the Images stage detail panel (thumbnails the user can inspect).
     structured_content is the primary knowledge column (replaces the old caption column);
-    caption key is kept in the response for frontend backward-compatibility."""
+    caption key is kept in the response for frontend backward-compatibility.
+    Also returns pre-VLM filter tracking fields (processing_status, skip_reason,
+    filter_stage, image_type) plus an aggregate `metrics` object."""
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """SELECT image_index, page_number, bbox, storage_path, storage_bucket,
-                          width, height, structured_content, ocr_text, vlm_ocr_text
+                          width, height, structured_content, ocr_text, vlm_ocr_text,
+                          processing_status, skip_reason, filter_stage, image_type
                    FROM manthan_rag_working.image_store
                    WHERE document_id = %s ORDER BY image_index""",
                 (document_id,),
@@ -253,8 +288,13 @@ def get_document_images(document_id: str):
             "structured_content": r[7] or "",
             "ocr_text": r[8] or "", "vlm_ocr_text": r[9] or "",
             "image_url": image_url,
+            "processing_status": r[10] or "VLM_PROCESSED",
+            "skip_reason": r[11],
+            "filter_stage": r[12],
+            "image_type": r[13],
         })
-    return {"items": items, "total": len(items)}
+    metrics = _image_metrics(items)
+    return {"items": items, "total": len(items), "metrics": metrics}
 
 
 @router.delete("/{document_id}", status_code=status.HTTP_200_OK)

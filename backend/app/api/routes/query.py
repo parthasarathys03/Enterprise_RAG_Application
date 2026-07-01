@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.services import retriever_service, reranker_service, synthesis_service
+from app.services.synthesis_service import retrieval_confidence as _retrieval_confidence
 from app.services.supabase_storage import create_signed_url
 
 logger = logging.getLogger(__name__)
@@ -558,40 +559,38 @@ async def query_documents_stream(req: QueryRequest):
         bucket = settings.SUPABASE_STORAGE_BUCKET
         citations = [_citation_from_chunk(c, bucket) for c in final_chunks]
 
-        async def _stream():
-            # Python async generators forbid `yield` inside `finally` (SyntaxError).
-            # Use a flag instead so the done event is always sent after try/except.
-            synthesis_ok = True
-            try:
-                async for token in synthesis_service.synthesize_stream(req.query, final_chunks):
-                    yield f"data: {_json.dumps({'type': 'token', 'text': token})}\n\n"
-            except Exception:
-                logger.exception("Streaming synthesis error")
-                synthesis_ok = False
-                yield f"data: {_json.dumps({'type': 'token', 'text': 'Answer synthesis failed. Please review the citations below.'})}\n\n"
+    async def _stream():
+        # Python async generators forbid `yield` inside `finally` (SyntaxError).
+        # Use a flag instead so the done event is always sent after try/except.
+        synthesis_ok = True
+        # Announce synthesis start so the frontend can display model metadata
+        # before the first token arrives.
+        yield f"data: {_json.dumps({'type': 'synthesis_start', 'model': settings.GEMMA4_MODEL_NAME, 'max_tokens': settings.GEMMA4_MAX_TOKENS, 'chunks_used': len(final_chunks), 'stores_searched': stores_searched})}\n\n"
+        try:
+            async for token in synthesis_service.synthesize_stream(req.query, final_chunks):
+                yield f"data: {_json.dumps({'type': 'token', 'text': token})}\n\n"
+        except Exception:
+            logger.exception("Streaming synthesis error")
+            synthesis_ok = False
+            yield f"data: {_json.dumps({'type': 'token', 'text': 'Answer synthesis failed. Please review the citations below.'})}\n\n"
 
-            # Always send the done event — whether synthesis succeeded or not.
-            confidence = (
-                min(round(sum(c.relevance_score for c in final_chunks) / len(final_chunks), 2), 1.0)
-                if final_chunks else 0.0
-            )
-            done_payload = {
-                "type": "done",
-                "citations": [c.model_dump() for c in citations],
-                "confidence": confidence,
-                "retrieval_stats": {
-                    "total_retrieved": len(retrieved),
-                    "pool_size": pool_size,
-                    "after_reranking": len(final_chunks),
-                    "stores_searched": stores_searched,
-                    "graph_expanded": stream_graph_expanded,
-                    "graph_mode": stream_graph_mode,
-                },
-                "query": req.query,
-                "processing_time_seconds": round(time.time() - start, 2),
-                "notes": None if synthesis_ok else "Synthesis error — citations shown below.",
-            }
-            yield f"data: {_json.dumps(done_payload)}\n\n"
-            yield "data: [DONE]\n\n"
+        # Always send the done event — whether synthesis succeeded or not.
+        confidence = _retrieval_confidence(final_chunks)
+        done_payload = {
+            "type": "done",
+            "citations": [c.model_dump() for c in citations],
+            "confidence": confidence,
+            "retrieval_stats": {
+                "total_retrieved": len(retrieved),
+                "pool_size": pool_size,
+                "after_reranking": len(final_chunks),
+                "stores_searched": stores_searched,
+            },
+            "query": req.query,
+            "processing_time_seconds": round(time.time() - start, 2),
+            "notes": None if synthesis_ok else "Synthesis error — citations shown below.",
+        }
+        yield f"data: {_json.dumps(done_payload)}\n\n"
+        yield "data: [DONE]\n\n"
 
         return StreamingResponse(_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
