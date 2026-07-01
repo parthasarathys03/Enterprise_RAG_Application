@@ -328,14 +328,16 @@ class TestAnalyzeImageDocumentStore:
 
 
 class TestAnalyzeImageFallback:
-    """When GEMMA4_BASE_URL is empty, analyze_image must return image_store fallback."""
+    """When GEMMA4_BASE_URL is empty, analyze_image still keeps the kept image
+    searchable: it routes the raw OCR text to vector_store (never image_store,
+    which is a pure repository for skipped images)."""
 
-    def test_returns_image_store(self):
+    def test_returns_vector_store(self):
         with patch("app.config.settings", GEMMA4_BASE_URL=""):
             out = ias.analyze_image(b"\x89PNG", "ocr text here")
-        assert out["detected_store"] == "image_store"
+        assert out["detected_store"] == "vector_store"
         assert out["confidence"] == 0.0
-        assert out["content_type"] == "figure"
+        assert out["content_type"] == "text"
 
     def test_structured_content_is_raw_ocr(self):
         raw_ocr = "fallback ocr text"
@@ -387,3 +389,43 @@ class TestAnalyzeImageStringStructuredContent:
                 out = ias.analyze_image(b"\x89PNG", "data governance")
         assert out["structured_content"] == "Policy section about data governance and retention."
         assert out["detected_store"] == "vector_store"
+
+
+# ---------------------------------------------------------------------------
+# analyze_image — routing floor (kept images never resolve to image_store)
+# ---------------------------------------------------------------------------
+
+
+class TestAnalyzeImageRoutingFloor:
+    """A kept/analyzed image is informative and must stay searchable — when the VLM
+    picks image_store, an unknown store, or an empty value, analyze_image floors the
+    destination to vector_store (a descriptive chunk). image_store is repository-only."""
+
+    def _payload(self, store):
+        return json.dumps({
+            "detected_store": store,
+            "structured_content": "A pie chart of revenue by region.",
+            "ocr_text": "revenue by region",
+            "confidence": 0.8,
+            "reason_for_store_selection": "figure",
+        })
+
+    def test_vlm_image_store_floored_to_vector(self):
+        with _patch_httpx(self._payload("Image Store")), _settings_ctx():
+            out = ias.analyze_image(b"\x89PNG", "revenue by region")
+        assert out["detected_store"] == "vector_store"
+
+    def test_vlm_unknown_store_floored_to_vector(self):
+        with _patch_httpx(self._payload("Figure")), _settings_ctx():
+            out = ias.analyze_image(b"\x89PNG", "x")
+        assert out["detected_store"] == "vector_store"
+
+    def test_vlm_empty_store_floored_to_vector(self):
+        with _patch_httpx(self._payload("")), _settings_ctx():
+            out = ias.analyze_image(b"\x89PNG", "x")
+        assert out["detected_store"] == "vector_store"
+
+    def test_real_store_still_respected(self):
+        with _patch_httpx(self._payload("Table Store")), _settings_ctx():
+            out = ias.analyze_image(b"\x89PNG", "x")
+        assert out["detected_store"] == "table_store"

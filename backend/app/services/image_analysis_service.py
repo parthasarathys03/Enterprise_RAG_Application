@@ -268,13 +268,18 @@ def analyze_image(png_bytes: bytes, raw_ocr_text: str) -> dict:
     """
     from app.config import settings
 
+    # analyze_image only runs for KEPT (informative) images. Such an image must
+    # remain searchable, so even when the VLM can't run we route the OCR text as a
+    # descriptive representation into vector_store — never image_store (which is a
+    # pure repository for skipped images + raw assets). If OCR is empty there is no
+    # content to make searchable and the downstream copy step skips it harmlessly.
     _fallback = {
         "structured_content": raw_ocr_text or "",
         "vlm_ocr_text": "",
-        "detected_store": "image_store",
+        "detected_store": "vector_store",
         "confidence": 0.0,
-        "reason_for_store_selection": "VLM unavailable; defaulted to image_store",
-        "content_type": "figure",
+        "reason_for_store_selection": "VLM unavailable; routed OCR text to vector_store",
+        "content_type": "text",
     }
 
     if not settings.GEMMA4_BASE_URL:
@@ -344,7 +349,12 @@ def analyze_image(png_bytes: bytes, raw_ocr_text: str) -> dict:
 
         # --- detected_store ---
         raw_store = str(data.get("detected_store", "")).strip()
-        detected_store = _canonical_store(raw_store) if raw_store else "image_store"
+        detected_store = _canonical_store(raw_store) if raw_store else "vector_store"
+        # Floor: this image was kept and analyzed, so it is informative and must be
+        # searchable. It never stays in image_store — if the VLM picked image_store
+        # (or an unknown/empty store), fall back to a descriptive vector_store chunk.
+        if detected_store == "image_store":
+            detected_store = "vector_store"
 
         # --- confidence ---
         try:
