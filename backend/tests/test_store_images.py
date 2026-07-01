@@ -48,7 +48,8 @@ def test_image_rows_shapes_and_serialization():
     assert '"confidence"' in row[12]  # image_metadata JSON (index 12)
     assert row[13] == "table"         # content_type (index 13)
     assert row[14] == "table_store"   # detected_store (index 14)
-    assert row[15] is None            # stored_in — NULL until a destination row is created
+    assert row[15] == "image_store"   # stored_in — starts at image_store; flipped to the
+                                       # destination store by store_image_derived_chunks when routed
     # ── prefilter tracking columns (default when record omits them) ──
     assert row[16] == "VLM_PROCESSED"  # processing_status (default)
     assert row[17] is None            # skip_reason

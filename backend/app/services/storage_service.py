@@ -375,7 +375,11 @@ def _image_rows(document_id: str, records: list[dict]) -> list[tuple]:
             json.dumps(rec.get("image_metadata", {})),      # image_metadata (::jsonb)
             rec.get("content_type", "figure"),              # content_type
             rec.get("detected_store", "image_store"),       # detected_store (plain TEXT)
-            None,                                           # stored_in (NULL until a destination row is created)
+            # stored_in = where this image's content physically lives. Every image is
+            # in image_store, so it STARTS there (never NULL). If its content is later
+            # copied to a destination store, store_image_derived_chunks flips this to
+            # that store. Skipped/decorative images therefore keep stored_in='image_store'.
+            "image_store",                                  # stored_in
             rec.get("processing_status", "VLM_PROCESSED"),  # processing_status
             rec.get("skip_reason"),                         # skip_reason
             rec.get("filter_stage"),                        # filter_stage
@@ -722,7 +726,9 @@ def store_table_crop_images(document_id: str, records: list[dict], embeddings) -
             json.dumps({"source": "table_crop", "table_index": rec["table_index"]}),  # image_metadata (::jsonb)
             "table",                                                               # content_type
             "table_store",                                                         # detected_store
-            None,                                                                  # stored_in (NULL — crop is a visual mirror, not routed)
+            # The table's structured data lives in table_store (written by _store_tables),
+            # so the crop's content is represented there — stored_in = table_store (not NULL).
+            "table_store",                                                         # stored_in
             processing_status,                                                     # processing_status
             None,                                                                  # skip_reason
             "table_crop",                                                          # filter_stage
