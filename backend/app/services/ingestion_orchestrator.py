@@ -372,7 +372,6 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                 except Exception as exc:
                     logger.warning("[%s] table crop upload failed (%d): %s", document_id, t.table_index, exc)
 
-        stored_ids = store_chunks(
         # Task 1: reconstruct table crops with the VLM (original image + Docling text
         # as OCR evidence) so table_store receives clean structured rows/cells rather
         # than raw OCR / TableFormer output. Mutates parsed_doc.tables in place; on any
@@ -395,7 +394,7 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                     _r["structured_content"] = _a.get("structured_content", "")
                     _r["processing_status"] = "VLM_PROCESSED"
 
-        store_chunks(
+        stored_ids = store_chunks(
             document_id=document_id,
             document_type=router_result.document_type,
             chunks=chunks,
