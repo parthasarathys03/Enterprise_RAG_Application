@@ -435,7 +435,15 @@ class TestAnalyzeImageSemanticRouting:
     # exercised: analyze_image backfills empty structured_content with the raw VLM
     # response text, so there is always some content to consider.
 
-    def test_real_store_still_respected(self):
-        with _patch_httpx(self._payload("Table Store")), _settings_ctx():
+    def test_structured_table_content_goes_to_table_store(self):
+        # Real structured table content (JSON rows) is classified structured_table.
+        sc = json.dumps({"headers": ["Q", "Rev"], "rows": [["Q1", "100"], ["Q2", "200"]]})
+        with _patch_httpx(self._payload("Table Store", sc=sc)), _settings_ctx():
             out = ias.analyze_image(b"\x89PNG", "x")
         assert out["detected_store"] == "table_store"
+
+    def test_table_label_without_structure_goes_to_vector(self):
+        # VLM claims a table but emits only prose (no rows) -> mixed -> vector_store.
+        with _patch_httpx(self._payload("Table Store", sc="just a paragraph of prose here")), _settings_ctx():
+            out = ias.analyze_image(b"\x89PNG", "x")
+        assert out["detected_store"] == "vector_store"

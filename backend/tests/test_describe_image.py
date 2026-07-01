@@ -16,8 +16,10 @@ def _gemma_response(content: str):
 # ---------------------------------------------------------------------------
 
 def test_analyze_image_parses_all_new_keys():
+    # Structured table content (JSON rows) is classified structured_table -> table_store.
+    sc = json.dumps({"headers": ["Q", "Rev"], "rows": [["Q1", "100"], ["Q2", "200"]]})
     payload = json.dumps({
-        "structured_content": "Revenue table Q1=100 Q2=200",
+        "structured_content": sc,
         "ocr_text": "Q1 100 Q2 200",
         "detected_store": "Table Store",
         "confidence": 0.92,
@@ -33,7 +35,7 @@ def test_analyze_image_parses_all_new_keys():
             s.GEMMA4_MODEL_NAME = "gemma-4-27b-it"
             s.GEMMA4_TIMEOUT_SECONDS = 30
             out = ias.analyze_image(b"\x89PNG-fake", "Q1 100 Q2 200")
-    assert out["structured_content"] == "Revenue table Q1=100 Q2=200"
+    assert out["structured_content"] == sc
     assert out["vlm_ocr_text"] == "Q1 100 Q2 200"
     assert out["detected_store"] == "table_store"
     assert abs(out["confidence"] - 0.92) < 1e-6
