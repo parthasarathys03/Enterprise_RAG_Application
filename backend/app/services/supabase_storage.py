@@ -1,4 +1,5 @@
 import logging
+import threading
 import time
 
 from supabase import create_client
@@ -6,6 +7,17 @@ from supabase import create_client
 logger = logging.getLogger(__name__)
 
 _UPLOAD_MAX_ATTEMPTS = 4
+
+# ── signed-URL cache ──────────────────────────────────────────────────────────
+# The images panel polls /documents/{id}/images every ~1.2s. Without caching, each
+# poll regenerated a signed URL per image — a fresh Supabase client + network round
+# trip EACH — which dominated the endpoint latency. Cache by (bucket, path,
+# expires_in): a signed URL points to a path and stays valid across re-uploads of
+# that path, so it is safe to reuse until shortly before it expires.
+_signed_url_cache: dict[tuple[str, str, int], tuple[str, float]] = {}
+_signed_url_lock = threading.Lock()
+_SIGNED_URL_SAFETY_MARGIN = 300   # refresh 5 min before the URL actually expires
+_SIGNED_URL_CACHE_MAX = 2000      # bound memory: prune expired, then reset if still full
 
 
 def _client():
@@ -65,14 +77,51 @@ def delete_files(bucket: str, paths: list[str]) -> None:
     if not paths:
         return
     _client().storage.from_(bucket).remove(paths)
+    # Drop any cached signed URLs for the removed paths so we never hand out a URL
+    # to an object that no longer exists.
+    with _signed_url_lock:
+        for key in [k for k in _signed_url_cache if k[0] == bucket and k[1] in set(paths)]:
+            _signed_url_cache.pop(key, None)
     logger.info("Deleted %d file(s) from storage bucket %s", len(paths), bucket)
 
 
-def create_signed_url(bucket: str, path: str, expires_in: int = 3600) -> str:
-    """Mint a time-limited signed URL for a private-bucket object."""
+def _create_signed_url_raw(bucket: str, path: str, expires_in: int) -> str:
+    """Mint a fresh signed URL from Supabase (no cache)."""
     resp = _client().storage.from_(bucket).create_signed_url(path, expires_in)
     if isinstance(resp, dict):
         for key in ("signedURL", "signedUrl", "signed_url", "url"):
             if resp.get(key):
                 return resp[key]
     raise RuntimeError(f"Unexpected signed-url response for {bucket}/{path}: {resp!r}")
+
+
+def _prune_signed_url_cache(now: float) -> None:
+    """Drop expired entries (caller holds the lock)."""
+    for key in [k for k, (_, exp) in _signed_url_cache.items() if exp <= now]:
+        _signed_url_cache.pop(key, None)
+
+
+def create_signed_url(bucket: str, path: str, expires_in: int = 3600) -> str:
+    """Mint a time-limited signed URL for a private-bucket object, cached in-process
+    until shortly before it expires (see the cache note at module top)."""
+    key = (bucket, path, expires_in)
+    now = time.monotonic()
+
+    with _signed_url_lock:
+        hit = _signed_url_cache.get(key)
+        if hit is not None and hit[1] > now:
+            return hit[0]
+
+    # Generate outside the lock (network I/O). A rare duplicate generation under a
+    # race is harmless — both callers get a valid URL and the last write wins.
+    url = _create_signed_url_raw(bucket, path, expires_in)
+    ttl = max(1, expires_in - _SIGNED_URL_SAFETY_MARGIN)
+
+    with _signed_url_lock:
+        if len(_signed_url_cache) >= _SIGNED_URL_CACHE_MAX:
+            _prune_signed_url_cache(now)
+            if len(_signed_url_cache) >= _SIGNED_URL_CACHE_MAX:
+                _signed_url_cache.clear()   # bounded fallback
+        _signed_url_cache[key] = (url, now + ttl)
+
+    return url
