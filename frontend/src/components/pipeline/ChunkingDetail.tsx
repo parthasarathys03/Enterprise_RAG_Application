@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FileText, Table2, Scale, FlaskConical, Loader2, ChevronDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useDocumentChunks } from "@/hooks/useDocuments";
@@ -415,8 +415,25 @@ export function ChunkingDetail({ doc }: Props) {
 
   const [activeStore, setActiveStore] = useState<ChunkStore>(tabs[0].store);
 
-  const { data, isLoading } = useDocumentChunks(doc.document_id, activeStore, true);
+  // Poll the active store while the doc is still processing so chunks/tables stream
+  // in; the storing stage writes them right before completion.
+  const isProcessing = doc.doc_status !== "completed" && doc.doc_status !== "failed";
+  const { data, isLoading, refetch } = useDocumentChunks(
+    doc.document_id,
+    activeStore,
+    true,
+    isProcessing ? 1500 : false,
+  );
   const items = data?.items ?? [];
+
+  // One final refetch when processing finishes — polling stops the instant the run
+  // goes terminal, so the last-written chunks/tables would otherwise only appear
+  // after a manual page reload.
+  const wasProcessing = useRef(isProcessing);
+  useEffect(() => {
+    if (wasProcessing.current && !isProcessing) refetch();
+    wasProcessing.current = isProcessing;
+  }, [isProcessing, refetch]);
 
   return (
     <div className="flex flex-col">

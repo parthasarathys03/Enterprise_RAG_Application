@@ -64,6 +64,13 @@ interface AssistantMessage {
   notes: string | null;
   isError?: boolean;
   synthesisInfo?: SynthesisInfo;
+  // Agentic RAG stats (PR #28) — present only when AGENTIC_RAG_ENABLED and the
+  // backend returns them; the UI block is guarded on its presence.
+  agenticStats?: {
+    loops?: number;
+    raven?: { reframed?: string | null } | null;
+    [key: string]: unknown;
+  } | null;
 }
 
 type ChatMessage = UserMessage | AssistantMessage;

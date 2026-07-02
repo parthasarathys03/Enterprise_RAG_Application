@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Image,
   ImageOff,
@@ -343,10 +343,19 @@ export function ImagesDetail({ doc }: Props) {
   // The images stage specifically is "live" — drives the analyzing badge and the
   // "more images processing…" footer (more figures are still expected).
   const isLive = doc.current_stage === "images" && isProcessing;
-  const { data, isLoading } = useDocumentImages(
+  const { data, isLoading, refetch } = useDocumentImages(
     doc.document_id,
     isProcessing ? 1200 : false,
   );
+
+  // One final refetch when processing finishes: polling stops the instant the run
+  // goes terminal, but the storing stage adds late rows (table crops #20000+ and
+  // stored_in flips), so without this the last images only appear on a manual reload.
+  const wasProcessing = useRef(isProcessing);
+  useEffect(() => {
+    if (wasProcessing.current && !isProcessing) refetch();
+    wasProcessing.current = isProcessing;
+  }, [isProcessing, refetch]);
 
   const total = data?.total ?? 0;
   const progress = Math.round(doc.stage_progress ?? 0);
