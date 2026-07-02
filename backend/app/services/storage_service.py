@@ -74,6 +74,7 @@ def store_chunks(
     table_embeddings: np.ndarray | None = None,
     table_source_image_ids: dict | None = None,
     table_extraction: dict | None = None,
+    table_enrichment: dict | None = None,
 ) -> dict[str, list[str]]:
     """Route content to stores by *content type*, not by document_type alone.
 
@@ -89,6 +90,12 @@ def store_chunks(
     UUID and the extraction method/confidence/provenance for each Docling table.
     Both are fail-open: a missing table_index simply yields NULL/'pdf_grid' for
     that row, never a crash.
+
+    table_enrichment (Slice 3): optional dict keyed by table_index carrying the
+    6 metadata columns (fiscal_year, reporting_period, currency, table_category,
+    detected_units, table_summary) produced by table_enrichment.enrich_table().
+    Fail-open: a missing table_index causes _store_tables to derive it on the
+    fly (via enrich_table) rather than write NULLs.
 
     Returns a dict mapping store name → list of inserted Postgres UUID strings
     (only stores that were actually written to are included).
@@ -119,6 +126,7 @@ def store_chunks(
             document_id, parsed_doc, table_image_paths, table_embeddings,
             table_source_image_ids=table_source_image_ids,
             table_extraction=table_extraction,
+            table_enrichment=table_enrichment,
         )
         if ids:
             stored_ids["table_store"] = ids
@@ -204,10 +212,12 @@ def _store_tables(
     table_embeddings: np.ndarray | None = None,
     table_source_image_ids: dict | None = None,
     table_extraction: dict | None = None,
+    table_enrichment: dict | None = None,
 ) -> list[str]:
     image_paths = image_paths or {}
     table_source_image_ids = table_source_image_ids or {}
     table_extraction = table_extraction or {}
+    table_enrichment = table_enrichment or {}
     # Embeddings are positional, aligned with parsed_doc.tables order (same order
     # the orchestrator embeds them in). Missing/short → NULL embedding (defensive).
     # Embeddings are written for ALL document types (not financial-only).
@@ -249,6 +259,20 @@ def _store_tables(
         extraction_quality = extraction_info.get("quality") or _extraction_quality_bucket(source_confidence)
         provenance = extraction_info.get("provenance") or {}
 
+        # ── Uniform metadata enrichment (Slice 3) — populate fiscal_year,
+        # reporting_period, currency, table_category, detected_units,
+        # table_summary for EVERY table, not just image-derived ones. Prefer
+        # the caller-supplied enrichment dict (built once by the orchestrator,
+        # reusing VLM meta already produced during crop reconstruction — no
+        # new LLM call); fall back to deriving it here so a direct call to
+        # _store_tables() (e.g. from a test, or a caller that skipped the
+        # orchestrator step) still gets fully-populated rows. Fail-open: any
+        # error yields an all-None dict with a best-effort table_summary. ──
+        enrichment = table_enrichment.get(table.table_index)
+        if enrichment is None:
+            from app.services.table_enrichment import enrich_table
+            enrichment = enrich_table(table.headers, table.rows, table.caption)
+
         rows.append((
             document_id,
             table.table_index,
@@ -271,6 +295,12 @@ def _store_tables(
             extraction_quality,
             source_confidence,
             json.dumps(provenance),
+            enrichment.get("fiscal_year"),
+            enrichment.get("reporting_period"),
+            enrichment.get("currency"),
+            enrichment.get("table_category"),
+            enrichment.get("detected_units"),
+            enrichment.get("table_summary"),
         ))
 
     with get_db() as conn:
@@ -284,14 +314,17 @@ def _store_tables(
                      row_count, col_count, has_numeric_data, has_currency, has_percentages,
                      image_storage_path, embedding,
                      source_image_id, extraction_method, extraction_quality,
-                     source_confidence, provenance)
+                     source_confidence, provenance,
+                     fiscal_year, reporting_period, currency, table_category,
+                     detected_units, table_summary)
                 VALUES %s
                 RETURNING id
                 """,
                 rows,
                 template=(
                     "(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s::vector,"
-                    " %s::uuid, %s, %s, %s, %s::jsonb)"
+                    " %s::uuid, %s, %s, %s, %s::jsonb,"
+                    " %s, %s, %s, %s, %s::text[], %s)"
                 ),
                 page_size=200,
                 fetch=True,

@@ -448,6 +448,38 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                     "provenance": {"reconciled": False, "source": "docling"},
                 }
 
+        # Slice 3 (table-store enterprise design): populate fiscal_year,
+        # reporting_period, currency, table_category, detected_units,
+        # table_summary UNIFORMLY for every table — no new LLM call. When the
+        # VLM already ran for this table's crop (table_vlm_analyses), its
+        # structured_content JSON was produced for exactly this purpose
+        # (TableStoreHandler.parse consumes the same fields); reuse it as
+        # enrich_table's vlm_meta so image-derived and Docling-grid tables end
+        # up with identical metadata quality. Docling-grid tables (no crop /
+        # VLM did not run / VLM output wasn't parseable JSON) fall back to
+        # enrich_table's rules-based derivation from the table's own cells.
+        from app.services.store_router import _try_json  # local import — avoids circular deps
+        from app.services.table_enrichment import enrich_table
+
+        table_enrichment: dict[int, dict] = {}
+        for t in parsed_doc.tables:
+            analysis = table_vlm_analyses.get(t.table_index) or {}
+            vlm_meta = None
+            structured_content = analysis.get("structured_content")
+            if structured_content:
+                try:
+                    vlm_meta = _try_json(structured_content)
+                except Exception as _vm_exc:
+                    logger.debug(
+                        "[%s] table %s: VLM structured_content not parseable for "
+                        "enrichment meta (falling back to rules): %s",
+                        document_id, t.table_index, _vm_exc,
+                    )
+                    vlm_meta = None
+            table_enrichment[t.table_index] = enrich_table(
+                t.headers, t.rows, t.caption, vlm_meta=vlm_meta,
+            )
+
         stored_ids = store_chunks(
             document_id=document_id,
             document_type=router_result.document_type,
@@ -460,6 +492,7 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
             table_embeddings=table_embeddings if len(table_embeddings) > 0 else None,
             table_source_image_ids=table_source_image_ids,
             table_extraction=table_extraction,
+            table_enrichment=table_enrichment,
         )
 
         # Stage 5a-ext: insert table child row-windows into table_chunk_store.

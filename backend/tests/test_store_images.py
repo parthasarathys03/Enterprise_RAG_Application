@@ -59,11 +59,126 @@ def test_store_tables_writes_lineage_columns():
     assert "source_image_id" in sql and "extraction_method" in sql and "provenance" in sql
     r0, r1 = captured["rows"]
     # column order: ..., image_storage_path(14), embedding(15), source_image_id(16),
-    # extraction_method(17), extraction_quality(18), source_confidence(19), provenance(20)
+    # extraction_method(17), extraction_quality(18), source_confidence(19), provenance(20).
+    # Slice 3's 6 enrichment columns append AFTER provenance (indices 21-26), so
+    # these lineage indices are unaffected by that change.
     assert r0[16] == "img-uuid-0" and r0[17] == "image_vlm"
     assert r0[18] == "high" and r0[19] == 0.9          # bucket(0.9) == high
     assert r1[16] is None and r1[17] == "pdf_grid"     # omitted table -> defaults
     assert r1[19] is None
+
+
+def test_store_tables_writes_enrichment_columns_from_threaded_dict():
+    """Slice 3: _store_tables writes fiscal_year/reporting_period/currency/
+    table_category/detected_units/table_summary from the caller-supplied
+    table_enrichment dict, appended after provenance (indices 21-26)."""
+    import app.services.storage_service as svc
+
+    captured = {}
+
+    def fake_execute_values(cur, sql, rows, template=None, page_size=None, fetch=False):
+        captured["sql"] = sql
+        captured["rows"] = rows
+        captured["template"] = template
+        return [(f"uuid-{i}",) for i in range(len(rows))]
+
+    @contextmanager
+    def fake_get_db():
+        conn = MagicMock()
+        cur = MagicMock()
+        cur.__enter__ = MagicMock(return_value=cur)
+        cur.__exit__ = MagicMock(return_value=False)
+        conn.cursor.return_value = cur
+        yield conn
+
+    tables = [
+        SimpleNamespace(table_index=0, caption="T0", page_number=1, bbox=None,
+                        raw_text="r0", markdown_text="m0", headers=["A"], rows=[["1"]]),
+        SimpleNamespace(table_index=1, caption="T1", page_number=2, bbox=None,
+                        raw_text="r1", markdown_text="m1", headers=["B"], rows=[["2"]]),
+    ]
+    parsed = SimpleNamespace(tables=tables)
+
+    enrichment = {
+        0: {
+            "fiscal_year": "FY2024", "reporting_period": "Q1 2024",
+            "currency": "USD", "table_category": "income_statement",
+            "detected_units": ["USD millions"], "table_summary": "T0 summary",
+        },
+    }
+
+    with patch("app.services.storage_service.get_db", fake_get_db), \
+         patch("app.services.storage_service.psycopg2.extras.execute_values",
+               side_effect=fake_execute_values):
+        svc._store_tables("doc", parsed, table_enrichment=enrichment)
+
+    sql = captured["sql"]
+    for col in ("fiscal_year", "reporting_period", "currency", "table_category",
+                "detected_units", "table_summary"):
+        assert col in sql
+
+    # 27 columns total (21 pre-Slice-3 + 6 new); template placeholders and each
+    # row tuple must all agree on that count.
+    assert captured["template"].count("%s") == 27
+
+    r0, r1 = captured["rows"]
+    assert len(r0) == 27 and len(r1) == 27
+
+    # Enrichment columns appended AFTER provenance(20): fiscal_year(21),
+    # reporting_period(22), currency(23), table_category(24), detected_units(25),
+    # table_summary(26).
+    assert r0[21] == "FY2024"
+    assert r0[22] == "Q1 2024"
+    assert r0[23] == "USD"
+    assert r0[24] == "income_statement"
+    assert r0[25] == ["USD millions"]
+    assert r0[26] == "T0 summary"
+
+    # Table 1 was omitted from the enrichment dict — _store_tables must fall
+    # back to enrich_table() internally rather than write NULLs across the board.
+    assert r1[26]              # table_summary always non-empty via the fallback
+    assert r1[24] == "other"   # table_category defaults to 'other' when un-derivable
+
+
+def test_store_tables_enrichment_fallback_when_dict_missing_entirely():
+    """A direct _store_tables() call with NO table_enrichment kwarg at all
+    (e.g. a caller that bypasses the orchestrator) must still populate
+    table_summary via the internal enrich_table() fallback for every table."""
+    import app.services.storage_service as svc
+
+    captured = {}
+
+    def fake_execute_values(cur, sql, rows, template=None, page_size=None, fetch=False):
+        captured["rows"] = rows
+        return [(f"uuid-{i}",) for i in range(len(rows))]
+
+    @contextmanager
+    def fake_get_db():
+        conn = MagicMock()
+        cur = MagicMock()
+        cur.__enter__ = MagicMock(return_value=cur)
+        cur.__exit__ = MagicMock(return_value=False)
+        conn.cursor.return_value = cur
+        yield conn
+
+    tables = [
+        SimpleNamespace(table_index=0, caption="Balance Sheet FY2024", page_number=1, bbox=None,
+                        raw_text="r0", markdown_text="m0", headers=["Assets", "Liabilities"],
+                        rows=[["$100", "$50"]]),
+    ]
+    parsed = SimpleNamespace(tables=tables)
+
+    with patch("app.services.storage_service.get_db", fake_get_db), \
+         patch("app.services.storage_service.psycopg2.extras.execute_values",
+               side_effect=fake_execute_values):
+        svc._store_tables("doc", parsed)   # no table_enrichment kwarg at all
+
+    (row,) = captured["rows"]
+    assert len(row) == 27
+    assert row[26]                          # table_summary non-empty
+    assert row[24] == "balance_sheet"       # derived from caption keyword
+    assert row[23] == "USD"                 # derived from "$" in cell
+    assert row[21] == "FY2024"              # derived from caption regex
 
 
 def test_image_rows_shapes_and_serialization():
