@@ -864,8 +864,11 @@ def _update_image_stored_in_conn(conn, image_id: str, stored_in: str) -> None:
     """
     with conn.cursor() as cur:
         cur.execute(
-            "UPDATE manthan_rag_working.image_store SET stored_in = %s WHERE id = %s",
-            (stored_in, image_id),
+            """UPDATE manthan_rag_working.image_store
+               SET stored_in = %s,
+                   asset_role = CASE WHEN %s = 'table_store' THEN 'table_crop' ELSE asset_role END
+               WHERE id = %s""",
+            (stored_in, stored_in, image_id),
         )
 
 
