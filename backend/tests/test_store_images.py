@@ -1,9 +1,13 @@
-"""Tests for _image_rows tuple order matching the 16-column contract.
+"""Tests for _image_rows tuple order matching the 21-column contract.
 
 image_store is a PURE repository (migration 008): NO embedding column. The tuple
-is 16 columns and _image_rows takes (document_id, records) only.
+is 21 columns and _image_rows takes (document_id, records) only. asset_role
+(migration 014) is the last column and is always "figure" for _image_rows —
+table crops are stamped "table_crop" separately in store_table_crop_images.
 """
 import os
+from contextlib import contextmanager
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -32,7 +36,7 @@ def test_image_rows_shapes_and_serialization():
     assert len(rows) == 1
     row = rows[0]
 
-    assert len(row) == 20              # NO embedding; +4 prefilter tracking cols
+    assert len(row) == 21              # NO embedding; +4 prefilter tracking cols; +asset_role
     assert row[0] == "doc1"           # document_id
     assert row[1] == 0                 # image_index
     assert row[2] == 3                 # page_number
@@ -55,6 +59,7 @@ def test_image_rows_shapes_and_serialization():
     assert row[17] is None            # skip_reason
     assert row[18] is None            # filter_stage
     assert row[19] is None            # image_type
+    assert row[20] == "figure"        # asset_role (migration 014)
 
 
 def test_image_rows_no_caption_key():
@@ -74,9 +79,10 @@ def test_image_rows_no_caption_key():
     rows = _image_rows("doc2", records)
     assert len(rows) == 1
     row = rows[0]
-    assert len(row) == 20
+    assert len(row) == 21
     assert row[14] == "vector_store"          # detected_store
     assert row[11] == "Policy text about data governance"  # structured_content
+    assert row[20] == "figure"                # asset_role (migration 014)
 
 
 def test_image_rows_defaults_detected_store_to_image_store():
@@ -96,6 +102,51 @@ def test_image_rows_defaults_detected_store_to_image_store():
     rows = _image_rows("doc3", records)
     row = rows[0]
     assert row[14] == "image_store"
+
+
+def test_store_table_crop_images_asset_role():
+    """store_table_crop_images must stamp asset_role="table_crop" as the LAST
+    element of every image_store row it inserts (migration 014). Pure/mock —
+    no live DB: get_db, insert_images, and the table_store ensure-helper are
+    all patched."""
+    import app.services.storage_service as svc
+
+    @contextmanager
+    def fake_get_db():
+        conn = MagicMock()
+        cur = MagicMock()
+        cur.__enter__ = MagicMock(return_value=cur)
+        cur.__exit__ = MagicMock(return_value=False)
+        # SELECT image_index, id FROM image_store ... -> empty is fine, the
+        # crop_image_id mapping is not under test here.
+        cur.fetchall.return_value = []
+        conn.cursor.return_value = cur
+        yield conn
+
+    captured_rows = {}
+
+    def fake_insert_images(rows):
+        captured_rows["rows"] = rows
+        return len(rows)
+
+    records = [{
+        "table_index": 0, "page_number": 2,
+        "bbox": {"x1": 0, "y1": 0, "x2": 10, "y2": 10},
+        "storage_path": "tables/doc4/0.png", "storage_bucket": "rag-documents",
+        "caption": "Table 1", "ocr_text": "Revenue 100",
+    }]
+    embeddings = [MagicMock()]
+
+    with patch("app.services.storage_service.get_db", fake_get_db), \
+         patch("app.db.repositories.image_store.insert_images", side_effect=fake_insert_images), \
+         patch.object(svc, "_ensure_table_crop_ocr_in_table_store"):
+        svc.store_table_crop_images("doc4", records, embeddings)
+
+    rows = captured_rows["rows"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert len(row) == 21
+    assert row[-1] == "table_crop"   # asset_role (migration 014), last column
 
 
 @pytest.mark.slow

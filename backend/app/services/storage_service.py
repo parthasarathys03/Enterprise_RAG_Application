@@ -384,6 +384,7 @@ def _image_rows(document_id: str, records: list[dict]) -> list[tuple]:
             rec.get("skip_reason"),                         # skip_reason
             rec.get("filter_stage"),                        # filter_stage
             rec.get("image_type"),                          # image_type
+            "figure",                                       # asset_role (migration 014)
         ))
     return rows
 
@@ -733,6 +734,7 @@ def store_table_crop_images(document_id: str, records: list[dict], embeddings) -
             None,                                                                  # skip_reason
             "table_crop",                                                          # filter_stage
             "table",                                                               # image_type
+            "table_crop",                                                          # asset_role (migration 014)
         ))
 
     from app.db.repositories.image_store import insert_images
