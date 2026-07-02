@@ -241,7 +241,12 @@ def _store_tables(
         extraction_info = table_extraction.get(table.table_index) or {}
         extraction_method = extraction_info.get("method") or "pdf_grid"
         source_confidence = extraction_info.get("confidence")
-        extraction_quality = _extraction_quality_bucket(source_confidence)
+        # Slice 2b: reconcile_table computes an explicit quality verdict (e.g.
+        # 'low' on a failed faithfulness gate even though confidence is None
+        # because Docling — not the VLM — is canonical). Prefer that explicit
+        # verdict over the confidence-bucket heuristic; fall back to bucketing
+        # when the caller didn't provide one (e.g. no crop/VLM ran at all).
+        extraction_quality = extraction_info.get("quality") or _extraction_quality_bucket(source_confidence)
         provenance = extraction_info.get("provenance") or {}
 
         rows.append((

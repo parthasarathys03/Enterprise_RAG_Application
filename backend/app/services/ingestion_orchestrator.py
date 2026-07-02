@@ -417,31 +417,35 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         #   table_source_image_ids — the crop's image_store UUID (None if no crop
         #     was uploaded/registered for that table).
         #   table_extraction — {"method": "image_vlm"|"pdf_grid", "confidence": ...,
-        #     "provenance": {...}}. A table is 'image_vlm' only when the VLM
-        #     returned a structured_content blob that parse_vlm_table() actually
-        #     accepted as a usable table (same signal reconstruct_tables_with_vlm
-        #     used to decide whether to mutate parsed_doc.tables in place).
-        from app.services.table_reconstruction import parse_vlm_table
+        #     "quality": ..., "provenance": {...}}. Slice 2b: reconstruct_tables_with_vlm
+        #     already ran the Docling-vs-VLM reconciliation (numeric-faithfulness gate,
+        #     design Section 10) for every table with a crop — consume its verdict
+        #     directly rather than re-deriving "VLM used" from parse_vlm_table alone
+        #     (that would blindly trust any parseable VLM table, which is exactly what
+        #     the faithfulness gate exists to prevent).
         table_source_image_ids: dict[int, str | None] = {
             t.table_index: crop_image_ids.get(t.table_index) for t in parsed_doc.tables
         }
         table_extraction: dict[int, dict] = {}
         for t in parsed_doc.tables:
-            analysis = table_vlm_analyses.get(t.table_index)
-            vlm_used = bool(
-                analysis and parse_vlm_table(analysis.get("structured_content", ""))
-            )
-            if vlm_used:
+            analysis = table_vlm_analyses.get(t.table_index) or {}
+            if analysis:
                 table_extraction[t.table_index] = {
-                    "method": "image_vlm",
+                    "method": analysis.get("method") or "pdf_grid",
                     "confidence": analysis.get("confidence"),
-                    "provenance": {"reconstructed": True, "source": "docling+vlm"},
+                    "quality": analysis.get("extraction_quality"),
+                    "provenance": analysis.get("provenance") or {
+                        "reconciled": False, "source": "docling",
+                    },
                 }
             else:
+                # No crop/VLM ran for this table (no image_png_bytes) — pure
+                # Docling extraction, no confidence signal to bucket from.
                 table_extraction[t.table_index] = {
                     "method": "pdf_grid",
                     "confidence": None,
-                    "provenance": {"reconstructed": False, "source": "docling"},
+                    "quality": None,
+                    "provenance": {"reconciled": False, "source": "docling"},
                 }
 
         stored_ids = store_chunks(
