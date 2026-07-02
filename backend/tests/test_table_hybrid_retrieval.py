@@ -235,11 +235,11 @@ def test_query_table_store_disabled_child_search_no_filters_unchanged(monkeypatc
 # child_sql SELECT list (see _query_table_store):
 #   0 chunk_id, 1 document_id, 2 serialized_text, 3 page_number, 4 markdown_text,
 #   5 distance, 6 filename, 7 document_type, 8 storage_path, 9 storage_bucket,
-#   10 bbox, 11 table_id
+#   10 bbox, 11 table_id, 12 chunk_metadata
 
-def _child_row(chunk_id, table_id, distance, page=1):
+def _child_row(chunk_id, table_id, distance, page=1, chunk_metadata=None):
     return (chunk_id, "doc-1", f"text-{chunk_id}", page, "md", distance,
-            "file.pdf", "financial", "path", "bucket", None, table_id)
+            "file.pdf", "financial", "path", "bucket", None, table_id, chunk_metadata)
 
 
 def _make_conn_with_child_rows(child_rows):
@@ -372,3 +372,173 @@ def test_default_cap_is_two(monkeypatch):
     left unbounded)."""
     from app.config import settings
     assert settings.TABLE_MAX_WINDOWS_PER_QUERY_RESULT == 2
+
+
+# ── 4. Phase 2 — page_number_end threading for continuation-merged tables ──
+#
+# Phase 1 (document_parser._merge_continued_tables + table_chunker.
+# build_row_windows) stamps chunk_metadata={'page_start': N, 'page_end': M} on
+# table_chunk_store windows that span more than one source page. These tests
+# confirm the retriever exposes both ends via RetrievedChunk.page_number /
+# page_number_end, and that the citation layer threads it through.
+
+def test_continuation_merged_window_exposes_page_start_and_end(monkeypatch):
+    """A window whose chunk_metadata carries page_start != page_end must
+    surface page_number=page_start and page_number_end=page_end."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "TABLE_CHILD_SEARCH_ENABLED", True)
+
+    child_rows = [
+        _child_row("c1", "table-multi", 0.10, page=1,
+                   chunk_metadata={"page_start": 1, "page_end": 3}),
+    ]
+    conn, cur = _make_conn_with_child_rows(child_rows)
+
+    results = rs._query_table_store(conn, _embedding(), None, None, 15)
+
+    assert len(results) == 1
+    r = results[0]
+    assert r.page_number == 1
+    assert r.page_number_end == 3
+
+
+def test_single_page_window_has_no_page_number_end(monkeypatch):
+    """Ordinary single-page table windows (no chunk_metadata, or
+    page_start == page_end) must NOT get a page_number_end — regression guard
+    for backward compatibility."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "TABLE_CHILD_SEARCH_ENABLED", True)
+
+    child_rows = [
+        _child_row("c1", "table-single", 0.10, page=2, chunk_metadata=None),
+        _child_row("c2", "table-single-2", 0.11, page=5,
+                   chunk_metadata={"page_start": 5, "page_end": 5}),
+    ]
+    conn, cur = _make_conn_with_child_rows(child_rows)
+
+    results = rs._query_table_store(conn, _embedding(), None, None, 15)
+
+    by_id = {r.chunk_id: r for r in results}
+    assert by_id["c1"].page_number == 2
+    assert by_id["c1"].page_number_end is None
+    assert by_id["c2"].page_number == 5
+    assert by_id["c2"].page_number_end is None
+
+
+def test_chunk_metadata_as_json_string_is_handled(monkeypatch):
+    """chunk_metadata may come back as a raw JSON string in some driver
+    configurations — must be parsed defensively, not raise or silently drop."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "TABLE_CHILD_SEARCH_ENABLED", True)
+
+    child_rows = [
+        _child_row("c1", "table-str-meta", 0.10, page=4,
+                   chunk_metadata='{"page_start": 4, "page_end": 6}'),
+    ]
+    conn, cur = _make_conn_with_child_rows(child_rows)
+
+    results = rs._query_table_store(conn, _embedding(), None, None, 15)
+
+    assert results[0].page_number == 4
+    assert results[0].page_number_end == 6
+
+
+def test_malformed_chunk_metadata_degrades_gracefully(monkeypatch):
+    """A malformed chunk_metadata value must not raise — degrades to 'no page
+    range info' (page_number_end=None) instead of crashing retrieval."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "TABLE_CHILD_SEARCH_ENABLED", True)
+
+    child_rows = [
+        _child_row("c1", "table-bad-meta", 0.10, page=7, chunk_metadata="not-json"),
+    ]
+    conn, cur = _make_conn_with_child_rows(child_rows)
+
+    results = rs._query_table_store(conn, _embedding(), None, None, 15)
+
+    assert results[0].page_number == 7
+    assert results[0].page_number_end is None
+
+
+def test_multi_window_cap_respected_on_continuation_merged_table(monkeypatch):
+    """A continuation-merged table (many rows -> many windows, each carrying a
+    page_start/page_end range) must still respect
+    TABLE_MAX_WINDOWS_PER_QUERY_RESULT exactly as a normal table does — the cap
+    operates generically per table_id regardless of how many source pages the
+    underlying table_store row was merged from."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "TABLE_CHILD_SEARCH_ENABLED", True)
+    monkeypatch.setattr(settings, "TABLE_MAX_WINDOWS_PER_QUERY_RESULT", 2)
+
+    # Simulate a 70-row, 3-page continuation-merged table chunked into many
+    # windows, each stamped with its own page_start/page_end sub-range.
+    child_rows = [
+        _child_row("w1", "table-merged", 0.05, chunk_metadata={"page_start": 1, "page_end": 1}),
+        _child_row("w2", "table-merged", 0.06, chunk_metadata={"page_start": 1, "page_end": 2}),
+        _child_row("w3", "table-merged", 0.07, chunk_metadata={"page_start": 2, "page_end": 2}),
+        _child_row("w4", "table-merged", 0.08, chunk_metadata={"page_start": 2, "page_end": 3}),
+        _child_row("w5", "table-merged", 0.09, chunk_metadata={"page_start": 3, "page_end": 3}),
+    ]
+    conn, cur = _make_conn_with_child_rows(child_rows)
+
+    results = rs._query_table_store(conn, _embedding(), None, None, 15)
+
+    # Cap still applies: only the 2 closest windows survive, regardless of the
+    # much larger candidate pool a continuation-merged table can produce.
+    assert len(results) == 2
+    assert {r.chunk_id for r in results} == {"w1", "w2"}
+    # And each surviving window still carries its own correct page range.
+    by_id = {r.chunk_id: r for r in results}
+    assert by_id["w1"].page_number == 1 and by_id["w1"].page_number_end is None
+    assert by_id["w2"].page_number == 1 and by_id["w2"].page_number_end == 2
+
+
+# ── 5. Citation layer — page_number_end threading (query.py) ───────────────
+
+def test_citation_exposes_page_number_end_for_continuation_merged_chunk():
+    from app.api.routes.query import _citation_from_chunk
+    from app.services.retriever_service import RetrievedChunk
+
+    chunk = RetrievedChunk(
+        chunk_id="c1", document_id="doc-1", text="row data",
+        store_type="table", distance=0.1,
+        document_filename="report.pdf", document_type="financial",
+        page_number=1, page_number_end=3,
+    )
+    citation = _citation_from_chunk(chunk, bucket="documents")
+    assert citation.page_number == 1
+    assert citation.page_number_end == 3
+
+
+def test_citation_page_number_end_none_for_ordinary_chunk_no_regression():
+    """An ordinary (non-continuation) chunk must have page_number_end=None in
+    its citation — confirms the new field is fully backward compatible."""
+    from app.api.routes.query import _citation_from_chunk
+    from app.services.retriever_service import RetrievedChunk
+
+    chunk = RetrievedChunk(
+        chunk_id="c2", document_id="doc-1", text="a normal paragraph",
+        store_type="vector", distance=0.2,
+        document_filename="policy.pdf", document_type="policy",
+        page_number=4,
+    )
+    citation = _citation_from_chunk(chunk, bucket="documents")
+    assert citation.page_number == 4
+    assert citation.page_number_end is None
+
+
+# ── 6. source_image_id lineage on continuation-merged tables ───────────────
+#
+# Per Phase 1's design, source_image_id lives on the table_store row itself
+# (pointing at the FIRST fragment's crop image for a merged table) and is set
+# once at storage time. The retriever never touches or derives it — it isn't
+# even selected in the table SELECT lists above. This test simply documents
+# that RetrievedChunk has no source_image_id field to keep in sync (nothing
+# for the retriever to break here), matching the integration report's Task 4.
+
+def test_retrieved_chunk_has_no_source_image_id_field_by_design():
+    from app.services.retriever_service import RetrievedChunk
+    import dataclasses
+
+    field_names = {f.name for f in dataclasses.fields(RetrievedChunk)}
+    assert "source_image_id" not in field_names

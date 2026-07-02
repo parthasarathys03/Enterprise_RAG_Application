@@ -273,11 +273,16 @@ def _store_tables(
             from app.services.table_enrichment import enrich_table
             enrichment = enrich_table(table.headers, table.rows, table.caption)
 
-        # Merged-cell span metadata (document_parser._detect_merged_cells),
+        # Merged-cell span metadata (document_parser._detect_merged_cells) and
+        # multi-page continuation metadata (document_parser._merge_continued_tables),
         # preserved as-is in the pre-existing table_metadata JSONB column —
-        # additive, no migration needed. Nothing downstream reads this yet;
-        # it's forward-compatible capture only (deferred typed span model).
-        table_metadata_json = json.dumps(getattr(table, "table_metadata", None) or {})
+        # additive, no migration needed. Nothing downstream reads the merged-cell
+        # part yet; it's forward-compatible capture only (deferred typed span model).
+        table_metadata_dict = dict(getattr(table, "table_metadata", None) or {})
+        row_page_numbers = getattr(table, "row_page_numbers", None)
+        if row_page_numbers is not None:
+            table_metadata_dict["row_page_numbers"] = row_page_numbers
+        table_metadata_json = json.dumps(table_metadata_dict)
 
         rows.append((
             document_id,

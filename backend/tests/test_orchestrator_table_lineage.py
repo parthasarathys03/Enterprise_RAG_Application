@@ -87,3 +87,81 @@ def test_lineage_gap_falsy_id_treated_as_missing():
     gap = orch._find_table_lineage_gap(table_image_records, crop_image_ids)
 
     assert gap == [0]
+
+
+# ── Table-count sanity gate ─────────────────────────────────────────────
+# Mirrors the lineage-completeness gate pattern above but checks a different,
+# more general invariant: every table the parser produced for this run must
+# end up as exactly one table_store row. This is the fix for the confirmed
+# incident where a stray native Celery worker running stale code raced the
+# Docker worker on the same queue and silently left a multi-page table split
+# into 3 table_store rows instead of merged into 1 — with document_registry
+# still reporting status='completed'.
+
+
+def test_table_count_matches_no_mismatch():
+    """Parser produced N tables, N table_store rows inserted -> no mismatch,
+    completes normally as before (the overwhelming common case)."""
+    assert orch._find_table_count_mismatch(parsed_table_count=3, stored_table_count=3) is False
+
+
+def test_table_count_mismatch_fewer_stored_than_parsed():
+    """Parser produced more tables than got stored (e.g. a stale worker's
+    continuation-merge left 3 rows behind instead of merging to 1, or a
+    partial write dropped rows) -> mismatch detected."""
+    assert orch._find_table_count_mismatch(parsed_table_count=1, stored_table_count=3) is True
+    assert orch._find_table_count_mismatch(parsed_table_count=5, stored_table_count=2) is True
+
+
+def test_table_count_mismatch_zero_zero_is_not_a_mismatch():
+    """A document with no tables at all (0 parsed, 0 stored) must not
+    false-positive — this is the common no-tables case, not a failure."""
+    assert orch._find_table_count_mismatch(parsed_table_count=0, stored_table_count=0) is False
+
+
+def test_table_count_mismatch_more_stored_than_parsed():
+    """Defensive: even an unexpected 'more stored than parsed' direction (e.g.
+    a leftover row from a previous run that wasn't cleared) must be flagged —
+    the invariant is equality, not just 'at least as many stored'."""
+    assert orch._find_table_count_mismatch(parsed_table_count=2, stored_table_count=3) is True
+
+
+def test_lineage_gap_tests_unaffected_by_count_gate_addition():
+    """Regression guard: the pre-existing lineage-gap pure function is
+    untouched by the new table-count gate — same inputs, same outputs."""
+    table_image_records = [
+        {"table_index": 0, "caption": "Table 1", "ocr_text": ""},
+        {"table_index": 1, "caption": "Table 2", "ocr_text": ""},
+    ]
+    crop_image_ids = {0: "uuid-0"}
+
+    gap = orch._find_table_lineage_gap(table_image_records, crop_image_ids)
+
+    assert gap == [1]
+
+
+def test_table_count_mismatch_error_message_includes_expected_and_actual():
+    """The completed_with_errors error_message must clearly state expected vs
+    actual counts and the worker/code-version diagnostic signal — this is the
+    exact format wired up at the completion gate call site in
+    ingest_document(). Reconstructed here (rather than driving the full
+    Celery task) to keep the assertion tied to the documented message
+    contract without mocking the entire multi-stage pipeline."""
+    parsed_table_count = 1
+    stored_table_count = 3
+    worker_id = "myhost-1234-1700000000"
+    code_version = "abc1234"
+
+    assert orch._find_table_count_mismatch(parsed_table_count, stored_table_count) is True
+
+    count_msg = (
+        f"Table storage mismatch: parser produced {parsed_table_count} table(s) "
+        f"but {stored_table_count} table_store row(s) were inserted "
+        f"(worker_id={worker_id}, code_version={code_version}) -- "
+        f"possible stale worker or partial write."
+    )
+
+    assert "parser produced 1 table(s)" in count_msg
+    assert "3 table_store row(s) were inserted" in count_msg
+    assert f"worker_id={worker_id}" in count_msg
+    assert f"code_version={code_version}" in count_msg

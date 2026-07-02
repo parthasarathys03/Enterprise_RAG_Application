@@ -156,6 +156,17 @@ def build_row_windows(
             meta["oversized"] = True
             meta["parent_row_count"] = table.table_metadata.get("row_count")
 
+        # Multi-page continuation tables (document_parser._merge_continued_tables)
+        # carry a per-row page array; record which page(s) this window's row
+        # range spans so a chunk can be traced back to its source page(s) even
+        # after the fragments were merged into one logical table upstream.
+        row_page_numbers = getattr(table, "row_page_numbers", None)
+        if row_page_numbers:
+            page_slice = row_page_numbers[row_start:row_end + 1]
+            if page_slice:
+                meta["page_start"] = page_slice[0]
+                meta["page_end"] = page_slice[-1]
+
         chunks.append(TableRowChunk(
             table_index=table.table_index,
             chunk_index=chunk_index,

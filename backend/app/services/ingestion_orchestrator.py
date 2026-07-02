@@ -19,6 +19,7 @@ import traceback
 from pathlib import Path
 
 from app.core.background_tasks import celery_app
+from app.core.worker_identity import CODE_VERSION, WORKER_ID
 from app.db.repositories import document_registry as doc_repo
 from app.db.repositories import ingestion_jobs as job_repo
 from app.services.supabase_storage import upload_file
@@ -31,6 +32,24 @@ try:
     warmup()
 except Exception as _warmup_err:
     logger.warning("Embedding model warmup failed: %s", _warmup_err)
+
+
+def _stamp_worker_identity(job_id: str, document_id: str) -> None:
+    """Best-effort: stamp ingestion_jobs.worker_id/code_version for this job.
+
+    Defensive by design (fix for the stale-native-worker incident): if
+    migration 015 hasn't been applied yet on some environment (columns don't
+    exist) or the DB write fails for any other reason, log a warning and
+    move on — this must never fail or delay the ingestion job itself.
+    """
+    try:
+        job_repo.update_job(job_id, "parsing", progress=0,
+                             worker_id=WORKER_ID, code_version=CODE_VERSION)
+    except Exception as exc:
+        logger.warning(
+            "[%s] worker/code-version stamp failed (non-fatal — likely migration "
+            "015 not yet applied): %s", document_id, exc,
+        )
 
 
 @celery_app.task(bind=True, max_retries=2, default_retry_delay=30)
@@ -89,7 +108,10 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         local_path = str(temp_file)
 
         # ── Stage 1: PARSING ─────────────────────────────────
-        job_repo.update_job(job_id, "parsing", progress=0)
+        # Stamp worker_id/code_version as early as possible (migration 015) so
+        # even a job that fails partway still shows which worker/version
+        # touched it — see _stamp_worker_identity for the fail-open guard.
+        _stamp_worker_identity(job_id, document_id)
         doc_repo.update_status(document_id, "parsing")
         t0 = time.monotonic()
 
@@ -587,6 +609,17 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         # failure must not be reported as a clean "completed" — see
         # _find_table_lineage_gap for the pure-function detection logic.
         lineage_gap = _find_table_lineage_gap(table_image_records, crop_image_ids)
+
+        # Table-count sanity gate: a general storage-completeness invariant —
+        # every table the parser decided on for this run must produce exactly
+        # one table_store row. Catches silent structural corruption (e.g. a
+        # stale worker racing the live one on the same queue, partial writes)
+        # that the lineage gap above does not cover, since it only inspects
+        # crop-image registration, not table_store insert counts.
+        parsed_table_count = len(parsed_doc.tables)
+        stored_table_count = len(stored_ids.get("table_store", []))
+        table_count_mismatch = _find_table_count_mismatch(parsed_table_count, stored_table_count)
+
         if lineage_gap:
             lineage_msg = (
                 f"Table image lineage incomplete for table_index {lineage_gap}: "
@@ -599,6 +632,20 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                 document_id, "completed_with_errors",
                 error_stage="storing",
                 error_message=lineage_msg[:500],
+            )
+        elif table_count_mismatch:
+            count_msg = (
+                f"Table storage mismatch: parser produced {parsed_table_count} table(s) "
+                f"but {stored_table_count} table_store row(s) were inserted "
+                f"(worker_id={WORKER_ID}, code_version={CODE_VERSION}) -- "
+                f"possible stale worker or partial write."
+            )
+            logger.error("[%s] %s", document_id, count_msg)
+            job_repo.update_job(job_id, "error", error_message=count_msg)
+            doc_repo.update_status(
+                document_id, "completed_with_errors",
+                error_stage="storing",
+                error_message=count_msg[:500],
             )
         else:
             job_repo.update_job(job_id, "done", progress=100)
@@ -726,6 +773,19 @@ def _find_table_lineage_gap(table_image_records: list[dict], crop_image_ids: dic
         if not crop_image_ids.get(table_index):
             gap.append(table_index)
     return gap
+
+
+def _find_table_count_mismatch(parsed_table_count: int, stored_table_count: int) -> bool:
+    """Return True when the parser's final table count and the number of
+    table_store rows actually inserted for this run disagree.
+
+    General storage-completeness invariant (not multi-page-continuation
+    specific): every table the parser decided on must produce exactly one
+    table_store row. 0 parsed / 0 stored is a match, not a mismatch — the
+    overwhelming common case (documents with tables, N parsed == N stored)
+    must never false-positive.
+    """
+    return parsed_table_count != stored_table_count
 
 
 def _is_permanent_error(exc: Exception) -> bool:

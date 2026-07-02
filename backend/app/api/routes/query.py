@@ -66,6 +66,11 @@ class CitationItem(BaseModel):
     store_type: str
     relevance_score: float
     page_number: Optional[int] = None
+    # Multi-page continuation tables (Phase 1 merge + hybrid-retrieval Phase 2
+    # threading): the last page a table row-window spans, when different from
+    # page_number (the start page). None for every non-table citation and for
+    # ordinary single-page table windows — backward-compatible default.
+    page_number_end: Optional[int] = None
     section_title: Optional[str] = None
     clause_type: Optional[str] = None
     risk_level: Optional[str] = None
@@ -121,6 +126,7 @@ def _citation_from_chunk(c, bucket: str) -> "CitationItem":
         store_type=c.store_type,
         relevance_score=round(c.relevance_score, 4),
         page_number=c.page_number,
+        page_number_end=getattr(c, "page_number_end", None),
         section_title=c.section_title,
         clause_type=c.clause_type,
         risk_level=c.risk_level,
@@ -144,6 +150,48 @@ class QueryResponse(BaseModel):
     processing_time_seconds: float
     notes: Optional[str] = None
     agentic_stats: Optional[dict] = None
+    # Phase 2 (additive, optional): exact structured table query result
+    # (SUM/AVG/COUNT/MIN/MAX or exact row/column lookup), populated only when
+    # STRUCTURED_QUERY_ENABLED and the query was recognized as such by
+    # table_query_engine.try_structured_query(). None/absent for every
+    # ordinary semantic query — no behavior change otherwise.
+    structured_result: Optional[dict] = None
+
+
+def _try_structured_query(req: "QueryRequest") -> Optional[dict]:
+    """Gate + call table_query_engine.try_structured_query(). Returns None
+    (and never raises) when the feature is disabled or nothing is recognized,
+    so callers can treat this as a pure additive best-effort step."""
+    if not settings.STRUCTURED_QUERY_ENABLED:
+        return None
+    try:
+        from app.services.table_query_engine import try_structured_query
+        return try_structured_query(
+            req.query,
+            document_id=req.document_id,
+            document_types=req.document_types,
+        )
+    except Exception as exc:
+        logger.warning("Structured query engine failed (non-fatal): %s", exc)
+        return None
+
+
+def _format_structured_fact(structured: dict) -> str:
+    """Render the structured result as an authoritative computed-fact prefix
+    for the synthesis prompt, so Gemma can cite it directly instead of
+    estimating from retrieved text."""
+    op = structured.get("operation")
+    column = structured.get("column")
+    value = structured.get("value")
+    filter_desc = structured.get("filter_description") or ""
+    row_count = structured.get("row_count_considered")
+
+    if op == "LOOKUP":
+        summary = f"{column} = {value} ({filter_desc})"
+    else:
+        summary = f"{op}({column}) = {value} across {row_count} rows ({filter_desc})"
+
+    return f"Exact computed result (structured query): {summary}"
 
 
 @router.post("/query", response_model=QueryResponse)
@@ -345,10 +393,22 @@ async def query_documents(req: QueryRequest):
 
         stores_searched = list({c.store_type for c in retrieved})
 
+    # ── Structured table query (Phase 2, additive) ───────────────────────────
+    # Runs alongside retrieval/rerank above — never replaces it. When it
+    # recognizes an exact aggregate/lookup intent, its computed fact is
+    # prefixed onto the synthesis query so Gemma can cite the exact number
+    # instead of estimating from retrieved text. When it returns None
+    # (feature disabled or intent not recognized), synthesis_query stays
+    # byte-identical to req.query — no behavior change.
+    structured_result = await asyncio.to_thread(_try_structured_query, req)
+    synthesis_query = req.query
+    if structured_result is not None:
+        synthesis_query = f"{_format_structured_fact(structured_result)}\n\n{req.query}"
+
     # ── Synthesis — same for both paths ──────────────────────────────────────
     try:
         _t = time.time()
-        synthesis = await synthesis_service.synthesize(req.query, final_chunks)
+        synthesis = await synthesis_service.synthesize(synthesis_query, final_chunks)
         logger.info("STAGE synthesize: %.2fs", time.time() - _t)
     except Exception as e:
         logger.exception("Synthesis failed")
@@ -381,6 +441,7 @@ async def query_documents(req: QueryRequest):
         processing_time_seconds=round(time.time() - start, 2),
         notes=synthesis.get("notes"),
         agentic_stats=agentic_stats,
+        structured_result=structured_result,
     )
 
 
@@ -593,6 +654,12 @@ async def query_documents_stream(req: QueryRequest):
         bucket = settings.SUPABASE_STORAGE_BUCKET
         citations = [_citation_from_chunk(c, bucket) for c in final_chunks]
 
+    # ── Structured table query (Phase 2, additive) — same as /query ─────────
+    structured_result = await asyncio.to_thread(_try_structured_query, req)
+    synthesis_query = req.query
+    if structured_result is not None:
+        synthesis_query = f"{_format_structured_fact(structured_result)}\n\n{req.query}"
+
     async def _stream():
         # Python async generators forbid `yield` inside `finally` (SyntaxError).
         # Use a flag instead so the done event is always sent after try/except.
@@ -601,7 +668,7 @@ async def query_documents_stream(req: QueryRequest):
         # before the first token arrives.
         yield f"data: {_json.dumps({'type': 'synthesis_start', 'model': settings.GEMMA4_MODEL_NAME, 'max_tokens': settings.GEMMA4_MAX_TOKENS, 'chunks_used': len(final_chunks), 'stores_searched': stores_searched})}\n\n"
         try:
-            async for token in synthesis_service.synthesize_stream(req.query, final_chunks):
+            async for token in synthesis_service.synthesize_stream(synthesis_query, final_chunks):
                 yield f"data: {_json.dumps({'type': 'token', 'text': token})}\n\n"
         except Exception:
             logger.exception("Streaming synthesis error")
@@ -623,6 +690,7 @@ async def query_documents_stream(req: QueryRequest):
             "query": req.query,
             "processing_time_seconds": round(time.time() - start, 2),
             "notes": None if synthesis_ok else "Synthesis error — citations shown below.",
+            "structured_result": structured_result,
         }
         yield f"data: {_json.dumps(done_payload)}\n\n"
         yield "data: [DONE]\n\n"

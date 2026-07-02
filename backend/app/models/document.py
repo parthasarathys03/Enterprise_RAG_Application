@@ -45,6 +45,13 @@ class ExtractedTable:
     # Populated by _parse_non_pdf for oversized sheets (feature 1.2).
     # e.g. {"oversized": True, "row_count": 12000}
     table_metadata: dict = field(default_factory=dict)
+    # Multi-page continuation merging (document_parser._merge_continued_tables):
+    # parallel array to `rows` giving the originating page number for each row.
+    # None for the common single-page case (full backward compatibility — every
+    # existing reader of `page_number` for the whole table is unaffected). Only
+    # populated when this ExtractedTable is the result of merging 2+ consecutive
+    # per-page table fragments that Docling split a single logical table into.
+    row_page_numbers: Optional[list[int]] = None
 
 
 @dataclass

@@ -173,6 +173,12 @@ class Settings(BaseSettings):
     TABLE_MAX_WINDOWS_PER_QUERY_RESULT: int = 2
     # Enable ANN search over table_chunk_store (child) instead of parent-only table_store
     TABLE_CHILD_SEARCH_ENABLED: bool = True
+    # Exact structured table query engine (Phase 2, additive) — rule-based
+    # SUM/AVG/COUNT/MIN/MAX + exact row/column lookup over table_store.json_data,
+    # run ALONGSIDE (never instead of) the semantic retrieval+synthesis path.
+    # False disables the feature entirely: try_structured_query is never called
+    # and response.structured_result stays absent — zero behavior change.
+    STRUCTURED_QUERY_ENABLED: bool = True
 
     # ── Staged ingestion (Feature 1.6) ────────────────────────
     # Master flag — False (default) keeps the original monolithic ingest_document
