@@ -493,6 +493,13 @@ def _extract_tables(doc, page_offset: int = 0, table_index_start: int = 0) -> li
                 table_png, _, _ = _pil_to_png_bytes(tpil)
         except Exception:
             table_png = None
+        # Merged-cell span detection (deferred item, table-store enterprise
+        # follow-up — see table_reconstruction._grid_wellformed): captured
+        # here from Docling's raw table_cells (the dense `grid` used above
+        # always reports uniform row widths, so it can never itself surface
+        # span info) and preserved in table_metadata for the faithfulness
+        # gate and future consumers.
+        span_info = _detect_merged_cells(table)
         tables.append(ExtractedTable(
             # Contiguous index even when earlier tables were skipped.
             table_index=table_index_start + len(tables),
@@ -504,6 +511,7 @@ def _extract_tables(doc, page_offset: int = 0, table_index_start: int = 0) -> li
             raw_text=_table_to_text(headers, rows),
             markdown_text=_table_to_markdown(headers, rows),
             image_png_bytes=table_png,
+            table_metadata={"merged_cells": span_info} if span_info["has_merged_cells"] else {},
         ))
     return tables
 
@@ -757,6 +765,57 @@ def _parse_table_data(table) -> tuple[list[str], list[list[str]]]:
         return headers, rows
     except Exception:
         return [], []
+
+
+def _detect_merged_cells(table) -> dict:
+    """Inspect Docling's raw ``table.data.table_cells`` (NOT the dense ``grid``
+    property, which duplicates a spanned cell's text into every position it
+    covers and therefore always reports uniform row widths). ``table_cells``
+    retains the true ``row_span``/``col_span`` Docling's TableFormer assigned,
+    so this is the only place genuine merged-cell geometry is still visible.
+
+    Returns a small, JSON-safe summary (never raises — fail-open to "no span
+    info" so a Docling version without these fields, or any parsing hiccup,
+    never breaks table extraction):
+      {
+        "has_merged_cells": bool,
+        "max_row_span": int,
+        "max_col_span": int,
+        "spanned_cell_count": int,
+      }
+    Absence of the ``table_cells``/span attributes (e.g. older Docling, or a
+    non-PDF table shape) yields ``has_merged_cells: False`` rather than an
+    error — callers must treat that as "unknown", not "confirmed simple".
+    """
+    summary = {
+        "has_merged_cells": False,
+        "max_row_span": 1,
+        "max_col_span": 1,
+        "spanned_cell_count": 0,
+    }
+    try:
+        cells = table.data.table_cells
+    except Exception:
+        return summary
+    if not cells:
+        return summary
+
+    spanned = 0
+    max_row_span = 1
+    max_col_span = 1
+    for cell in cells:
+        row_span = int(getattr(cell, "row_span", 1) or 1)
+        col_span = int(getattr(cell, "col_span", 1) or 1)
+        max_row_span = max(max_row_span, row_span)
+        max_col_span = max(max_col_span, col_span)
+        if row_span > 1 or col_span > 1:
+            spanned += 1
+
+    summary["has_merged_cells"] = spanned > 0
+    summary["max_row_span"] = max_row_span
+    summary["max_col_span"] = max_col_span
+    summary["spanned_cell_count"] = spanned
+    return summary
 
 
 def _table_to_text(headers: list[str], rows: list[list[str]]) -> str:

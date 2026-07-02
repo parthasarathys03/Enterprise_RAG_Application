@@ -469,7 +469,9 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
     that have no children (tiny/image-derived tables with empty json_data).
 
     Result deduplication: multiple windows from the same table_id are collapsed
-    to the best-distance window so one wide table can't flood the pool.
+    to the top-K best-distance windows (K = settings.TABLE_MAX_WINDOWS_PER_QUERY_RESULT,
+    default 2) so one wide table can't flood the pool, while still allowing more
+    than one genuinely relevant row-window from the same table to survive.
     When TABLE_CHILD_SEARCH_ENABLED is False, the original parent-only ANN path
     is used unchanged.
 
@@ -523,9 +525,11 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
         cur.execute(child_sql, child_params)
         child_rows = cur.fetchall()
 
-    # Build child results, then dedup by table_id keeping best (lowest) distance
-    child_chunks: list[RetrievedChunk] = []
-    seen_table_ids: dict[str, RetrievedChunk] = {}  # table_id → best chunk so far
+    # Build child results, then dedup by table_id keeping the top-K best
+    # (lowest) distance windows per table, instead of only the single best.
+    max_windows_per_table = max(1, _cfg.TABLE_MAX_WINDOWS_PER_QUERY_RESULT)
+    windows_by_table_id: dict[str, list[RetrievedChunk]] = {}  # table_id → windows seen so far (unsorted)
+    seen_table_ids: set = set()
 
     for r in child_rows:
         chunk = RetrievedChunk(
@@ -537,11 +541,13 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
             store_type="table",
         )
         table_id = r[11]
-        prior = seen_table_ids.get(table_id)
-        if prior is None or chunk.distance < prior.distance:
-            seen_table_ids[table_id] = chunk
+        seen_table_ids.add(table_id)
+        windows_by_table_id.setdefault(table_id, []).append(chunk)
 
-    child_chunks = list(seen_table_ids.values())
+    child_chunks: list[RetrievedChunk] = []
+    for table_id, windows in windows_by_table_id.items():
+        windows.sort(key=lambda c: c.distance)
+        child_chunks.extend(windows[:max_windows_per_table])
 
     # ── Fallback parent ANN for tables with 0 children ────────────────────────
     # These are tables inserted via image-crop OCR or tiny tables that produced

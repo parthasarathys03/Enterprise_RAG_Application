@@ -228,3 +228,147 @@ def test_query_table_store_disabled_child_search_no_filters_unchanged(monkeypatc
     sql = cur.execute.call_args[0][0]
     for col in ("currency", "fiscal_year", "table_category", "has_numeric_data", "extraction_quality"):
         assert col not in sql
+
+
+# ── 3. Multi-window-per-table dedup (top-K instead of top-1) ───────────────
+#
+# child_sql SELECT list (see _query_table_store):
+#   0 chunk_id, 1 document_id, 2 serialized_text, 3 page_number, 4 markdown_text,
+#   5 distance, 6 filename, 7 document_type, 8 storage_path, 9 storage_bucket,
+#   10 bbox, 11 table_id
+
+def _child_row(chunk_id, table_id, distance, page=1):
+    return (chunk_id, "doc-1", f"text-{chunk_id}", page, "md", distance,
+            "file.pdf", "financial", "path", "bucket", None, table_id)
+
+
+def _make_conn_with_child_rows(child_rows):
+    """First cursor.execute()/fetchall() call (child JOIN) returns child_rows;
+    the second call (parent-only fallback) returns no rows, so no parent
+    windows get appended and we can assert purely on child-window dedup
+    behaviour."""
+    cur = MagicMock()
+    cur.fetchall.side_effect = [child_rows, []]
+    cur.__enter__ = MagicMock(return_value=cur)
+    cur.__exit__ = MagicMock(return_value=False)
+    conn = MagicMock()
+    conn.cursor.return_value = cur
+    return conn, cur
+
+
+def test_table_with_multiple_close_windows_returns_up_to_cap(monkeypatch):
+    """A table with 3 genuinely close-distance windows should return up to the
+    configured cap (default 2), not just the single best one."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "TABLE_CHILD_SEARCH_ENABLED", True)
+    monkeypatch.setattr(settings, "TABLE_MAX_WINDOWS_PER_QUERY_RESULT", 2)
+
+    child_rows = [
+        _child_row("c1", "table-A", 0.10),
+        _child_row("c2", "table-A", 0.12),
+        _child_row("c3", "table-A", 0.15),
+    ]
+    conn, cur = _make_conn_with_child_rows(child_rows)
+
+    results = rs._query_table_store(conn, _embedding(), None, None, 15)
+
+    table_a_results = [r for r in results if r.chunk_id in ("c1", "c2", "c3")]
+    assert len(table_a_results) == 2
+    # Keeps the two lowest-distance windows (c1, c2), not c3.
+    assert {r.chunk_id for r in table_a_results} == {"c1", "c2"}
+
+
+def test_table_with_configured_cap_of_three(monkeypatch):
+    """Cap is configurable — with cap=3, all 3 close windows survive."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "TABLE_CHILD_SEARCH_ENABLED", True)
+    monkeypatch.setattr(settings, "TABLE_MAX_WINDOWS_PER_QUERY_RESULT", 3)
+
+    child_rows = [
+        _child_row("c1", "table-A", 0.10),
+        _child_row("c2", "table-A", 0.12),
+        _child_row("c3", "table-A", 0.15),
+    ]
+    conn, cur = _make_conn_with_child_rows(child_rows)
+
+    results = rs._query_table_store(conn, _embedding(), None, None, 15)
+
+    assert {r.chunk_id for r in results} == {"c1", "c2", "c3"}
+
+
+def test_table_with_one_relevant_window_no_padding_with_far_windows(monkeypatch):
+    """Backward compatibility: a table with 1 close window + others far away
+    still returns only what survives top-K-by-distance — this is not a
+    'pad up to cap regardless of relevance' behavior, just top-K per table.
+    Confirms the common case (only one truly good window) is unaffected in
+    spirit: the closest windows win, ordering by distance is preserved."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "TABLE_CHILD_SEARCH_ENABLED", True)
+    monkeypatch.setattr(settings, "TABLE_MAX_WINDOWS_PER_QUERY_RESULT", 2)
+
+    child_rows = [
+        _child_row("c1", "table-B", 0.05),   # only genuinely close window
+        _child_row("c2", "table-B", 0.90),   # far, but still top-2 by distance
+        _child_row("c3", "table-B", 0.95),   # far, excluded by cap
+    ]
+    conn, cur = _make_conn_with_child_rows(child_rows)
+
+    results = rs._query_table_store(conn, _embedding(), None, None, 15)
+
+    # Cap keeps 2 (c1, c2) — c3 dropped. No 3rd "padding" window appears.
+    assert len(results) == 2
+    assert {r.chunk_id for r in results} == {"c1", "c2"}
+    # Still sorted best-first.
+    assert results[0].chunk_id == "c1"
+
+
+def test_single_window_table_behavior_identical_to_before(monkeypatch):
+    """A table with exactly one window returns exactly that one window,
+    regardless of cap — no behavior change from the pre-fix single-window
+    dedup for the common case."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "TABLE_CHILD_SEARCH_ENABLED", True)
+    monkeypatch.setattr(settings, "TABLE_MAX_WINDOWS_PER_QUERY_RESULT", 2)
+
+    child_rows = [_child_row("only1", "table-C", 0.20)]
+    conn, cur = _make_conn_with_child_rows(child_rows)
+
+    results = rs._query_table_store(conn, _embedding(), None, None, 15)
+
+    assert len(results) == 1
+    assert results[0].chunk_id == "only1"
+
+
+def test_overall_top_k_cap_respected_across_multiple_tables(monkeypatch):
+    """Even though multiple tables may each contribute up to cap windows, the
+    final result list must still be truncated to top_k overall, sorted by
+    distance."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "TABLE_CHILD_SEARCH_ENABLED", True)
+    monkeypatch.setattr(settings, "TABLE_MAX_WINDOWS_PER_QUERY_RESULT", 2)
+
+    child_rows = [
+        _child_row("a1", "table-A", 0.05),
+        _child_row("a2", "table-A", 0.06),
+        _child_row("b1", "table-B", 0.07),
+        _child_row("b2", "table-B", 0.08),
+        _child_row("c1", "table-C", 0.09),
+        _child_row("c2", "table-C", 0.10),
+    ]
+    conn, cur = _make_conn_with_child_rows(child_rows)
+
+    top_k = 3
+    results = rs._query_table_store(conn, _embedding(), None, None, top_k)
+
+    assert len(results) == top_k
+    # Must be the 3 globally closest windows, in ascending distance order.
+    assert [r.chunk_id for r in results] == ["a1", "a2", "b1"]
+    assert results == sorted(results, key=lambda r: r.distance)
+
+
+def test_default_cap_is_two(monkeypatch):
+    """Sanity check on the shipped default: TABLE_MAX_WINDOWS_PER_QUERY_RESULT
+    defaults to 2 (not reverting to the old hard 1-per-table behavior, and not
+    left unbounded)."""
+    from app.config import settings
+    assert settings.TABLE_MAX_WINDOWS_PER_QUERY_RESULT == 2

@@ -53,6 +53,22 @@ _NUMERIC_TOKEN_RE = re.compile(
 # before rejecting the VLM output outright.
 _FAITHFULNESS_TOLERANCE = 0.2
 
+# Middle-tier tolerance for tables Docling itself flagged as containing
+# genuine merged cells (row_span/col_span > 1 on table.data.table_cells — see
+# document_parser._detect_merged_cells). These are NOT "ragged" in the sense
+# _rows_consistent_width can see (Docling's own `grid` property duplicates a
+# spanned cell's text into every covered position, so the row grid this gate
+# receives is always uniform width even when spans are present). Historically
+# that meant a merged-cell table was silently treated exactly like a clean,
+# well-formed grid and got the STRICT (zero-tolerance) rule — backwards, since
+# merged-cell layouts are exactly where Docling's own extraction is weakest
+# (a spanned value can be mis-attributed to the wrong sub-row/column) and VLM
+# hallucination risk is highest. This tier sits strictly between the two:
+# tighter than the fully-loose 20% (that bucket is for genuinely empty/ragged
+# grids with no reliable structure at all), looser than zero-tolerance (the
+# Docling grid still has real duplicated-but-correct values worth protecting).
+_MERGED_CELL_TOLERANCE = 0.08
+
 
 def parse_vlm_table(structured_content: str) -> Optional[tuple[Optional[str], list[str], list[list[str]]]]:
     """Extract (title, headers, rows) from a VLM structured_content blob.
@@ -184,16 +200,32 @@ def faithfulness_ok(
     vlm_rows: list[list[str]],
     reference_text: str,
     docling_rows: list[list[str]] | None,
+    has_merged_cells: bool = False,
 ) -> tuple[bool, list[str]]:
     """Faithfulness gate: check whether the VLM's numeric tokens are all
     traceable to the reference (Docling rows unioned with crop OCR text).
 
     Returns (passed, issues). ``issues`` is empty when passed is True.
-    Tolerance: up to 20% of the VLM's numeric tokens may be "unseen" before
-    the table is rejected as (likely) hallucinated — UNLESS the Docling grid
-    was well-formed (consistent column counts across all rows), in which case
-    ANY unseen number rejects the VLM (a well-formed native grid is a strong,
-    trustworthy reference).
+
+    Three tolerance tiers, from strictest to loosest:
+      1. Well-formed Docling grid, NO detected merged cells -> STRICT. ANY
+         unseen number rejects the VLM (a clean native grid is the strongest,
+         most trustworthy reference).
+      2. Well-formed Docling grid (uniform row widths) but Docling itself
+         reported merged/spanned cells (``has_merged_cells=True``) -> MIDDLE
+         tier (``_MERGED_CELL_TOLERANCE``, 8%). Docling's dense grid always
+         reports uniform widths even when cells are spanned (a spanned
+         value's text is duplicated into every covered position by Docling's
+         own `grid` property), so a merged-cell table looks "well-formed" to
+         ``_rows_consistent_width`` while actually being the shape Docling's
+         extraction handles least reliably — exactly where VLM hallucination
+         risk is highest. It gets more scrutiny than a clean grid, but not
+         the zero-tolerance rule, since a legitimately-duplicated value can
+         make a faithful VLM re-transcription look like it "repeats" a number
+         in a way that superficially resembles hallucination.
+      3. Docling grid empty/ragged, no merged-cell signal -> LOOSE tier
+         (``_FAITHFULNESS_TOLERANCE``, 20%) — no reliable native structure to
+         check against at all.
     """
     vlm_numbers = _numeric_tokens(vlm_rows)
     if not vlm_numbers:
@@ -206,14 +238,26 @@ def faithfulness_ok(
         return True, []
 
     docling_wellformed = _rows_consistent_width(docling_rows)
-    if docling_wellformed:
+    unseen_fraction = len(unseen) / len(vlm_numbers)
+
+    if docling_wellformed and not has_merged_cells:
         issues = [
             f"VLM introduced {len(unseen)} number(s) not in reference "
             f"(well-formed Docling grid present): {sorted(unseen)[:5]}"
         ]
         return False, issues
 
-    unseen_fraction = len(unseen) / len(vlm_numbers)
+    if docling_wellformed and has_merged_cells:
+        if unseen_fraction > _MERGED_CELL_TOLERANCE:
+            issues = [
+                f"VLM introduced {len(unseen)}/{len(vlm_numbers)} "
+                f"({unseen_fraction:.0%}) numeric token(s) not found in reference "
+                f"(merged-cell Docling grid, {_MERGED_CELL_TOLERANCE:.0%} tolerance): "
+                f"{sorted(unseen)[:5]}"
+            ]
+            return False, issues
+        return True, []
+
     if unseen_fraction > _FAITHFULNESS_TOLERANCE:
         issues = [
             f"VLM introduced {len(unseen)}/{len(vlm_numbers)} "
@@ -230,6 +274,7 @@ def reconcile_table(
     docling_rows: list[list[str]] | None,
     ocr_text: str,
     vlm_parsed: Optional[tuple[Optional[str], list[str], list[list[str]]]],
+    has_merged_cells: bool = False,
 ) -> dict:
     """Decide whether the VLM or Docling extraction should be canonical for a
     single table. Pure — no VLM calls, no DB, no ExtractedTable mutation.
@@ -264,7 +309,7 @@ def reconcile_table(
     _title, vlm_headers, vlm_rows = vlm_parsed
 
     # Rule 2: faithfulness gate.
-    passed, issues = faithfulness_ok(vlm_rows, ocr_text or "", docling_rows)
+    passed, issues = faithfulness_ok(vlm_rows, ocr_text or "", docling_rows, has_merged_cells)
     if not passed:
         return {
             "method": "pdf_grid",
@@ -365,8 +410,20 @@ def reconstruct_tables_with_vlm(
             logger.warning("table-crop VLM parse failed (table %s): %s", tidx, exc)
             vlm_parsed = None
 
+        # Merged-cell signal (document_parser._detect_merged_cells), fail-open
+        # to False when table_metadata is absent/malformed (e.g. test doubles
+        # in existing suites that don't set this attribute at all).
         try:
-            decision = reconcile_table(docling_headers, docling_rows, t.raw_text or "", vlm_parsed)
+            has_merged_cells = bool(
+                (getattr(t, "table_metadata", None) or {}).get("merged_cells", {}).get("has_merged_cells")
+            )
+        except Exception:
+            has_merged_cells = False
+
+        try:
+            decision = reconcile_table(
+                docling_headers, docling_rows, t.raw_text or "", vlm_parsed, has_merged_cells,
+            )
         except Exception as exc:  # fail-open: any reconciliation error keeps Docling
             logger.warning("table-crop reconciliation failed (table %s): %s", tidx, exc)
             decision = {

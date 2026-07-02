@@ -1,14 +1,19 @@
 from unittest.mock import patch
 
 import app.api.routes.health as health
-from app.config import settings
+from app.config import Settings, settings
 
 
 # ── config defaults ──────────────────────────────────────────────────
 
 def test_neo4j_config_defaults_safe():
-    # Disabled by default so nothing breaks until opted in.
-    assert settings.NEO4J_ENABLED is False
+    # Disabled by default so nothing breaks until opted in. Checked against the
+    # Settings class's declared default, not the live `settings` singleton —
+    # the singleton reflects whatever NEO4J_ENABLED is set to in the local/CI
+    # .env (e.g. true on dev machines running the Neo4j-enabled hybrid stack),
+    # which is a legitimate per-environment override, not a code regression.
+    default_field = Settings.model_fields["NEO4J_ENABLED"]
+    assert default_field.default is False
     assert settings.NEO4J_URI.startswith("bolt://")
     assert settings.NEO4J_USER == "neo4j"
 
