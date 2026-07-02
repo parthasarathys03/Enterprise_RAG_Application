@@ -185,6 +185,21 @@ def _is_numeric(s: str) -> bool:
         return False
 
 
+def _table_extraction_quality_bucket(confidence: float | None) -> str | None:
+    """Map a 0.0-1.0 confidence score to a coarse quality bucket (migration 014).
+
+    Mirrors storage_service._extraction_quality_bucket; kept local to this module
+    to avoid a storage_service <-> store_router import cycle. Returns None when no
+    confidence score is available."""
+    if confidence is None:
+        return None
+    if confidence >= 0.8:
+        return "high"
+    if confidence >= 0.5:
+        return "medium"
+    return "low"
+
+
 def _markdown_table(headers: list[str], rows: list[list[str]]) -> str:
     """Render a simple Markdown table from headers and rows."""
     if not headers and not rows:
@@ -422,6 +437,14 @@ class TableStoreHandler(StoreHandler):
         )
         metadata = _traceability(ctx)
 
+        # ── Write-time lineage (migration 014, Slice 2a) — first-class columns
+        # alongside the existing JSONB traceability (kept for backward-compat).
+        # ctx.image_id is the image_store UUID this table was reconstructed from,
+        # so extraction_method is always 'image_vlm' for image-derived rows. ──
+        extraction_method = "image_vlm"
+        extraction_quality = _table_extraction_quality_bucket(ctx.confidence)
+        provenance = json.dumps({"source": "image", "reason": ctx.reason})
+
         cur = conn.cursor()
         cur.execute(
             """
@@ -437,7 +460,9 @@ class TableStoreHandler(StoreHandler):
                  table_summary,
                  embedding,
                  table_metadata,
-                 from_image_store)
+                 from_image_store,
+                 source_image_id, extraction_method, extraction_quality,
+                 source_confidence, provenance)
             VALUES (
                 %s, %s, %s, %s, %s::jsonb,
                 %s, %s, %s::jsonb, %s,
@@ -450,7 +475,9 @@ class TableStoreHandler(StoreHandler):
                 %s,
                 %s::vector,
                 %s::jsonb,
-                TRUE
+                TRUE,
+                %s::uuid, %s, %s,
+                %s, %s::jsonb
             )
             """,
             (
@@ -479,6 +506,11 @@ class TableStoreHandler(StoreHandler):
                 table_summary,
                 embedding,
                 json.dumps(metadata),
+                ctx.image_id,
+                extraction_method,
+                extraction_quality,
+                ctx.confidence,
+                provenance,
             ),
         )
         return cur.rowcount

@@ -394,6 +394,56 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                     _r["structured_content"] = _a.get("structured_content", "")
                     _r["processing_status"] = "VLM_PROCESSED"
 
+        # Slice 2a (migration 014, write-time lineage): register the table-crop
+        # image_store rows BEFORE the table_store rows so their UUIDs already
+        # exist and can be threaded into _store_tables as source_image_id. This
+        # replaces the old post-hoc backfill (_ensure_table_crop_ocr_in_table_store,
+        # removed) which only ever fired when _store_tables hadn't already written
+        # the row — i.e. never, since _store_tables always runs for every table.
+        crop_image_ids: dict[int, str] = {}
+        if table_image_records:
+            try:
+                _ti_texts = [
+                    (r["caption"] or "") + ("\n" + r["ocr_text"][:200] if r["ocr_text"] else "")
+                    for r in table_image_records
+                ]
+                _ti_embs = embed_passages(_ti_texts)
+                crop_image_ids = store_table_crop_images(document_id, table_image_records, _ti_embs)
+            except Exception as _ti_exc:
+                logger.warning("[%s] table crop image_store registration failed (non-fatal): %s",
+                               document_id, _ti_exc)
+
+        # Build per-table lineage dicts (keyed by table_index) for _store_tables:
+        #   table_source_image_ids — the crop's image_store UUID (None if no crop
+        #     was uploaded/registered for that table).
+        #   table_extraction — {"method": "image_vlm"|"pdf_grid", "confidence": ...,
+        #     "provenance": {...}}. A table is 'image_vlm' only when the VLM
+        #     returned a structured_content blob that parse_vlm_table() actually
+        #     accepted as a usable table (same signal reconstruct_tables_with_vlm
+        #     used to decide whether to mutate parsed_doc.tables in place).
+        from app.services.table_reconstruction import parse_vlm_table
+        table_source_image_ids: dict[int, str | None] = {
+            t.table_index: crop_image_ids.get(t.table_index) for t in parsed_doc.tables
+        }
+        table_extraction: dict[int, dict] = {}
+        for t in parsed_doc.tables:
+            analysis = table_vlm_analyses.get(t.table_index)
+            vlm_used = bool(
+                analysis and parse_vlm_table(analysis.get("structured_content", ""))
+            )
+            if vlm_used:
+                table_extraction[t.table_index] = {
+                    "method": "image_vlm",
+                    "confidence": analysis.get("confidence"),
+                    "provenance": {"reconstructed": True, "source": "docling+vlm"},
+                }
+            else:
+                table_extraction[t.table_index] = {
+                    "method": "pdf_grid",
+                    "confidence": None,
+                    "provenance": {"reconstructed": False, "source": "docling"},
+                }
+
         stored_ids = store_chunks(
             document_id=document_id,
             document_type=router_result.document_type,
@@ -404,6 +454,8 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
             clause_embeddings=embeddings if legal_clauses else None,
             table_image_paths=table_image_paths,
             table_embeddings=table_embeddings if len(table_embeddings) > 0 else None,
+            table_source_image_ids=table_source_image_ids,
+            table_extraction=table_extraction,
         )
 
         # Stage 5a-ext: insert table child row-windows into table_chunk_store.
@@ -468,20 +520,9 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                 logger.warning("[%s] store_image_derived_chunks failed (non-fatal): %s",
                                document_id, _img_store_exc)
 
-        # Stage 5c: register table crop images in image_store.
-        # content_type='table', stored_in='table_store' — the table data is already
-        # in table_store from store_chunks(); we just need the image_store record.
-        if table_image_records:
-            try:
-                _ti_texts = [
-                    (r["caption"] or "") + ("\n" + r["ocr_text"][:200] if r["ocr_text"] else "")
-                    for r in table_image_records
-                ]
-                _ti_embs = embed_passages(_ti_texts)
-                store_table_crop_images(document_id, table_image_records, _ti_embs)
-            except Exception as _ti_exc:
-                logger.warning("[%s] table crop image_store registration failed (non-fatal): %s",
-                               document_id, _ti_exc)
+        # (Table-crop image_store rows were registered earlier — before store_chunks —
+        # so their UUIDs could be threaded into table_store.source_image_id. See the
+        # "Slice 2a" block above. The old post-store_chunks registration was removed.)
 
         stage_times["storing"] = time.monotonic() - t0
         job_repo.update_job(

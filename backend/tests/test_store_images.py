@@ -7,11 +7,63 @@ table crops are stamped "table_crop" separately in store_table_crop_images.
 """
 import os
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from app.services.storage_service import _image_rows
+
+
+def test_store_tables_writes_lineage_columns():
+    """Slice 2a: _store_tables writes source_image_id + extraction_method (+quality/
+    confidence/provenance) at insert time from the threaded dicts, and defaults to
+    'pdf_grid'/NULL when a table_index is absent from the dicts."""
+    import app.services.storage_service as svc
+
+    captured = {}
+
+    def fake_execute_values(cur, sql, rows, template=None, page_size=None, fetch=False):
+        captured["sql"] = sql
+        captured["rows"] = rows
+        return [(f"uuid-{i}",) for i in range(len(rows))]
+
+    @contextmanager
+    def fake_get_db():
+        conn = MagicMock()
+        cur = MagicMock()
+        cur.__enter__ = MagicMock(return_value=cur)
+        cur.__exit__ = MagicMock(return_value=False)
+        conn.cursor.return_value = cur
+        yield conn
+
+    tables = [
+        SimpleNamespace(table_index=0, caption="T0", page_number=1, bbox=None,
+                        raw_text="r0", markdown_text="m0", headers=["A"], rows=[["1"]]),
+        SimpleNamespace(table_index=1, caption="T1", page_number=2, bbox=None,
+                        raw_text="r1", markdown_text="m1", headers=["B"], rows=[["2"]]),
+    ]
+    parsed = SimpleNamespace(tables=tables)
+
+    with patch("app.services.storage_service.get_db", fake_get_db), \
+         patch("app.services.storage_service.psycopg2.extras.execute_values",
+               side_effect=fake_execute_values):
+        svc._store_tables(
+            "doc", parsed,
+            table_source_image_ids={0: "img-uuid-0"},          # table 1 omitted -> NULL
+            table_extraction={0: {"method": "image_vlm", "confidence": 0.9,
+                                  "provenance": {"reconstructed": True}}},
+        )
+
+    sql = captured["sql"]
+    assert "source_image_id" in sql and "extraction_method" in sql and "provenance" in sql
+    r0, r1 = captured["rows"]
+    # column order: ..., image_storage_path(14), embedding(15), source_image_id(16),
+    # extraction_method(17), extraction_quality(18), source_confidence(19), provenance(20)
+    assert r0[16] == "img-uuid-0" and r0[17] == "image_vlm"
+    assert r0[18] == "high" and r0[19] == 0.9          # bucket(0.9) == high
+    assert r1[16] is None and r1[17] == "pdf_grid"     # omitted table -> defaults
+    assert r1[19] is None
 
 
 def test_image_rows_shapes_and_serialization():
@@ -138,15 +190,16 @@ def test_store_table_crop_images_asset_role():
     embeddings = [MagicMock()]
 
     with patch("app.services.storage_service.get_db", fake_get_db), \
-         patch("app.db.repositories.image_store.insert_images", side_effect=fake_insert_images), \
-         patch.object(svc, "_ensure_table_crop_ocr_in_table_store"):
-        svc.store_table_crop_images("doc4", records, embeddings)
+         patch("app.db.repositories.image_store.insert_images", side_effect=fake_insert_images):
+        # Slice 2a: returns a {table_index: image_store_id} map; no _ensure_ backfill.
+        result = svc.store_table_crop_images("doc4", records, embeddings)
 
     rows = captured_rows["rows"]
     assert len(rows) == 1
     row = rows[0]
     assert len(row) == 21
     assert row[-1] == "table_crop"   # asset_role (migration 014), last column
+    assert isinstance(result, dict)  # returns the table_index -> image_store_id map
 
 
 @pytest.mark.slow
