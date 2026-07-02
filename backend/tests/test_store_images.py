@@ -1,13 +1,184 @@
-"""Tests for _image_rows tuple order matching the 16-column contract.
+"""Tests for _image_rows tuple order matching the 21-column contract.
 
 image_store is a PURE repository (migration 008): NO embedding column. The tuple
-is 16 columns and _image_rows takes (document_id, records) only.
+is 21 columns and _image_rows takes (document_id, records) only. asset_role
+(migration 014) is the last column and is always "figure" for _image_rows —
+table crops are stamped "table_crop" separately in store_table_crop_images.
 """
 import os
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from app.services.storage_service import _image_rows
+
+
+def test_store_tables_writes_lineage_columns():
+    """Slice 2a: _store_tables writes source_image_id + extraction_method (+quality/
+    confidence/provenance) at insert time from the threaded dicts, and defaults to
+    'pdf_grid'/NULL when a table_index is absent from the dicts."""
+    import app.services.storage_service as svc
+
+    captured = {}
+
+    def fake_execute_values(cur, sql, rows, template=None, page_size=None, fetch=False):
+        captured["sql"] = sql
+        captured["rows"] = rows
+        return [(f"uuid-{i}",) for i in range(len(rows))]
+
+    @contextmanager
+    def fake_get_db():
+        conn = MagicMock()
+        cur = MagicMock()
+        cur.__enter__ = MagicMock(return_value=cur)
+        cur.__exit__ = MagicMock(return_value=False)
+        conn.cursor.return_value = cur
+        yield conn
+
+    tables = [
+        SimpleNamespace(table_index=0, caption="T0", page_number=1, bbox=None,
+                        raw_text="r0", markdown_text="m0", headers=["A"], rows=[["1"]]),
+        SimpleNamespace(table_index=1, caption="T1", page_number=2, bbox=None,
+                        raw_text="r1", markdown_text="m1", headers=["B"], rows=[["2"]]),
+    ]
+    parsed = SimpleNamespace(tables=tables)
+
+    with patch("app.services.storage_service.get_db", fake_get_db), \
+         patch("app.services.storage_service.psycopg2.extras.execute_values",
+               side_effect=fake_execute_values):
+        svc._store_tables(
+            "doc", parsed,
+            table_source_image_ids={0: "img-uuid-0"},          # table 1 omitted -> NULL
+            table_extraction={0: {"method": "image_vlm", "confidence": 0.9,
+                                  "provenance": {"reconstructed": True}}},
+        )
+
+    sql = captured["sql"]
+    assert "source_image_id" in sql and "extraction_method" in sql and "provenance" in sql
+    r0, r1 = captured["rows"]
+    # column order: ..., image_storage_path(14), embedding(15), source_image_id(16),
+    # extraction_method(17), extraction_quality(18), source_confidence(19), provenance(20).
+    # Slice 3's 6 enrichment columns append AFTER provenance (indices 21-26), so
+    # these lineage indices are unaffected by that change.
+    assert r0[16] == "img-uuid-0" and r0[17] == "image_vlm"
+    assert r0[18] == "high" and r0[19] == 0.9          # bucket(0.9) == high
+    assert r1[16] is None and r1[17] == "pdf_grid"     # omitted table -> defaults
+    assert r1[19] is None
+
+
+def test_store_tables_writes_enrichment_columns_from_threaded_dict():
+    """Slice 3: _store_tables writes fiscal_year/reporting_period/currency/
+    table_category/detected_units/table_summary from the caller-supplied
+    table_enrichment dict, appended after provenance (indices 21-26)."""
+    import app.services.storage_service as svc
+
+    captured = {}
+
+    def fake_execute_values(cur, sql, rows, template=None, page_size=None, fetch=False):
+        captured["sql"] = sql
+        captured["rows"] = rows
+        captured["template"] = template
+        return [(f"uuid-{i}",) for i in range(len(rows))]
+
+    @contextmanager
+    def fake_get_db():
+        conn = MagicMock()
+        cur = MagicMock()
+        cur.__enter__ = MagicMock(return_value=cur)
+        cur.__exit__ = MagicMock(return_value=False)
+        conn.cursor.return_value = cur
+        yield conn
+
+    tables = [
+        SimpleNamespace(table_index=0, caption="T0", page_number=1, bbox=None,
+                        raw_text="r0", markdown_text="m0", headers=["A"], rows=[["1"]]),
+        SimpleNamespace(table_index=1, caption="T1", page_number=2, bbox=None,
+                        raw_text="r1", markdown_text="m1", headers=["B"], rows=[["2"]]),
+    ]
+    parsed = SimpleNamespace(tables=tables)
+
+    enrichment = {
+        0: {
+            "fiscal_year": "FY2024", "reporting_period": "Q1 2024",
+            "currency": "USD", "table_category": "income_statement",
+            "detected_units": ["USD millions"], "table_summary": "T0 summary",
+        },
+    }
+
+    with patch("app.services.storage_service.get_db", fake_get_db), \
+         patch("app.services.storage_service.psycopg2.extras.execute_values",
+               side_effect=fake_execute_values):
+        svc._store_tables("doc", parsed, table_enrichment=enrichment)
+
+    sql = captured["sql"]
+    for col in ("fiscal_year", "reporting_period", "currency", "table_category",
+                "detected_units", "table_summary"):
+        assert col in sql
+
+    # 27 columns total (21 pre-Slice-3 + 6 new); template placeholders and each
+    # row tuple must all agree on that count.
+    assert captured["template"].count("%s") == 27
+
+    r0, r1 = captured["rows"]
+    assert len(r0) == 27 and len(r1) == 27
+
+    # Enrichment columns appended AFTER provenance(20): fiscal_year(21),
+    # reporting_period(22), currency(23), table_category(24), detected_units(25),
+    # table_summary(26).
+    assert r0[21] == "FY2024"
+    assert r0[22] == "Q1 2024"
+    assert r0[23] == "USD"
+    assert r0[24] == "income_statement"
+    assert r0[25] == ["USD millions"]
+    assert r0[26] == "T0 summary"
+
+    # Table 1 was omitted from the enrichment dict — _store_tables must fall
+    # back to enrich_table() internally rather than write NULLs across the board.
+    assert r1[26]              # table_summary always non-empty via the fallback
+    assert r1[24] == "other"   # table_category defaults to 'other' when un-derivable
+
+
+def test_store_tables_enrichment_fallback_when_dict_missing_entirely():
+    """A direct _store_tables() call with NO table_enrichment kwarg at all
+    (e.g. a caller that bypasses the orchestrator) must still populate
+    table_summary via the internal enrich_table() fallback for every table."""
+    import app.services.storage_service as svc
+
+    captured = {}
+
+    def fake_execute_values(cur, sql, rows, template=None, page_size=None, fetch=False):
+        captured["rows"] = rows
+        return [(f"uuid-{i}",) for i in range(len(rows))]
+
+    @contextmanager
+    def fake_get_db():
+        conn = MagicMock()
+        cur = MagicMock()
+        cur.__enter__ = MagicMock(return_value=cur)
+        cur.__exit__ = MagicMock(return_value=False)
+        conn.cursor.return_value = cur
+        yield conn
+
+    tables = [
+        SimpleNamespace(table_index=0, caption="Balance Sheet FY2024", page_number=1, bbox=None,
+                        raw_text="r0", markdown_text="m0", headers=["Assets", "Liabilities"],
+                        rows=[["$100", "$50"]]),
+    ]
+    parsed = SimpleNamespace(tables=tables)
+
+    with patch("app.services.storage_service.get_db", fake_get_db), \
+         patch("app.services.storage_service.psycopg2.extras.execute_values",
+               side_effect=fake_execute_values):
+        svc._store_tables("doc", parsed)   # no table_enrichment kwarg at all
+
+    (row,) = captured["rows"]
+    assert len(row) == 27
+    assert row[26]                          # table_summary non-empty
+    assert row[24] == "balance_sheet"       # derived from caption keyword
+    assert row[23] == "USD"                 # derived from "$" in cell
+    assert row[21] == "FY2024"              # derived from caption regex
 
 
 def test_image_rows_shapes_and_serialization():
@@ -32,7 +203,7 @@ def test_image_rows_shapes_and_serialization():
     assert len(rows) == 1
     row = rows[0]
 
-    assert len(row) == 20              # NO embedding; +4 prefilter tracking cols
+    assert len(row) == 21              # NO embedding; +4 prefilter tracking cols; +asset_role
     assert row[0] == "doc1"           # document_id
     assert row[1] == 0                 # image_index
     assert row[2] == 3                 # page_number
@@ -55,6 +226,7 @@ def test_image_rows_shapes_and_serialization():
     assert row[17] is None            # skip_reason
     assert row[18] is None            # filter_stage
     assert row[19] is None            # image_type
+    assert row[20] == "figure"        # asset_role (migration 014)
 
 
 def test_image_rows_no_caption_key():
@@ -74,9 +246,10 @@ def test_image_rows_no_caption_key():
     rows = _image_rows("doc2", records)
     assert len(rows) == 1
     row = rows[0]
-    assert len(row) == 20
+    assert len(row) == 21
     assert row[14] == "vector_store"          # detected_store
     assert row[11] == "Policy text about data governance"  # structured_content
+    assert row[20] == "figure"                # asset_role (migration 014)
 
 
 def test_image_rows_defaults_detected_store_to_image_store():
@@ -96,6 +269,52 @@ def test_image_rows_defaults_detected_store_to_image_store():
     rows = _image_rows("doc3", records)
     row = rows[0]
     assert row[14] == "image_store"
+
+
+def test_store_table_crop_images_asset_role():
+    """store_table_crop_images must stamp asset_role="table_crop" as the LAST
+    element of every image_store row it inserts (migration 014). Pure/mock —
+    no live DB: get_db, insert_images, and the table_store ensure-helper are
+    all patched."""
+    import app.services.storage_service as svc
+
+    @contextmanager
+    def fake_get_db():
+        conn = MagicMock()
+        cur = MagicMock()
+        cur.__enter__ = MagicMock(return_value=cur)
+        cur.__exit__ = MagicMock(return_value=False)
+        # SELECT image_index, id FROM image_store ... -> empty is fine, the
+        # crop_image_id mapping is not under test here.
+        cur.fetchall.return_value = []
+        conn.cursor.return_value = cur
+        yield conn
+
+    captured_rows = {}
+
+    def fake_insert_images(rows):
+        captured_rows["rows"] = rows
+        return len(rows)
+
+    records = [{
+        "table_index": 0, "page_number": 2,
+        "bbox": {"x1": 0, "y1": 0, "x2": 10, "y2": 10},
+        "storage_path": "tables/doc4/0.png", "storage_bucket": "rag-documents",
+        "caption": "Table 1", "ocr_text": "Revenue 100",
+    }]
+    embeddings = [MagicMock()]
+
+    with patch("app.services.storage_service.get_db", fake_get_db), \
+         patch("app.db.repositories.image_store.insert_images", side_effect=fake_insert_images):
+        # Slice 2a: returns a {table_index: image_store_id} map; no _ensure_ backfill.
+        result = svc.store_table_crop_images("doc4", records, embeddings)
+
+    rows = captured_rows["rows"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert len(row) == 21
+    assert row[-1] == "table_crop"   # asset_role (migration 014), last column
+    assert isinstance(result, dict)  # returns the table_index -> image_store_id map
 
 
 @pytest.mark.slow

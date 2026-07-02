@@ -487,36 +487,7 @@ class TestIdempotencyPreDelete:
 # Part 4 — _ensure_table_crop_ocr_in_table_store (unchanged helper)
 # ---------------------------------------------------------------------------
 
-class TestEnsureTableCropOcrFromImageStore:
-    """_ensure_table_crop_ocr_in_table_store must include from_image_store=TRUE."""
-
-    def test_sql_has_from_image_store(self):
-        captured_sql = []
-        captured_params = []
-
-        fake_cur = MagicMock()
-        fake_cur.__enter__ = MagicMock(return_value=fake_cur)
-        fake_cur.__exit__ = MagicMock(return_value=False)
-        fake_cur.execute.side_effect = lambda sql, params: (
-            captured_sql.append(sql),
-            captured_params.append(params),
-        )
-        fake_conn = MagicMock()
-        fake_conn.cursor.return_value = fake_cur
-
-        @contextmanager
-        def fake_get_db():
-            yield fake_conn
-
-        with patch("app.services.storage_service.get_db", fake_get_db):
-            svc._ensure_table_crop_ocr_in_table_store(
-                "doc1",
-                {"table_index": 0, "page_number": 1, "ocr_text": "revenue 100", "caption": "Tab 1"},
-                None,
-                _fake_embedding(),
-            )
-
-        assert len(captured_sql) == 1, "Expected exactly one execute call"
-        sql = captured_sql[0]
-        assert "from_image_store" in sql, f"from_image_store missing from SQL:\n{sql}"
-        assert "TRUE" in sql, "Expected literal TRUE in SELECT clause for from_image_store"
+# NOTE: TestEnsureTableCropOcrFromImageStore was removed in Slice 2a. The
+# _ensure_table_crop_ocr_in_table_store backfill function was deleted — table_store's
+# source_image_id is now set at insert time by _store_tables (write-time lineage), so
+# the post-hoc crop-OCR backfill path no longer exists.

@@ -72,6 +72,9 @@ def store_chunks(
     clause_embeddings: np.ndarray | None = None,
     table_image_paths: dict | None = None,
     table_embeddings: np.ndarray | None = None,
+    table_source_image_ids: dict | None = None,
+    table_extraction: dict | None = None,
+    table_enrichment: dict | None = None,
 ) -> dict[str, list[str]]:
     """Route content to stores by *content type*, not by document_type alone.
 
@@ -81,6 +84,18 @@ def store_chunks(
     regardless of its document_type — so a policy/legal/research PDF no longer
     silently drops its tables. Images are handled even earlier (stage 1b →
     image_store) and are not touched here.
+
+    table_source_image_ids / table_extraction (migration 014, Slice 2a): optional
+    dicts keyed by table_index carrying write-time lineage — the image_store crop
+    UUID and the extraction method/confidence/provenance for each Docling table.
+    Both are fail-open: a missing table_index simply yields NULL/'pdf_grid' for
+    that row, never a crash.
+
+    table_enrichment (Slice 3): optional dict keyed by table_index carrying the
+    6 metadata columns (fiscal_year, reporting_period, currency, table_category,
+    detected_units, table_summary) produced by table_enrichment.enrich_table().
+    Fail-open: a missing table_index causes _store_tables to derive it on the
+    fly (via enrich_table) rather than write NULLs.
 
     Returns a dict mapping store name → list of inserted Postgres UUID strings
     (only stores that were actually written to are included).
@@ -107,7 +122,12 @@ def store_chunks(
 
     # ── TABLES — universal content stream (any document type) ─────────
     if parsed_doc.tables:
-        ids = _store_tables(document_id, parsed_doc, table_image_paths, table_embeddings)
+        ids = _store_tables(
+            document_id, parsed_doc, table_image_paths, table_embeddings,
+            table_source_image_ids=table_source_image_ids,
+            table_extraction=table_extraction,
+            table_enrichment=table_enrichment,
+        )
         if ids:
             stored_ids["table_store"] = ids
 
@@ -171,13 +191,33 @@ def _store_vector_chunks(
     return ids
 
 
+def _extraction_quality_bucket(confidence: float | None) -> str | None:
+    """Map a 0.0-1.0 confidence score to a coarse quality bucket.
+
+    Returns None when no confidence score is available — extraction_quality is
+    left NULL rather than guessed (migration 014)."""
+    if confidence is None:
+        return None
+    if confidence >= 0.8:
+        return "high"
+    if confidence >= 0.5:
+        return "medium"
+    return "low"
+
+
 def _store_tables(
     document_id: str,
     parsed_doc: ParsedDocument,
     image_paths: dict | None = None,
     table_embeddings: np.ndarray | None = None,
+    table_source_image_ids: dict | None = None,
+    table_extraction: dict | None = None,
+    table_enrichment: dict | None = None,
 ) -> list[str]:
     image_paths = image_paths or {}
+    table_source_image_ids = table_source_image_ids or {}
+    table_extraction = table_extraction or {}
+    table_enrichment = table_enrichment or {}
     # Embeddings are positional, aligned with parsed_doc.tables order (same order
     # the orchestrator embeds them in). Missing/short → NULL embedding (defensive).
     # Embeddings are written for ALL document types (not financial-only).
@@ -204,6 +244,35 @@ def _store_tables(
 
         embedding = table_embeddings[i].tolist() if have_embeddings else None
 
+        # ── Write-time lineage (migration 014, Slice 2a) — fail-open: a missing
+        # table_index entry yields NULL source_image_id / 'pdf_grid' method / no
+        # confidence, never a crash. ─────────────────────────────────────────
+        source_image_id = table_source_image_ids.get(table.table_index)
+        extraction_info = table_extraction.get(table.table_index) or {}
+        extraction_method = extraction_info.get("method") or "pdf_grid"
+        source_confidence = extraction_info.get("confidence")
+        # Slice 2b: reconcile_table computes an explicit quality verdict (e.g.
+        # 'low' on a failed faithfulness gate even though confidence is None
+        # because Docling — not the VLM — is canonical). Prefer that explicit
+        # verdict over the confidence-bucket heuristic; fall back to bucketing
+        # when the caller didn't provide one (e.g. no crop/VLM ran at all).
+        extraction_quality = extraction_info.get("quality") or _extraction_quality_bucket(source_confidence)
+        provenance = extraction_info.get("provenance") or {}
+
+        # ── Uniform metadata enrichment (Slice 3) — populate fiscal_year,
+        # reporting_period, currency, table_category, detected_units,
+        # table_summary for EVERY table, not just image-derived ones. Prefer
+        # the caller-supplied enrichment dict (built once by the orchestrator,
+        # reusing VLM meta already produced during crop reconstruction — no
+        # new LLM call); fall back to deriving it here so a direct call to
+        # _store_tables() (e.g. from a test, or a caller that skipped the
+        # orchestrator step) still gets fully-populated rows. Fail-open: any
+        # error yields an all-None dict with a best-effort table_summary. ──
+        enrichment = table_enrichment.get(table.table_index)
+        if enrichment is None:
+            from app.services.table_enrichment import enrich_table
+            enrichment = enrich_table(table.headers, table.rows, table.caption)
+
         rows.append((
             document_id,
             table.table_index,
@@ -221,6 +290,17 @@ def _store_tables(
             has_percentages,
             image_paths.get(table.table_index),
             embedding,
+            source_image_id,
+            extraction_method,
+            extraction_quality,
+            source_confidence,
+            json.dumps(provenance),
+            enrichment.get("fiscal_year"),
+            enrichment.get("reporting_period"),
+            enrichment.get("currency"),
+            enrichment.get("table_category"),
+            enrichment.get("detected_units"),
+            enrichment.get("table_summary"),
         ))
 
     with get_db() as conn:
@@ -232,12 +312,20 @@ def _store_tables(
                     (document_id, table_index, table_title, page_number, bbox,
                      raw_text, markdown_text, json_data, csv_data,
                      row_count, col_count, has_numeric_data, has_currency, has_percentages,
-                     image_storage_path, embedding)
+                     image_storage_path, embedding,
+                     source_image_id, extraction_method, extraction_quality,
+                     source_confidence, provenance,
+                     fiscal_year, reporting_period, currency, table_category,
+                     detected_units, table_summary)
                 VALUES %s
                 RETURNING id
                 """,
                 rows,
-                template="(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s::vector)",
+                template=(
+                    "(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s::vector,"
+                    " %s::uuid, %s, %s, %s, %s::jsonb,"
+                    " %s, %s, %s, %s, %s::text[], %s)"
+                ),
                 page_size=200,
                 fetch=True,
             )
@@ -384,6 +472,7 @@ def _image_rows(document_id: str, records: list[dict]) -> list[tuple]:
             rec.get("skip_reason"),                         # skip_reason
             rec.get("filter_stage"),                        # filter_stage
             rec.get("image_type"),                          # image_type
+            "figure",                                       # asset_role (migration 014)
         ))
     return rows
 
@@ -669,26 +758,28 @@ def store_image_derived_chunks(document_id: str) -> None:
     )
 
 
-def store_table_crop_images(document_id: str, records: list[dict], embeddings) -> None:
-    """Register table crop images in image_store AND ensure their OCR is in table_store.
+def store_table_crop_images(document_id: str, records: list[dict], embeddings) -> dict[int, str]:
+    """Register table crop images in image_store and return their new UUIDs.
 
     Each record dict must contain: table_index, page_number, bbox (dict|None),
     storage_path, storage_bucket, caption (str|None), ocr_text (str|None).
 
     A table crop is a VISUAL MIRROR of a table that the normal table pipeline
-    (_store_tables) already extracted into table_store. It is NOT routed through
-    the VLM/store_router flow, so:
-      - its image_store row carries stored_in = NULL (stored_in is reserved for the
-        routing flow; the table's searchable data lives in table_store independently).
+    (_store_tables) extracts into table_store. It is NOT routed through the
+    VLM/store_router flow, so:
+      - its image_store row carries stored_in = 'table_store' (the table's
+        searchable data lives in table_store, produced from this same crop).
       - its image_store row has no embedding (image_store is a pure repository).
 
-    For doc types where _store_tables did NOT already write the table row (non-
-    financial), _ensure_table_crop_ocr_in_table_store writes it here from the crop
-    OCR, with from_image_store=TRUE + source_image_id pointing back to this crop's
-    image_store row, so it stays traceable.
+    Slice 2a (migration 014, write-time lineage): this function is now called
+    BEFORE _store_tables so the crop's image_store UUID exists in time to be
+    threaded into the table_store row as source_image_id. Returns a dict mapping
+    table_index -> image_store UUID (str) for every crop successfully inserted,
+    so the caller (ingestion_orchestrator) can build table_source_image_ids and
+    pass it into store_chunks()/_store_tables().
     """
     if not records:
-        return
+        return {}
 
     # Idempotency: clear any prior table-crop rows for this document
     with get_db() as conn:
@@ -733,6 +824,7 @@ def store_table_crop_images(document_id: str, records: list[dict], embeddings) -
             None,                                                                  # skip_reason
             "table_crop",                                                          # filter_stage
             "table",                                                               # image_type
+            "table_crop",                                                          # asset_role (migration 014)
         ))
 
     from app.db.repositories.image_store import insert_images
@@ -751,71 +843,8 @@ def store_table_crop_images(document_id: str, records: list[dict], embeddings) -
             for img_idx, iid in cur.fetchall():
                 crop_image_id[img_idx - _TABLE_CROP_IMAGE_STORE_OFFSET] = iid
 
-    for rec, emb in rec_emb:
-        bbox_json = json.dumps(rec["bbox"]) if isinstance(rec.get("bbox"), dict) else rec.get("bbox")
-        _ensure_table_crop_ocr_in_table_store(
-            document_id, rec, bbox_json, emb.tolist(),
-            source_image_id=crop_image_id.get(rec["table_index"]),
-        )
-
     logger.info("Stored %d table crop images in image_store for document %s", n, document_id)
-
-
-def _ensure_table_crop_ocr_in_table_store(
-    document_id: str,
-    rec: dict,
-    bbox_json: str | None,
-    embedding: list,
-    source_image_id: str | None = None,
-) -> None:
-    """Insert table crop OCR into table_store only if that (document_id, table_index)
-    row doesn't already exist — avoids duplicates for financial docs where
-    _store_tables() already wrote the row.
-
-    Sets from_image_store=TRUE and records source_image_id in table_metadata so the
-    row remains traceable to the originating crop image (when this path writes it)."""
-    raw = (rec.get("ocr_text") or "").strip()
-    if not raw:
-        return
-
-    table_idx = rec["table_index"]
-    title = rec.get("caption") or f"Table {table_idx}"
-    has_currency = any(c in raw for c in ["$", "€", "£", "₹", "USD", "EUR", "INR"])
-    has_pct = "%" in raw
-    has_numeric = any(_is_numeric(tok) for tok in raw.split() if tok)
-    metadata = {"source": "table_crop", "table_index": table_idx}
-    if source_image_id:
-        metadata["source_image_id"] = source_image_id
-
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO manthan_rag_working.table_store
-                    (document_id, table_index, table_title, page_number, bbox,
-                     raw_text, markdown_text, json_data, csv_data,
-                     row_count, col_count, has_numeric_data, has_currency,
-                     has_percentages, embedding, table_metadata, from_image_store)
-                SELECT %s, %s, %s, %s, %s::jsonb,
-                       %s, %s, %s::jsonb, %s,
-                       0, 0, %s, %s, %s, %s::vector, %s::jsonb, TRUE
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM manthan_rag_working.table_store
-                    WHERE document_id = %s AND table_index = %s
-                )
-                """,
-                (
-                    document_id, table_idx, title, rec.get("page_number"), bbox_json,
-                    raw, raw,
-                    json.dumps({"headers": [], "rows": []}),
-                    raw,
-                    has_numeric, has_currency, has_pct,
-                    embedding,
-                    json.dumps(metadata),
-                    # WHERE NOT EXISTS params
-                    document_id, table_idx,
-                ),
-            )
+    return crop_image_id
 
 
 # ── index offsets — keep image-derived rows from colliding with regular indices ──

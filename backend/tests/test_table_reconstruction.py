@@ -83,7 +83,11 @@ def test_markdown_without_headers():
 # ── reconstruct_tables_with_vlm ──────────────────────────────────────────────
 
 def test_reconstruct_replaces_table_from_vlm():
-    t = _table(rows=[["docling"]], headers=["A"])
+    # Slice 2b: the VLM only becomes canonical when the Docling grid is
+    # empty/ragged AND the VLM's numbers are faithful to the reference
+    # (Docling rows + crop OCR text). Empty Docling grid here (no native
+    # extraction) so a faithful VLM table wins.
+    t = _table(rows=[], headers=[], raw_text="Q1 100 Q2 200")
     doc = _doc([t])
 
     def fake_analyze(png, ocr):
@@ -94,8 +98,9 @@ def test_reconstruct_replaces_table_from_vlm():
     assert t.headers == ["Quarter", "Rev"]
     assert t.rows == [["Q1", "100"], ["Q2", "200"]]
     assert "Quarter" in t.markdown_text and "Q1" in t.markdown_text
-    assert t.raw_text == "Q1 100"          # original Docling text preserved for audit
+    assert t.raw_text == "Q1 100 Q2 200"   # original Docling text preserved for audit
     assert analyses[0]["vlm_ocr_text"] == "vlm text"
+    assert analyses[0]["method"] == "image_vlm"
 
 
 def test_reconstruct_keeps_docling_when_vlm_not_a_table():
@@ -119,7 +124,11 @@ def test_reconstruct_keeps_docling_when_vlm_raises():
 
     analyses = reconstruct_tables_with_vlm(doc, analyze_fn=boom)
     assert t.rows == [["docling"]]
-    assert analyses[0] == {}               # recorded but empty
+    # analyze_fn raised -> analysis starts empty, but reconciliation still runs
+    # (no VLM table -> keep Docling) and enriches it with the verdict.
+    assert analyses[0]["method"] == "pdf_grid"
+    assert "structured_content" not in analyses[0]
+    assert analyses[0]["provenance"]["use_vlm"] is False
 
 
 def test_reconstruct_skips_tables_without_image():
@@ -135,7 +144,10 @@ def test_reconstruct_skips_tables_without_image():
 
 
 def test_reconstruct_parallel_processes_all():
-    tables = [_table(idx=i, raw_text=f"t{i}") for i in range(5)]
+    # Empty Docling grid on every table so a faithful VLM table is canonical
+    # for each — this isolates the thing under test (per-table VLM results
+    # stay correctly aligned under concurrency) from the faithfulness gate.
+    tables = [_table(idx=i, raw_text=f"t{i}", headers=[], rows=[]) for i in range(5)]
     doc = _doc(tables)
 
     def fake_analyze(png, ocr):
@@ -145,3 +157,4 @@ def test_reconstruct_parallel_processes_all():
     assert set(analyses.keys()) == {0, 1, 2, 3, 4}
     for i, t in enumerate(tables):
         assert t.rows == [[f"t{i}"]]        # each table got its own VLM result, aligned
+        assert analyses[i]["method"] == "image_vlm"

@@ -19,12 +19,44 @@ router = APIRouter()
 _VALID_DOC_TYPES = {"policy", "financial", "legal", "entity", "research"}
 
 
+class TableFilterRequest(BaseModel):
+    """Optional structured prefilter for table_store search (Slice 4 — hybrid
+    metadata-filtered table retrieval). All fields optional; omitting the whole
+    object (or leaving every field None/False) is a no-op — identical
+    retrieval behavior to before this model existed."""
+    currency: Optional[str] = None
+    fiscal_year: Optional[str] = None
+    table_category: Optional[str] = None
+    numeric_only: bool = False
+    min_quality: Optional[str] = None
+
+
+def _to_table_filters(req_filters: Optional[TableFilterRequest]) -> Optional[retriever_service.TableFilters]:
+    """Convert the API-layer TableFilterRequest into the service-layer
+    TableFilters dataclass. None in => None out (no-op, unchanged behavior)."""
+    if req_filters is None:
+        return None
+    return retriever_service.TableFilters(
+        currency=req_filters.currency,
+        fiscal_year=req_filters.fiscal_year,
+        table_category=req_filters.table_category,
+        numeric_only=req_filters.numeric_only,
+        min_quality=req_filters.min_quality,
+    )
+
+
 class QueryRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000)
     document_types: Optional[list] = None
     document_id: Optional[str] = None
     top_k: int = Field(default=5, ge=1, le=20)
     use_reranker: bool = True
+    # Slice 4 (optional, additive): structured table_store prefilter. Only
+    # consumed by the classic (non-agentic) path today — see
+    # retriever_service.retrieve(table_filters=...). TODO: thread through
+    # agentic_pipeline.run() if/when the agentic path needs explicit table
+    # filters too; not required for this slice (no LLM intent inference).
+    table_filters: Optional[TableFilterRequest] = None
 
 
 class CitationItem(BaseModel):
@@ -184,6 +216,7 @@ async def query_documents(req: QueryRequest):
                 document_types=req.document_types,
                 document_id=req.document_id,
                 top_k_per_store=10,
+                table_filters=_to_table_filters(req.table_filters),
             )
             logger.info("STAGE retrieve: %.2fs (%d chunks)", time.time() - _t, len(retrieved))
         except OSError as e:
@@ -459,6 +492,7 @@ async def query_documents_stream(req: QueryRequest):
                 document_types=req.document_types,
                 document_id=req.document_id,
                 top_k_per_store=10,
+                table_filters=_to_table_filters(req.table_filters),
             )
         except Exception as e:
             logger.exception("Retrieval failed (stream)")

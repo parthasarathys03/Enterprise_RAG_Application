@@ -74,9 +74,16 @@ def retrieve(
     top_k_per_store: int = RETRIEVAL_TOP_K_PER_STORE,
     use_intent: bool = True,
     intent: Optional[dict] = None,
+    table_filters: Optional["TableFilters"] = None,
 ) -> list:
     """Embed query, retrieve from the relevant stores, return sorted by distance.
-    Store selection: explicit document_types > query intent > all (recall-safe)."""
+    Store selection: explicit document_types > query intent > all (recall-safe).
+
+    table_filters (Slice 4, optional): a structured prefilter on table_store
+    columns (currency/fiscal_year/table_category/numeric_only/min_quality),
+    applied only to the 'table' store BEFORE its vector ANN. None (default)
+    is a no-op — identical behavior to before this parameter existed.
+    """
     try:
         query_embedding = _embed_query(query)
     except Exception as e:
@@ -113,6 +120,7 @@ def retrieve(
                 ex.submit(
                     _run_store_query, k, fn,
                     query_embedding, document_types, document_id, top_k_per_store,
+                    table_filters if k == "table" else None,
                 )
                 for k, fn in active
             ]
@@ -123,12 +131,20 @@ def retrieve(
     return results
 
 
-def _run_store_query(store_key, query_fn, query_embedding, document_types, document_id, top_k):
+def _run_store_query(store_key, query_fn, query_embedding, document_types, document_id, top_k,
+                      table_filters: Optional["TableFilters"] = None):
     """Run a single store query on its OWN pooled connection so stores search in
     parallel. Per-store failures are isolated — one empty/broken store must not
-    wipe out results from the others."""
+    wipe out results from the others.
+
+    table_filters is only meaningful for the 'table' store; other store query
+    functions don't accept it so it's not forwarded to them.
+    """
     try:
         with get_db() as conn:
+            if store_key == "table":
+                return query_fn(conn, query_embedding, document_types, document_id, top_k,
+                                 table_filters=table_filters)
             return query_fn(conn, query_embedding, document_types, document_id, top_k)
     except Exception as exc:
         logger.warning("Store '%s' query failed (skipping): %s", store_key, exc)
@@ -241,6 +257,95 @@ def _doc_filter(document_id: Optional[str], table_alias: str) -> tuple:
     if not document_id:
         return "", []
     return f"AND {table_alias}.document_id = %s", [document_id]
+
+
+# ── Slice 4: hybrid metadata-filtered table retrieval ──────────────────────
+# Optional structured PREFILTER on table_store columns (fiscal_year, currency,
+# table_category, has_numeric_data, extraction_quality — populated by Slices
+# 1-3 / migration 014) applied BEFORE the vector ANN. Purely additive: when no
+# filters are supplied, _table_filter_sql() returns ("", []) and the query is
+# byte-identical to pre-Slice-4 behavior.
+_QUALITY_ORDER = ["low", "medium", "high"]
+
+
+@dataclass
+class TableFilters:
+    """Optional structured prefilter for table_store search.
+
+    All fields default to "no constraint" so `TableFilters()` (or None) is a
+    no-op — identical SQL/results to not passing filters at all.
+    """
+    currency: Optional[str] = None
+    fiscal_year: Optional[str] = None
+    table_category: Optional[str] = None
+    numeric_only: bool = False          # maps to has_numeric_data = TRUE
+    min_quality: Optional[str] = None   # e.g. 'medium' -> extraction_quality IN ('medium','high')
+
+    def is_empty(self) -> bool:
+        return (
+            not self.currency
+            and not self.fiscal_year
+            and not self.table_category
+            and not self.numeric_only
+            and not self.min_quality
+        )
+
+
+def _table_filter_sql(table_filters: Optional["TableFilters"], alias: str) -> tuple:
+    """Build a parameterized SQL fragment (AND-joined) for optional table_store
+    prefilter columns, plus its ordered param list. NEVER string-interpolates
+    values — every predicate uses a %s placeholder.
+
+    Fail-open: a malformed/unrecognized value (e.g. min_quality not in
+    low/medium/high) is logged and skipped rather than raising, so a bad
+    filter degrades to "no constraint on that field" instead of crashing
+    the query.
+
+    Returns ("", []) when table_filters is None/empty — no extra predicates,
+    identical behavior to before Slice 4.
+    """
+    if not table_filters or table_filters.is_empty():
+        return "", []
+
+    clauses: list[str] = []
+    params: list = []
+
+    try:
+        if table_filters.currency:
+            clauses.append(f"{alias}.currency = %s")
+            params.append(table_filters.currency)
+
+        if table_filters.fiscal_year:
+            clauses.append(f"{alias}.fiscal_year = %s")
+            params.append(table_filters.fiscal_year)
+
+        if table_filters.table_category:
+            clauses.append(f"{alias}.table_category = %s")
+            params.append(table_filters.table_category)
+
+        if table_filters.numeric_only:
+            clauses.append(f"{alias}.has_numeric_data = TRUE")
+
+        if table_filters.min_quality:
+            q = table_filters.min_quality.lower()
+            if q in _QUALITY_ORDER:
+                tiers = _QUALITY_ORDER[_QUALITY_ORDER.index(q):]
+                placeholders = ", ".join(["%s"] * len(tiers))
+                clauses.append(f"{alias}.extraction_quality IN ({placeholders})")
+                params.extend(tiers)
+            else:
+                logger.warning(
+                    "TableFilters.min_quality=%r not in %s — ignoring this predicate",
+                    table_filters.min_quality, _QUALITY_ORDER,
+                )
+    except Exception as exc:
+        # Fail-open: never let a malformed filter crash retrieval.
+        logger.warning("Failed to build table filter SQL (ignoring filters): %s", exc)
+        return "", []
+
+    if not clauses:
+        return "", []
+    return "AND " + " AND ".join(clauses), params
 
 
 def _query_vector_store(conn, embedding: np.ndarray, document_types, document_id, top_k: int) -> list:
@@ -357,7 +462,8 @@ def _query_document_store(conn, embedding: np.ndarray, document_types, document_
     ]
 
 
-def _query_table_store(conn, embedding: np.ndarray, document_types, document_id, top_k: int) -> list:
+def _query_table_store(conn, embedding: np.ndarray, document_types, document_id, top_k: int,
+                        table_filters: Optional["TableFilters"] = None) -> list:
     """Query table content via child row-windows (table_chunk_store) when
     TABLE_CHILD_SEARCH_ENABLED, falling back to parent-summary ANN for tables
     that have no children (tiny/image-derived tables with empty json_data).
@@ -366,15 +472,24 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
     to the best-distance window so one wide table can't flood the pool.
     When TABLE_CHILD_SEARCH_ENABLED is False, the original parent-only ANN path
     is used unchanged.
+
+    table_filters (Slice 4, optional): structured prefilter on table_store
+    columns (currency/fiscal_year/table_category/has_numeric_data/
+    extraction_quality), applied to `ts` (table_store) BEFORE the vector ANN
+    in both the child-join query and the parent-only fallback, so filtered
+    tables stay consistent across both paths. None/empty => no extra
+    predicates, identical SQL to before Slice 4.
     """
     from app.config import settings as _cfg
 
     if not _cfg.TABLE_CHILD_SEARCH_ENABLED:
-        return _query_table_store_parent_only(conn, embedding, document_types, document_id, top_k)
+        return _query_table_store_parent_only(conn, embedding, document_types, document_id, top_k,
+                                               table_filters=table_filters)
 
     # ── Child ANN search (table_chunk_store JOIN table_store) ─────────────────
     type_sql_ts, type_params_ts = _type_filter(document_types, alias="dr")
     doc_sql_tcs, doc_params_tcs = _doc_filter(document_id, "tcs")
+    filter_sql_ts, filter_params_ts = _table_filter_sql(table_filters, alias="ts")
     emb = _emb_str(embedding)
 
     child_sql = f"""
@@ -398,11 +513,11 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
              ON dr.id = tcs.document_id
         WHERE dr.status = 'completed'
           AND tcs.embedding IS NOT NULL
-        {type_sql_ts} {doc_sql_tcs}
+        {type_sql_ts} {doc_sql_tcs} {filter_sql_ts}
         ORDER BY tcs.embedding <=> %s::vector
         LIMIT %s
     """
-    child_params = [emb] + type_params_ts + doc_params_tcs + [emb, top_k]
+    child_params = [emb] + type_params_ts + doc_params_tcs + filter_params_ts + [emb, top_k]
 
     with conn.cursor() as cur:
         cur.execute(child_sql, child_params)
@@ -434,8 +549,11 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
     # rows that do NOT appear in table_chunk_store for this document (or globally
     # for multi-doc queries).  The simplest efficient approach: run a separate
     # parent-only ANN limited to top_k, then exclude table_ids already seen above.
+    # Same table_filters applied here too, so a filtered-out table never sneaks
+    # back in via the fallback path.
     parent_results = _query_table_store_parent_only(
         conn, embedding, document_types, document_id, top_k,
+        table_filters=table_filters,
     )
     # Only keep parents whose table_id is NOT already covered by a child window
     for p in parent_results:
@@ -447,16 +565,22 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
 
 
 def _query_table_store_parent_only(
-    conn, embedding: np.ndarray, document_types, document_id, top_k: int
+    conn, embedding: np.ndarray, document_types, document_id, top_k: int,
+    table_filters: Optional["TableFilters"] = None,
 ) -> list:
     """Original parent-summary ANN search on table_store.embedding.
 
     Used as:
     - The primary path when TABLE_CHILD_SEARCH_ENABLED=False.
     - The fallback branch inside _query_table_store() for tables with 0 children.
+
+    table_filters (Slice 4, optional): same structured prefilter as
+    _query_table_store, applied to `ts` here directly. None/empty => no extra
+    predicates, identical SQL to before Slice 4.
     """
     type_sql, type_params = _type_filter(document_types)
     doc_sql, doc_params = _doc_filter(document_id, "ts")
+    filter_sql, filter_params = _table_filter_sql(table_filters, alias="ts")
     emb = _emb_str(embedding)
 
     sql = f"""
@@ -470,11 +594,11 @@ def _query_table_store_parent_only(
         FROM manthan_rag_working.table_store ts
         JOIN manthan_rag_working.document_registry dr ON dr.id = ts.document_id
         WHERE dr.status = 'completed' AND ts.embedding IS NOT NULL
-        {type_sql} {doc_sql}
+        {type_sql} {doc_sql} {filter_sql}
         ORDER BY ts.embedding <=> %s::vector
         LIMIT %s
     """
-    params = [emb] + type_params + doc_params + [emb, top_k]
+    params = [emb] + type_params + doc_params + filter_params + [emb, top_k]
 
     with conn.cursor() as cur:
         cur.execute(sql, params)
