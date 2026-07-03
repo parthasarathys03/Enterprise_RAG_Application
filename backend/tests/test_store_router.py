@@ -338,11 +338,30 @@ class TestClauseStoreHandler:
         assert parsed["monetary_values"] == {}
         assert parsed["obligations"] == []
 
+    def test_parse_json_missing_clause_text_prefers_structured_over_ocr(self):
+        """When the VLM's JSON omits clause_text, fall back to the raw
+        structured_content string (structured_raw), NOT ctx.ocr_text —
+        the VLM's own extraction is richer than blind OCR."""
+        raw = json.dumps({"clause_title": "No text field", "clause_type": "general"})
+        ctx = _ctx(detected_store="clause_store", ocr_text="stale OCR text")
+        parsed = self.handler.parse(raw, ctx)
+        assert parsed["clause_text"] == raw
+        assert "stale OCR text" not in parsed["clause_text"]
+
     def test_canonical_text_is_clause_text(self):
         ctx = _ctx(detected_store="clause_store")
         parsed = self.handler.parse(CLAUSE_JSON, ctx)
         text = self.handler.canonical_text(parsed, ctx)
         assert text == "Party A shall indemnify Party B against all claims."
+
+    def test_canonical_text_fallback_prefers_structured_content_over_ocr(self):
+        ctx = _ctx(
+            detected_store="clause_store",
+            ocr_text="stale OCR text",
+            structured_content="rich VLM extraction",
+        )
+        parsed = {"clause_text": ""}
+        assert self.handler.canonical_text(parsed, ctx) == "rich VLM extraction"
 
     def test_insert_sql_contains_from_image_store(self):
         ctx = _ctx(detected_store="clause_store")
@@ -374,6 +393,13 @@ class TestClauseStoreHandler:
         assert metadata_str is not None
         meta = json.loads(metadata_str)
         assert meta["source_image_id"] == "clause-img-99"
+
+    def test_insert_sql_contains_source_image_id_column(self):
+        ctx = _ctx(detected_store="clause_store", image_id="clause-img-77")
+        parsed = self.handler.parse(CLAUSE_JSON, ctx)
+        sql, params, _ = _insert_sql_and_params(self.handler, parsed, _fake_embedding(), ctx)
+        assert "source_image_id" in sql
+        assert "clause-img-77" in params
 
     def test_validate_raises_when_row_missing(self):
         ctx = _ctx(detected_store="clause_store")
@@ -432,10 +458,28 @@ class TestVectorStoreHandler:
         parsed = self.handler.parse("", ctx)
         assert parsed["chunk_text"] == "OCR extracted text"
 
+    def test_parse_json_missing_text_prefers_structured_over_ocr(self):
+        """When the VLM's JSON omits "text", fall back to the raw
+        structured_content string, NOT ctx.ocr_text."""
+        raw = json.dumps({"section_title": "No text field", "semantic_type": "caption"})
+        ctx = _ctx(detected_store="vector_store", ocr_text="stale OCR text")
+        parsed = self.handler.parse(raw, ctx)
+        assert parsed["chunk_text"] == raw
+        assert "stale OCR text" not in parsed["chunk_text"]
+
     def test_canonical_text_is_chunk_text(self):
         ctx = _ctx(detected_store="vector_store")
         parsed = self.handler.parse(VECTOR_JSON, ctx)
         assert self.handler.canonical_text(parsed, ctx) == parsed["chunk_text"]
+
+    def test_canonical_text_fallback_prefers_structured_content_over_ocr(self):
+        ctx = _ctx(
+            detected_store="vector_store",
+            ocr_text="stale OCR text",
+            structured_content="rich VLM extraction",
+        )
+        parsed = {"chunk_text": ""}
+        assert self.handler.canonical_text(parsed, ctx) == "rich VLM extraction"
 
     def test_insert_sql_contains_from_image_store(self):
         ctx = _ctx(detected_store="vector_store")
@@ -467,6 +511,13 @@ class TestVectorStoreHandler:
         assert metadata_str is not None
         meta = json.loads(metadata_str)
         assert meta["source_image_id"] == "vec-img-7"
+
+    def test_insert_sql_contains_source_image_id_column(self):
+        ctx = _ctx(detected_store="vector_store", image_id="vec-img-33")
+        parsed = self.handler.parse(VECTOR_JSON, ctx)
+        sql, params, _ = _insert_sql_and_params(self.handler, parsed, _fake_embedding(), ctx)
+        assert "source_image_id" in sql
+        assert "vec-img-33" in params
 
     def test_validate_raises_when_row_missing(self):
         ctx = _ctx(detected_store="vector_store")
@@ -547,10 +598,28 @@ class TestDocumentStoreHandler:
         parsed = self.handler.parse("", ctx)
         assert parsed["chunk_text"] == "research finding here"
 
+    def test_parse_json_missing_chunk_text_prefers_structured_over_ocr(self):
+        """When the VLM's JSON omits chunk_text, fall back to the raw
+        structured_content string, NOT ctx.ocr_text."""
+        raw = json.dumps({"chunk_type": "results", "entities": ["X"]})
+        ctx = _ctx(detected_store="document_store", ocr_text="stale OCR text")
+        parsed = self.handler.parse(raw, ctx)
+        assert parsed["chunk_text"] == raw
+        assert "stale OCR text" not in parsed["chunk_text"]
+
     def test_canonical_text_is_chunk_text(self):
         ctx = _ctx(detected_store="document_store")
         parsed = self.handler.parse(DOCUMENT_JSON, ctx)
         assert self.handler.canonical_text(parsed, ctx) == parsed["chunk_text"]
+
+    def test_canonical_text_fallback_prefers_structured_content_over_ocr(self):
+        ctx = _ctx(
+            detected_store="document_store",
+            ocr_text="stale OCR text",
+            structured_content="rich VLM extraction",
+        )
+        parsed = {"chunk_text": ""}
+        assert self.handler.canonical_text(parsed, ctx) == "rich VLM extraction"
 
     def test_insert_sql_contains_from_image_store(self):
         ctx = _ctx(detected_store="document_store")
@@ -591,6 +660,13 @@ class TestDocumentStoreHandler:
         meta = json.loads(metadata_str)
         assert meta["source_image_id"] == "doc-img-55"
         assert meta["source"] == "image"
+
+    def test_insert_sql_contains_source_image_id_column(self):
+        ctx = _ctx(detected_store="document_store", image_id="doc-img-88")
+        parsed = self.handler.parse(DOCUMENT_JSON, ctx)
+        sql, params, _ = _insert_sql_and_params(self.handler, parsed, _fake_embedding(), ctx)
+        assert "source_image_id" in sql
+        assert "doc-img-88" in params
 
     def test_validate_raises_when_row_missing(self):
         ctx = _ctx(detected_store="document_store")

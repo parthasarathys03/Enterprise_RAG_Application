@@ -56,7 +56,18 @@ def embed_query(query: str) -> np.ndarray:
     """
     Embed a single query string for similarity search (Phase 2).
     Returns float32 array of shape (1024,).
+
+    Optionally cached (RETRIEVAL_CACHE_ENABLED + RETRIEVAL_CACHE_EMBEDDINGS_ENABLED):
+    embeddings are a pure function of the query string, so a cache hit is
+    numerically identical to a fresh encode.
     """
+    _cache_on = settings.RETRIEVAL_CACHE_ENABLED and settings.RETRIEVAL_CACHE_EMBEDDINGS_ENABLED
+    if _cache_on:
+        from app.services import retrieval_cache
+        cached = retrieval_cache.get_cached_embedding(query)
+        if cached is not None:
+            return cached
+
     model = _get_model()
     prefixed = QUERY_PREFIX + query
     embedding = model.encode(
@@ -65,7 +76,13 @@ def embed_query(query: str) -> np.ndarray:
         show_progress_bar=False,
         convert_to_numpy=True,
     )
-    return embedding.astype(np.float32)
+    result = embedding.astype(np.float32)
+
+    if _cache_on:
+        from app.services import retrieval_cache
+        retrieval_cache.put_cached_embedding(query, result)
+
+    return result
 
 
 def warmup() -> None:

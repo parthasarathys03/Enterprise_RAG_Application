@@ -10,8 +10,21 @@ from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.services import retriever_service, reranker_service, synthesis_service
+from app.services import hybrid_search_service
+
+
+def _classic_retrieve_fn():
+    """Retrieval entry point for the classic path. HYBRID_IN_CLASSIC_PATH=True
+    swaps in hybrid semantic+keyword retrieval (same signature, same
+    list[RetrievedChunk] shape) without the RAVEN/SPYDER agentic loop."""
+    if settings.HYBRID_IN_CLASSIC_PATH:
+        return hybrid_search_service.hybrid_retrieve
+    return retriever_service.retrieve
 from app.services.synthesis_service import retrieval_confidence as _retrieval_confidence
+from app.services.synthesis_service import retrieval_confidence_breakdown as _retrieval_confidence_breakdown
 from app.services.supabase_storage import create_signed_url
+
+_blended_confidence_for_stream = synthesis_service.blended_confidence_for_stream
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -144,6 +157,12 @@ def _citation_from_chunk(c, bucket: str) -> "CitationItem":
 class QueryResponse(BaseModel):
     answer: str
     confidence: float
+    # Additive: breaks "confidence" down into its weighted components (retrieval
+    # signal vs. Gemma's self-rating, or just retrieval when no Gemma rating
+    # exists — see synthesis_service.retrieval_confidence_breakdown /
+    # _blended_breakdown / blended_confidence_for_stream). None only if
+    # synthesis raised before a breakdown could be built.
+    confidence_breakdown: Optional[dict] = None
     citations: list[CitationItem]
     retrieval_stats: dict
     query: str
@@ -259,7 +278,7 @@ async def query_documents(req: QueryRequest):
         try:
             _t = time.time()
             retrieved = await asyncio.to_thread(
-                retriever_service.retrieve,
+                _classic_retrieve_fn(),
                 query=req.query,
                 document_types=req.document_types,
                 document_id=req.document_id,
@@ -415,6 +434,7 @@ async def query_documents(req: QueryRequest):
         synthesis = {
             "answer": "Answer synthesis failed. Please review the citations below.",
             "confidence": 0.0,
+            "confidence_breakdown": None,
             "sources_used": [],
             "notes": str(e),
         }
@@ -435,6 +455,7 @@ async def query_documents(req: QueryRequest):
     return QueryResponse(
         answer=synthesis["answer"],
         confidence=synthesis["confidence"],
+        confidence_breakdown=synthesis.get("confidence_breakdown"),
         citations=citations,
         retrieval_stats=retrieval_stats,
         query=req.query,
@@ -524,10 +545,23 @@ async def query_documents_stream(req: QueryRequest):
                 min(round(sum(c.relevance_score for c in final_chunks) / len(final_chunks), 2), 1.0)
                 if final_chunks else 0.0
             )
+            confidence_breakdown = {
+                "method": "chunk_average",
+                "final": confidence,
+                "components": [
+                    {
+                        "label": f"Average relevance across {len(final_chunks)} chunk(s)",
+                        "score": confidence,
+                        "weight": 1.0,
+                        "detail": None,
+                    },
+                ],
+            }
             done_payload = {
                 "type": "done",
                 "citations": [c.model_dump() for c in citations],
                 "confidence": confidence,
+                "confidence_breakdown": confidence_breakdown,
                 "retrieval_stats": {
                     "total_retrieved": total_retrieved,
                     "pool_size": pool_size,
@@ -548,7 +582,7 @@ async def query_documents_stream(req: QueryRequest):
         # ── Classic path (unchanged) ──────────────────────────────────────────
         try:
             retrieved = await asyncio.to_thread(
-                retriever_service.retrieve,
+                _classic_retrieve_fn(),
                 query=req.query,
                 document_types=req.document_types,
                 document_id=req.document_id,
@@ -664,23 +698,48 @@ async def query_documents_stream(req: QueryRequest):
         # Python async generators forbid `yield` inside `finally` (SyntaxError).
         # Use a flag instead so the done event is always sent after try/except.
         synthesis_ok = True
+        answer_parts: list[str] = []
         # Announce synthesis start so the frontend can display model metadata
         # before the first token arrives.
         yield f"data: {_json.dumps({'type': 'synthesis_start', 'model': settings.GEMMA4_MODEL_NAME, 'max_tokens': settings.GEMMA4_MAX_TOKENS, 'chunks_used': len(final_chunks), 'stores_searched': stores_searched})}\n\n"
         try:
             async for token in synthesis_service.synthesize_stream(synthesis_query, final_chunks):
+                answer_parts.append(token)
                 yield f"data: {_json.dumps({'type': 'token', 'text': token})}\n\n"
         except Exception:
             logger.exception("Streaming synthesis error")
             synthesis_ok = False
             yield f"data: {_json.dumps({'type': 'token', 'text': 'Answer synthesis failed. Please review the citations below.'})}\n\n"
 
+        # Confidence: synthesize_stream() has no JSON envelope to carry Gemma's
+        # own confidence, so ask for one in a small follow-up call against the
+        # answer that was just streamed (blended_confidence_for_stream falls
+        # back to retrieval-only if that call fails/times out). The visible
+        # answer has already fully streamed by this point — this only delays
+        # the trailing "done" event, not the perceived response time.
+        if synthesis_ok and answer_parts:
+            conf_result = await _blended_confidence_for_stream(
+                synthesis_query, "".join(answer_parts), final_chunks,
+            )
+        else:
+            ret_breakdown = _retrieval_confidence_breakdown(final_chunks)
+            conf_result = {
+                "confidence": ret_breakdown["score"],
+                "confidence_breakdown": {
+                    "method": "retrieval_only",
+                    "final": ret_breakdown["score"],
+                    "components": [
+                        {"label": "Retrieval confidence", "score": ret_breakdown["score"], "weight": 1.0, "detail": ret_breakdown},
+                    ],
+                },
+            }
+
         # Always send the done event — whether synthesis succeeded or not.
-        confidence = _retrieval_confidence(final_chunks)
         done_payload = {
             "type": "done",
             "citations": [c.model_dump() for c in citations],
-            "confidence": confidence,
+            "confidence": conf_result["confidence"],
+            "confidence_breakdown": conf_result["confidence_breakdown"],
             "retrieval_stats": {
                 "total_retrieved": len(retrieved),
                 "pool_size": pool_size,

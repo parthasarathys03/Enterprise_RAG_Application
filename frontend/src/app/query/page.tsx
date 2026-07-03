@@ -53,10 +53,29 @@ interface UserMessage {
   content: string;
 }
 
+interface ConfidenceComponent {
+  label: string;
+  score: number;
+  weight: number;
+  detail?: {
+    top_chunk_score?: number;
+    top3_mean_score?: number;
+    weights?: { top_chunk: number; top3_mean: number };
+    score?: number;
+  } | null;
+}
+
+interface ConfidenceBreakdown {
+  method: "blended" | "retrieval_only" | "chunk_average" | string;
+  final: number;
+  components: ConfidenceComponent[];
+}
+
 interface AssistantMessage {
   role: "assistant";
   content: string;
   confidence: number;
+  confidenceBreakdown?: ConfidenceBreakdown | null;
   citations: CitationItem[];
   processingTime: number;
   storesSearched: string[];
@@ -123,6 +142,36 @@ function confidenceInfo(c: number) {
   if (c >= 0.6) return { label: "Good", color: "text-blue-400",    bg: "bg-blue-500" };
   if (c >= 0.4) return { label: "Moderate", color: "text-amber-400", bg: "bg-amber-500" };
   return { label: "Low", color: "text-gray-400", bg: "bg-gray-500" };
+}
+
+// Compact "Retrieval XX%×YY%wt + Gemma XX%×YY%wt" line shown inline under the
+// confidence bar so the weighting is always visible in the chat response — no
+// click/hover required. Returns null when there's nothing meaningful to show
+// (e.g. confidence_breakdown missing for an older/restored message that
+// predates this field).
+function confidenceWeightSummary(breakdown?: ConfidenceBreakdown | null): string | null {
+  if (!breakdown || !breakdown.components?.length) return null;
+  const pct = (n: number) => Math.round(n * 100);
+
+  if (breakdown.method === "blended") {
+    const [retrieval, gemma] = breakdown.components;
+    if (!retrieval || !gemma) return null;
+    return `Retrieval ${pct(retrieval.score)}%×${pct(retrieval.weight)}%wt + Gemma ${pct(gemma.score)}%×${pct(gemma.weight)}%wt`;
+  }
+
+  if (breakdown.method === "retrieval_only") {
+    const detail = breakdown.components[0]?.detail;
+    if (detail?.top_chunk_score != null && detail?.top3_mean_score != null && detail.weights) {
+      return `Best chunk ${pct(detail.top_chunk_score)}%×${pct(detail.weights.top_chunk)}%wt + Top-3 avg ${pct(detail.top3_mean_score)}%×${pct(detail.weights.top3_mean)}%wt`;
+    }
+    return null;
+  }
+
+  if (breakdown.method === "chunk_average") {
+    return breakdown.components[0]?.label ?? null;
+  }
+
+  return null;
 }
 
 function formatSessionDate(iso: string) {
@@ -897,6 +946,112 @@ function StaticPipeline({ synthesisInfo, embeddingModel, rerankerName }: {
   );
 }
 
+// ── Confidence badge (click to expand full weighted breakdown) ──────────────────
+
+function ConfidenceBadge({
+  confidence,
+  breakdown,
+}: {
+  confidence: number;
+  breakdown?: ConfidenceBreakdown | null;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const ci = confidenceInfo(confidence);
+  const pct = Math.round(confidence * 100);
+  const weightSummary = confidenceWeightSummary(breakdown);
+  const pctOf = (n: number) => Math.round(n * 100);
+
+  const methodNote =
+    breakdown?.method === "blended"
+      ? "Weighted blend of reranker relevance and Gemma's self-rated confidence."
+      : breakdown?.method === "retrieval_only"
+      ? "Based on reranker relevance scores only — no Gemma self-rating was available for this answer."
+      : breakdown?.method === "chunk_average"
+      ? "Simple average of the relevance scores across all cited chunks."
+      : null;
+
+  return (
+    <div className="flex flex-col gap-0.5">
+      <button
+        type="button"
+        onClick={() => breakdown && setExpanded((e) => !e)}
+        disabled={!breakdown}
+        className={cn("flex flex-col gap-0.5 text-left", breakdown ? "cursor-pointer group" : "cursor-default")}
+        title={breakdown ? "Click for confidence details" : `Confidence: ${pct}% (${ci.label})`}
+      >
+        <div className="flex items-center gap-1.5">
+          <div className="w-16 h-1.5 rounded-full bg-gray-200 dark:bg-gray-700/50 overflow-hidden">
+            <div
+              className={cn("h-full rounded-full transition-all", ci.bg)}
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+          <span className={cn("text-[10px] font-medium", ci.color)}>
+            {ci.label} confidence · {pct}%
+          </span>
+          {breakdown && (
+            expanded
+              ? <ChevronDown className="h-2.5 w-2.5 text-gray-400 group-hover:text-gray-300 transition-colors" />
+              : <ChevronRight className="h-2.5 w-2.5 text-gray-400 group-hover:text-gray-300 transition-colors" />
+          )}
+        </div>
+        {weightSummary && (
+          <span className="text-[9px] font-mono text-gray-400 dark:text-gray-500 pl-0.5">
+            {weightSummary}
+          </span>
+        )}
+      </button>
+
+      {expanded && breakdown && (
+        <div className="ml-0.5 pl-2.5 border-l-2 border-gray-200 dark:border-gray-700/50 space-y-2 py-1 max-w-xs">
+          {breakdown.components.map((comp, i) => (
+            <div key={i} className="space-y-1">
+              <div className="flex items-center justify-between gap-2 text-[10px]">
+                <span className="text-gray-500 dark:text-gray-400">{comp.label}</span>
+                <span className="font-mono text-gray-600 dark:text-gray-300">
+                  {pctOf(comp.score)}% <span className="text-gray-400 dark:text-gray-600">× {pctOf(comp.weight)}% wt</span>
+                </span>
+              </div>
+              <div className="w-full h-1 rounded-full bg-gray-200 dark:bg-gray-700/50 overflow-hidden">
+                <div className="h-full rounded-full bg-blue-400/70 dark:bg-blue-500/60" style={{ width: `${pctOf(comp.score)}%` }} />
+              </div>
+
+              {/* Retrieval sub-components (best chunk vs top-3 mean) */}
+              {comp.detail && comp.detail.top_chunk_score != null && (
+                <div className="ml-2 pl-2 border-l border-gray-200/70 dark:border-gray-700/40 space-y-1 pt-0.5">
+                  <div className="flex items-center justify-between gap-2 text-[9px] text-gray-400 dark:text-gray-500">
+                    <span>Best-matching chunk</span>
+                    <span className="font-mono">
+                      {pctOf(comp.detail.top_chunk_score)}% × {pctOf(comp.detail.weights?.top_chunk ?? 0)}% wt
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[9px] text-gray-400 dark:text-gray-500">
+                    <span>Top-3 chunk average</span>
+                    <span className="font-mono">
+                      {pctOf(comp.detail.top3_mean_score ?? 0)}% × {pctOf(comp.detail.weights?.top3_mean ?? 0)}% wt
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
+
+          <div className="flex items-center justify-between text-[10px] pt-1.5 border-t border-gray-200/70 dark:border-gray-700/40">
+            <span className="font-semibold text-gray-600 dark:text-gray-300">Final confidence</span>
+            <span className={cn("font-mono font-semibold", ci.color)}>{pctOf(breakdown.final)}%</span>
+          </div>
+
+          {methodNote && (
+            <p className="text-[9px] text-gray-400 dark:text-gray-500 italic leading-relaxed">
+              {methodNote}
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── Document chat ──────────────────────────────────────────────────────────────
 
 interface DocumentChatProps {
@@ -1085,6 +1240,7 @@ function DocumentChat({
         setStreamingText(fullText);
         doneData = {
           confidence: json.confidence,
+          confidence_breakdown: json.confidence_breakdown,
           citations: json.citations,
           processing_time_seconds: json.processing_time_seconds,
           retrieval_stats: json.retrieval_stats,
@@ -1134,6 +1290,7 @@ function DocumentChat({
         role: "assistant",
         content: fullText || "No response received.",
         confidence: doneData?.confidence ?? 0,
+        confidenceBreakdown: doneData?.confidence_breakdown ?? null,
         citations: doneData?.citations ?? [],
         processingTime: doneData?.processing_time_seconds ?? 0,
         storesSearched: doneData?.retrieval_stats?.stores_searched ?? [],
@@ -1436,32 +1593,17 @@ function DocumentChat({
                       )}
                       {/* Pipeline stages — always shown as completed */}
                       <StaticPipeline synthesisInfo={msg.synthesisInfo} embeddingModel={embeddingModel} rerankerName={rerankerName} />
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="flex items-center gap-3">
-                          {(() => {
-                            const ci = confidenceInfo(msg.confidence);
-                            return (
-                              <div className="flex items-center gap-1.5">
-                                <div className="w-16 h-1.5 rounded-full bg-gray-200 dark:bg-gray-700/50 overflow-hidden">
-                                  <div
-                                    className={cn("h-full rounded-full transition-all", ci.bg)}
-                                    style={{ width: `${Math.round(msg.confidence * 100)}%` }}
-                                  />
-                                </div>
-                                <span className={cn("text-[10px] font-medium", ci.color)}>
-                                  {Math.round(msg.confidence * 100)}%
-                                </span>
-                              </div>
-                            );
-                          })()}
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-3">
+                          <ConfidenceBadge confidence={msg.confidence} breakdown={msg.confidenceBreakdown} />
 
-                          <div className="flex items-center gap-1 text-[10px] text-gray-500 dark:text-gray-500">
+                          <div className="flex items-center gap-1 text-[10px] text-gray-500 dark:text-gray-500 pt-0.5">
                             <Clock className="h-2.5 w-2.5" />
                             {msg.processingTime}s
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1" title="Knowledge stores searched for this query">
+                        <div className="flex items-center gap-1 flex-shrink-0" title="Knowledge stores searched for this query">
                           {msg.storesSearched.map((s) => {
                             const meta = STORE_META[s] ?? STORE_META.vector;
                             const Icon = meta.icon;

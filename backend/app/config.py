@@ -33,7 +33,24 @@ class Settings(BaseSettings):
     # default: it adds a full Gemma round-trip on the critical path, and the
     # rule-based fallback is instant and recall-safe (searches all stores when
     # ambiguous). Turn on only if store routing precision matters more than latency.
+    # With INTENT_USE_SEMANTIC_ROUTER on (default), Gemma is only ever reached
+    # as the last-resort tier for queries neither rules nor the embedding
+    # router could confidently classify — see intent_service.classify_intent.
     INTENT_USE_LLM: bool = False
+    # Embedding-centroid store router (semantic_router.py) — classifies the
+    # query by cosine similarity against per-store prototype embeddings. Reuses
+    # the query embedding retrieve() already computes, so it adds no extra
+    # model call or network round-trip. On by default: strictly cheaper and
+    # more robust to paraphrasing than the keyword-only rule fallback.
+    INTENT_USE_SEMANTIC_ROUTER: bool = True
+    # Below this cosine similarity to every store's centroid, the query is
+    # considered ambiguous — search all stores (recall-safe) rather than trust
+    # a low-similarity match.
+    INTENT_SEMANTIC_MIN_SIMILARITY: float = 0.30
+    # Similarity gap between the best- and second-best-matching store needed to
+    # call it an unambiguous single-store match. Below this gap, all stores
+    # within the margin of the top score are returned together.
+    INTENT_SEMANTIC_MARGIN: float = 0.05
 
     # ── Embeddings / Reranker ─────────────────────────────────
     BGE_MODEL_NAME: str = "BAAI/bge-large-en-v1.5"
@@ -61,6 +78,29 @@ class Settings(BaseSettings):
     AGENTIC_MAX_LOOPS: int = 2
     SPYDER_MIN_CONFIDENCE: float = 0.6
     HYBRID_RRF_K: int = 60
+    # Run hybrid semantic+keyword retrieval in the CLASSIC (non-agentic) query
+    # path — no RAVEN/SPYDER loop, just hybrid_retrieve() in place of
+    # retriever_service.retrieve(). Independent of AGENTIC_RAG_ENABLED.
+    # False (default) = classic path behavior byte-identical to before.
+    HYBRID_IN_CLASSIC_PATH: bool = False
+
+    # ── Retrieval cache (additive, opt-in) ────────────────────
+    # Master flag — False (default) means embed_query()/retrieve() behave
+    # exactly as before this module existed; retrieval_cache is never imported.
+    RETRIEVAL_CACHE_ENABLED: bool = False
+    # Query-embedding cache: safe whenever the master flag is on — a cached
+    # embedding is never stale (BGE is static/deterministic). TTL is memory
+    # housekeeping only, not correctness.
+    RETRIEVAL_CACHE_EMBEDDINGS_ENABLED: bool = True
+    RETRIEVAL_CACHE_EMBEDDING_TTL_SECONDS: int = 21600   # 6h
+    RETRIEVAL_CACHE_EMBEDDING_MAX_ENTRIES: int = 5000    # ~21 MB ceiling
+    # Full-retrieve()-result cache: OFF by default even when the master flag
+    # is on — results depend on live DB state, so a just-ingested document can
+    # stay hidden for up to RESULT_TTL seconds. Opt in only if that staleness
+    # window is acceptable.
+    RETRIEVAL_CACHE_RESULTS_ENABLED: bool = False
+    RETRIEVAL_CACHE_RESULT_TTL_SECONDS: int = 90
+    RETRIEVAL_CACHE_RESULT_MAX_ENTRIES: int = 500
 
     # ── App ───────────────────────────────────────────────────
     APP_ENV: str = "development"
