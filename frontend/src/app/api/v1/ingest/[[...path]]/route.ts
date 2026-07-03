@@ -33,6 +33,11 @@ async function proxy(req: NextRequest, pathSegments?: string[]) {
       headers,
       body,
       signal: controller.signal,
+      // This proxies live status polling (pipelines/{run_id}, status/{job_id}).
+      // Next's server-side fetch() defaults to caching GET requests; without
+      // this, repeated polls to the same URL during a run can be served a
+      // stale cached body instead of reaching the backend.
+      cache: "no-store",
     });
     clearTimeout(timer);
 

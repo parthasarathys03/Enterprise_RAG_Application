@@ -186,9 +186,11 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
         # Phase 1 (pre-filter + OCR + upload) runs sequentially per image so the
         # ImagePrefilter's stateful duplicate detection stays deterministic.
         # Phase 2 (the slow VLM network call) runs with bounded concurrency
-        # (VLM_MAX_CONCURRENCY) via a ThreadPoolExecutor; DB rows are inserted
-        # once all VLM results are gathered. progress climbs 0→100 across the
-        # N images as each one's VLM call (or fallback) completes.
+        # (VLM_MAX_CONCURRENCY) via a ThreadPoolExecutor. Each record is written
+        # to image_store the moment its VLM call (or fallback) completes — inside
+        # the on_record callback below, which as_completed() invokes on the main
+        # thread one at a time, so these DB writes never race each other — so the
+        # UI's image count climbs live instead of jumping from 0 to N at the end.
         if parsed_doc.images:
             job_repo.update_job(job_id, "images", progress=0)
             t0 = time.monotonic()
@@ -200,16 +202,16 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                 n_images = len(parsed_doc.images)
                 clear_document_images(document_id)   # once — appends below survive
 
-                # bump progress after every finished image so the UI count climbs
-                # live. With VLM_MAX_CONCURRENCY > 1 this fires in VLM-completion
-                # order rather than original image order — fine, since progress
-                # is a count, not a per-index stream.
-                _done = {"n": 0}
+                # image_store is a pure repository — no embedding here. The
+                # destination-store embedding is generated later in
+                # store_image_derived_chunks from the destination content.
+                _stored = {"n": 0}
 
                 def _on_record(_i, _res):
-                    _done["n"] += 1
+                    append_images(document_id, [_res[0]])   # no clear — append
+                    _stored["n"] += 1
                     job_repo.update_job(
-                        job_id, "images", progress=round(_done["n"] / n_images * 100),
+                        job_id, "images", progress=round(_stored["n"] / n_images * 100),
                     )
 
                 records, _embed_texts = _build_image_records_parallel(
@@ -217,13 +219,7 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                     on_record=_on_record,
                     max_workers=_settings.VLM_MAX_CONCURRENCY,
                 )
-                # image_store is a pure repository — no embedding here. The
-                # destination-store embedding is generated later in
-                # store_image_derived_chunks from the destination content.
-                stored = 0
-                for rec in records:
-                    append_images(document_id, [rec])   # no clear — append
-                    stored += 1
+                stored = _stored["n"]
                 if stored:
                     logger.info("[%s] Stored %d/%d images (incremental)", document_id, stored, n_images)
                 else:

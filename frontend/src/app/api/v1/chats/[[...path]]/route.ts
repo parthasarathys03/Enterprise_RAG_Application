@@ -17,6 +17,9 @@ async function proxy(req: NextRequest, pathSegments?: string[]) {
       method: req.method,
       headers: { "Content-Type": "application/json" },
       body,
+      // See the ingest proxy for why: Next's server-side fetch() defaults to
+      // caching GET requests, which would stale-lock chat history polling.
+      cache: "no-store",
     });
     const data = await upstream.text();
     return new NextResponse(data, {

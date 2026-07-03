@@ -317,7 +317,7 @@ def analyze_image(png_bytes: bytes, raw_ocr_text: str) -> dict:
                     {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
                 ],
             }],
-            "max_tokens": 4096,
+            "max_tokens": settings.VLM_MAX_TOKENS,
             "temperature": 0.0,
         }
 

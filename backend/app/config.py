@@ -139,6 +139,12 @@ class Settings(BaseSettings):
     # Max VLM image analyses in flight at once during ingestion. Bounds pressure on
     # the CDAC endpoint while still overlapping the per-image latency. 1 = sequential.
     VLM_MAX_CONCURRENCY: int = 4
+    # Max output tokens for the per-image VLM extraction call (image_analysis_service).
+    # Kept separate from GEMMA4_MAX_TOKENS (used by query-answer synthesis, a different
+    # call site with different needs). GEMMA4_MAX_TOKENS's own comment notes 2048
+    # already caused ~3x latency on this backend — the image call previously hardcoded
+    # 4096, which measured at ~293s/image (24+ min for a 5-image document).
+    VLM_MAX_TOKENS: int = 1536
     # Run the VLM on Docling-extracted table crops (image + Docling text as OCR
     # evidence) to reconstruct a clean structured table — correct OCR errors,
     # recover missing values, rebuild merged cells. VLM output becomes authoritative

@@ -27,6 +27,14 @@ const BASE = typeof window !== "undefined" ? "" : (process.env.NEXT_PUBLIC_API_U
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     headers: { "Content-Type": "application/json", ...init?.headers },
+    // Our polling hooks (useDocumentImages, usePipeline, etc.) hit the exact
+    // same URL every 1-1.2s while a run is live. Without this, the browser's
+    // HTTP cache can serve back the FIRST response it saw for that URL (e.g.
+    // "0 images" from before any figure was stored) on every later poll,
+    // since the backend sends no Cache-Control header telling it not to.
+    // React Query's own refetch logic is irrelevant once that happens — the
+    // fetch never reaches the network. Always bypass the HTTP cache.
+    cache: "no-store",
     ...init,
   });
   if (!res.ok) {
