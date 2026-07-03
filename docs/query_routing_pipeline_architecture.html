@@ -1,0 +1,980 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MANTHAN — Query &amp; Routing Pipeline</title>
+<meta name="description" content="How a chat query becomes a cited answer: architecture diagram, embedding, three-tier store routing, multi-store retrieval, reranking, and synthesis." />
+
+<style>
+  :root{
+    --paper: #eef2f7;
+    --paper-raised: #ffffff;
+    --ink: #101826;
+    --ink-soft: #3c485c;
+    --ink-faint: #6b7889;
+    --line: #ccd5e0;
+    --line-strong: #aab6c6;
+    --accent: #0f6e6a;
+    --accent-ink: #ffffff;
+    --accent-soft: #dcefee;
+    --warn: #a2621a;
+    --warn-soft: #f5e6d3;
+    --store-vector: #4c6fa8;
+    --store-vector-soft: #e2e9f4;
+    --store-clause: #8b3f63;
+    --store-clause-soft: #f3e1ea;
+    --store-research: #3f7a55;
+    --store-research-soft: #e1efe4;
+    --store-table: #a2621a;
+    --store-table-soft: #f5e6d3;
+    --code-bg: #101826;
+    --code-fg: #dfe7f0;
+    --code-accent: #7fd6cf;
+    --shadow: 0 1px 2px rgba(16,24,38,0.06), 0 8px 24px -12px rgba(16,24,38,0.18);
+    --radius: 3px;
+
+    --font-display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, "Times New Roman", serif;
+    --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", "Consolas", "SFMono-Regular", Menlo, monospace;
+  }
+
+  @media (prefers-color-scheme: dark){
+    :root{
+      --paper: #0b111a;
+      --paper-raised: #121a26;
+      --ink: #e8edf5;
+      --ink-soft: #b7c2d1;
+      --ink-faint: #7f8ba0;
+      --line: #263241;
+      --line-strong: #364457;
+      --accent: #5fd1c8;
+      --accent-ink: #06201d;
+      --accent-soft: #123634;
+      --warn: #e3a455;
+      --warn-soft: #3a2a15;
+      --store-vector: #8fb0e8;
+      --store-vector-soft: #1c2b45;
+      --store-clause: #dd93b6;
+      --store-clause-soft: #3a2130;
+      --store-research: #83c99a;
+      --store-research-soft: #1c3626;
+      --store-table: #e3a455;
+      --store-table-soft: #3a2a15;
+      --code-bg: #06090f;
+      --code-fg: #dfe7f0;
+      --code-accent: #7fd6cf;
+      --shadow: 0 1px 2px rgba(0,0,0,0.4), 0 8px 24px -12px rgba(0,0,0,0.6);
+    }
+  }
+  :root[data-theme="dark"]{
+    --paper: #0b111a; --paper-raised: #121a26; --ink: #e8edf5; --ink-soft: #b7c2d1; --ink-faint: #7f8ba0;
+    --line: #263241; --line-strong: #364457; --accent: #5fd1c8; --accent-ink: #06201d; --accent-soft: #123634;
+    --warn: #e3a455; --warn-soft: #3a2a15;
+    --store-vector: #8fb0e8; --store-vector-soft: #1c2b45;
+    --store-clause: #dd93b6; --store-clause-soft: #3a2130;
+    --store-research: #83c99a; --store-research-soft: #1c3626;
+    --store-table: #e3a455; --store-table-soft: #3a2a15;
+    --code-bg: #06090f; --code-fg: #dfe7f0; --code-accent: #7fd6cf;
+    --shadow: 0 1px 2px rgba(0,0,0,0.4), 0 8px 24px -12px rgba(0,0,0,0.6);
+  }
+  :root[data-theme="light"]{
+    --paper: #eef2f7; --paper-raised: #ffffff; --ink: #101826; --ink-soft: #3c485c; --ink-faint: #6b7889;
+    --line: #ccd5e0; --line-strong: #aab6c6; --accent: #0f6e6a; --accent-ink: #ffffff; --accent-soft: #dcefee;
+    --warn: #a2621a; --warn-soft: #f5e6d3;
+    --store-vector: #4c6fa8; --store-vector-soft: #e2e9f4;
+    --store-clause: #8b3f63; --store-clause-soft: #f3e1ea;
+    --store-research: #3f7a55; --store-research-soft: #e1efe4;
+    --store-table: #a2621a; --store-table-soft: #f5e6d3;
+    --code-bg: #101826; --code-fg: #dfe7f0; --code-accent: #7fd6cf;
+    --shadow: 0 1px 2px rgba(16,24,38,0.06), 0 8px 24px -12px rgba(16,24,38,0.18);
+  }
+
+  *{ box-sizing: border-box; }
+  html{ color-scheme: light dark; }
+  body{
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-body);
+    font-size: 16px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  a{ color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+  a:focus-visible, button:focus-visible, summary:focus-visible{
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
+  h1,h2,h3,h4{
+    font-family: var(--font-display);
+    font-weight: 600;
+    text-wrap: balance;
+    color: var(--ink);
+    margin: 0 0 0.5em;
+  }
+  p{ margin: 0 0 1em; max-width: 68ch; color: var(--ink-soft); }
+  code, .mono{ font-family: var(--font-mono); font-size: 0.88em; }
+  code{
+    background: var(--accent-soft);
+    color: var(--ink);
+    padding: 0.1em 0.4em;
+    border-radius: 2px;
+  }
+  .num{ font-variant-numeric: tabular-nums; }
+
+  /* ── Page shell ─────────────────────────────────────────────── */
+  .shell{
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 0 clamp(1rem, 3vw, 2.5rem);
+  }
+
+  header.masthead{
+    border-bottom: 1px solid var(--line);
+    padding: clamp(2rem, 5vw, 3.5rem) 0 2rem;
+  }
+  .eyebrow{
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5em;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin-bottom: 1rem;
+  }
+  .eyebrow::before{
+    content: "";
+    width: 7px; height: 7px;
+    background: var(--accent);
+    display: inline-block;
+    border-radius: 1px;
+    transform: rotate(45deg);
+  }
+  h1.title{ font-size: clamp(2rem, 4vw, 2.7rem); line-height: 1.12; max-width: 20ch; }
+  .subtitle{ font-size: 1.15rem; max-width: 46ch; color: var(--ink-soft); margin-top: 0.6rem; }
+  .meta-row{
+    display: flex; flex-wrap: wrap; gap: 1.6rem;
+    margin-top: 1.6rem;
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    color: var(--ink-faint);
+  }
+  .meta-row dt{ text-transform: uppercase; letter-spacing: 0.08em; font-size: 0.68rem; margin-bottom: 0.2em; }
+  .meta-row dd{ margin: 0; color: var(--ink-soft); }
+
+  /* ── Layout: rail + content ─────────────────────────────────── */
+  .layout{
+    display: grid;
+    grid-template-columns: 210px minmax(0, 1fr);
+    gap: clamp(1.5rem, 4vw, 3.5rem);
+    padding: 2.5rem 0 5rem;
+    align-items: start;
+  }
+  nav.rail{
+    position: sticky;
+    top: 1.5rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+  }
+  nav.rail a{
+    color: var(--ink-faint);
+    text-decoration: none;
+    padding: 0.4rem 0.6rem;
+    border-left: 2px solid transparent;
+    border-radius: 0 3px 3px 0;
+  }
+  nav.rail a:hover{ color: var(--ink); background: var(--paper-raised); }
+  nav.rail a.active{
+    color: var(--accent);
+    border-left-color: var(--accent);
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+  nav.rail .rail-title{
+    font-size: 0.68rem; letter-spacing: 0.1em; text-transform: uppercase;
+    color: var(--ink-faint); padding: 0 0.6rem; margin: 1.1rem 0 0.3rem;
+  }
+  nav.rail .rail-title:first-child{ margin-top: 0; }
+
+  main{ min-width: 0; }
+  section{ margin-bottom: 4rem; scroll-margin-top: 1.5rem; }
+  section > .section-head{ margin-bottom: 1.5rem; }
+  section h2{ font-size: 1.55rem; }
+  section h3{ font-size: 1.12rem; margin-top: 1.8rem; }
+  .kicker{
+    font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.12em;
+    text-transform: uppercase; color: var(--accent); display: block; margin-bottom: 0.4rem;
+  }
+
+  .lede{ font-size: 1.05rem; max-width: 62ch; }
+
+  /* ── Cards / panels ─────────────────────────────────────────── */
+  .panel{
+    background: var(--paper-raised);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 1.5rem 1.7rem;
+  }
+  .panel + .panel{ margin-top: 1rem; }
+
+  /* ── Overview diagram ───────────────────────────────────────── */
+  .flowline{
+    display: flex; flex-wrap: wrap; align-items: stretch;
+    gap: 0; margin: 1.8rem 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    overflow: hidden;
+    background: var(--paper-raised);
+  }
+  .flowline .step{
+    flex: 1 1 140px;
+    padding: 1rem 1.1rem;
+    border-right: 1px solid var(--line);
+    position: relative;
+  }
+  .flowline .step:last-child{ border-right: none; }
+  .flowline .step .tag{
+    font-family: var(--font-mono); font-size: 0.68rem; text-transform: uppercase;
+    letter-spacing: 0.08em; color: var(--ink-faint); display: block; margin-bottom: 0.3rem;
+  }
+  .flowline .step .label{ font-weight: 600; font-size: 0.95rem; }
+  .flowline .step.accent{ background: var(--accent-soft); }
+  .flowline .step.optional{ opacity: 0.72; }
+  .flowline .step .note{ font-size: 0.78rem; color: var(--ink-faint); margin-top: 0.25rem; }
+
+  /* ── Numbered pipeline stage list (real sequences only) ────── */
+  .stage-list{ position: relative; margin: 1.6rem 0; }
+  .stage{
+    display: grid;
+    grid-template-columns: 42px minmax(0,1fr);
+    gap: 1rem;
+    position: relative;
+    padding-bottom: 1.8rem;
+  }
+  .stage:last-child{ padding-bottom: 0; }
+  .stage .rail-dot{
+    width: 42px; display: flex; flex-direction: column; align-items: center;
+  }
+  .stage .rail-dot .num{
+    width: 30px; height: 30px; border-radius: 50%;
+    background: var(--paper-raised); border: 1.5px solid var(--accent);
+    color: var(--accent); font-family: var(--font-mono); font-weight: 700; font-size: 0.82rem;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .stage .rail-dot .spine{ flex: 1; width: 1.5px; background: var(--line-strong); margin-top: 2px; }
+  .stage:last-child .rail-dot .spine{ display: none; }
+  .stage .stage-body h4{ font-size: 1.02rem; margin-bottom: 0.35rem; }
+  .stage .stage-body{ padding-top: 0.2rem; }
+
+  /* ── Chips: store types ─────────────────────────────────────── */
+  .chip{
+    display: inline-flex; align-items: center; gap: 0.4em;
+    font-family: var(--font-mono); font-size: 0.74rem; font-weight: 600;
+    padding: 0.18em 0.6em; border-radius: 20px; white-space: nowrap;
+  }
+  .chip::before{ content:""; width:7px; height:7px; border-radius:50%; }
+  .chip.vector{ background: var(--store-vector-soft); color: var(--store-vector); }
+  .chip.vector::before{ background: var(--store-vector); }
+  .chip.clause{ background: var(--store-clause-soft); color: var(--store-clause); }
+  .chip.clause::before{ background: var(--store-clause); }
+  .chip.research{ background: var(--store-research-soft); color: var(--store-research); }
+  .chip.research::before{ background: var(--store-research); }
+  .chip.table{ background: var(--store-table-soft); color: var(--store-table); }
+  .chip.table::before{ background: var(--store-table); }
+
+  /* ── Tables ─────────────────────────────────────────────────── */
+  .table-wrap{ overflow-x: auto; margin: 1.4rem 0; border: 1px solid var(--line); border-radius: var(--radius); }
+  table{ border-collapse: collapse; width: 100%; min-width: 520px; font-size: 0.92rem; background: var(--paper-raised); }
+  caption{ caption-side: top; text-align: left; padding: 0.6rem 0.9rem; font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--ink-faint); border-bottom: 1px solid var(--line); }
+  th, td{ text-align: left; padding: 0.65rem 0.9rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  thead th{ font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-faint); font-weight: 600; background: color-mix(in srgb, var(--paper) 45%, var(--paper-raised)); }
+  tbody tr:last-child td{ border-bottom: none; }
+  td.num, th.num{ font-variant-numeric: tabular-nums; font-family: var(--font-mono); }
+
+  /* ── Code blocks ────────────────────────────────────────────── */
+  pre{
+    background: var(--code-bg); color: var(--code-fg);
+    padding: 1rem 1.2rem; border-radius: var(--radius);
+    overflow-x: auto; font-family: var(--font-mono); font-size: 0.85rem; line-height: 1.55;
+    margin: 1rem 0;
+  }
+  pre code{ background: none; color: inherit; padding: 0; }
+  pre .c{ color: var(--code-accent); }
+  pre .kw{ color: #e3a455; }
+
+  /* ── Router flow (tiered escalation) ───────────────────────── */
+  .router-flow{ display: flex; flex-direction: column; gap: 0; margin: 1.8rem 0; }
+  .tier-card{
+    display: grid; grid-template-columns: 96px minmax(0,1fr);
+    gap: 1.2rem;
+    background: var(--paper-raised); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 1.3rem 1.4rem;
+    box-shadow: var(--shadow);
+  }
+  .tier-card .tier-badge{
+    display: flex; flex-direction: column; align-items: flex-start; gap: 0.4rem;
+  }
+  .tier-badge .tier-no{
+    font-family: var(--font-mono); font-weight: 700; font-size: 1.6rem; color: var(--accent); line-height: 1;
+  }
+  .tier-badge .tier-cost{
+    font-family: var(--font-mono); font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--ink-faint); border: 1px solid var(--line); border-radius: 10px; padding: 0.15em 0.55em;
+  }
+  .tier-card h4{ font-size: 1.05rem; margin-bottom: 0.3rem; }
+  .tier-card .mech{ font-size: 0.94rem; color: var(--ink-soft); margin-bottom: 0.7rem; }
+  .gate{
+    display: flex; align-items: center; gap: 0.6rem;
+    font-family: var(--font-mono); font-size: 0.8rem;
+    color: var(--ink);
+    background: var(--accent-soft);
+    border-radius: 3px; padding: 0.5rem 0.8rem;
+  }
+  .gate .arrow{ color: var(--accent); font-weight: 700; }
+  .connector{
+    height: 2rem; width: 1.5px; background: var(--line-strong); margin-left: calc(48px + 1.2rem + 1px);
+  }
+  .fallback-box{
+    display: grid; grid-template-columns: 96px minmax(0,1fr); gap: 1.2rem;
+    border: 1.5px dashed var(--line-strong); border-radius: var(--radius);
+    padding: 1.2rem 1.4rem;
+  }
+  .fallback-box .tier-badge .tier-no{ color: var(--ink-faint); }
+
+  /* ── Confidence axis ────────────────────────────────────────── */
+  .axis-wrap{ margin: 1.8rem 0; }
+  .axis{
+    position: relative; height: 8px; border-radius: 4px;
+    background: linear-gradient(to right, var(--warn-soft), var(--accent-soft));
+    margin: 2.2rem 0 0.6rem;
+  }
+  .axis .mark{ position: absolute; top: -22px; transform: translateX(-50%); text-align: center; }
+  .axis .mark .dot{
+    position: absolute; top: 22px; left: 50%; transform: translate(-50%, -50%);
+    width: 10px; height: 10px; border-radius: 50%; background: var(--ink); border: 2px solid var(--paper-raised);
+  }
+  .axis .mark .val{ font-family: var(--font-mono); font-size: 0.72rem; font-weight: 700; white-space: nowrap; }
+  .axis .mark .lbl{ font-size: 0.68rem; color: var(--ink-faint); white-space: nowrap; }
+  .axis-scale{ display: flex; justify-content: space-between; font-family: var(--font-mono); font-size: 0.7rem; color: var(--ink-faint); }
+
+  /* ── Config reference ───────────────────────────────────────── */
+  .flag-name{ color: var(--accent); font-weight: 600; }
+  .default-true{ color: var(--store-research); }
+  .default-false{ color: var(--ink-faint); }
+
+  /* ── Worked example ─────────────────────────────────────────── */
+  .trace{ border-left: 2px solid var(--line-strong); padding-left: 1.4rem; margin: 1.6rem 0 1.6rem 0.4rem; }
+  .trace-step{ margin-bottom: 1.3rem; position: relative; }
+  .trace-step::before{
+    content: ""; position: absolute; left: -1.66rem; top: 0.35rem;
+    width: 9px; height: 9px; border-radius: 50%; background: var(--accent);
+  }
+  .trace-step .t-label{ font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-faint); }
+  .trace-step p{ margin: 0.25rem 0 0; }
+  .query-sample{
+    font-family: var(--font-mono); font-size: 0.95rem; background: var(--code-bg); color: var(--code-fg);
+    padding: 0.7rem 1rem; border-radius: var(--radius); display: inline-block; margin-bottom: 0.4rem;
+  }
+
+  .callout{
+    border-left: 3px solid var(--warn); background: var(--warn-soft);
+    padding: 0.9rem 1.1rem; border-radius: 0 var(--radius) var(--radius) 0; margin: 1.2rem 0;
+  }
+  .callout p{ margin: 0; color: var(--ink); max-width: none; }
+  .callout .callout-label{
+    font-family: var(--font-mono); font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--warn); display: block; margin-bottom: 0.3rem;
+  }
+
+  footer.colophon{
+    border-top: 1px solid var(--line);
+    padding: 2.5rem 0 3.5rem;
+    color: var(--ink-faint); font-size: 0.85rem;
+  }
+  footer.colophon .files{ font-family: var(--font-mono); font-size: 0.78rem; line-height: 2; columns: 2; }
+  @media (max-width: 640px){ footer.colophon .files{ columns: 1; } }
+
+  /* ── Architecture diagram (system-level, ingestion ⇄ stores ⇄ query) ─── */
+  .arch-diagram{
+    display: grid;
+    grid-template-columns: minmax(0,1fr) 64px minmax(0,1.05fr) 64px minmax(0,1fr);
+    align-items: stretch;
+    gap: 0;
+    margin: 1.8rem 0;
+  }
+  .arch-lane{
+    display: flex; flex-direction: column;
+    background: var(--paper-raised);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 1.1rem 1rem 1.3rem;
+    box-shadow: var(--shadow);
+  }
+  .arch-lane-title{
+    font-family: var(--font-mono); font-size: 0.68rem; text-transform: uppercase;
+    letter-spacing: 0.08em; color: var(--ink-faint); text-align: center;
+    margin-bottom: 0.9rem; padding-bottom: 0.7rem; border-bottom: 1px solid var(--line);
+  }
+  .arch-lane-title .mono{ display:block; font-size: 0.9em; text-transform: none; letter-spacing: 0; margin-top: 0.2em; }
+  .arch-box{
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 0.6rem 0.8rem;
+    font-size: 0.85rem;
+    font-weight: 600;
+    text-align: center;
+    color: var(--ink);
+  }
+  .arch-box .arch-sub{
+    display: block; font-family: var(--font-mono); font-weight: 400; font-size: 0.72rem;
+    color: var(--ink-faint); margin-top: 0.15em; text-transform: none; letter-spacing: 0;
+  }
+  .arch-box.arch-emphasis{
+    background: var(--accent-soft); border-color: var(--accent); color: var(--ink);
+  }
+  .arch-box.arch-endpoint{ background: transparent; border-style: dashed; border-color: var(--line-strong); font-weight: 500; color: var(--ink-soft); }
+  .arch-down{
+    align-self: center; color: var(--line-strong); font-size: 0.85rem; line-height: 1;
+    padding: 0.35rem 0; font-family: var(--font-mono);
+  }
+  .arch-store-grid{
+    display: grid; grid-template-columns: 1fr 1fr; gap: 0.55rem;
+    flex: 1; align-content: center;
+  }
+  .arch-store-box{
+    border-radius: var(--radius); padding: 0.7rem 0.6rem;
+    font-family: var(--font-mono); font-weight: 600; font-size: 0.8rem;
+    text-align: center; border: 1px solid transparent;
+  }
+  .arch-store-box.vector{ background: var(--store-vector-soft); color: var(--store-vector); }
+  .arch-store-box.clause{ background: var(--store-clause-soft); color: var(--store-clause); }
+  .arch-store-box.research{ background: var(--store-research-soft); color: var(--store-research); }
+  .arch-store-box.table{ background: var(--store-table-soft); color: var(--store-table); }
+  .arch-store-box.image{
+    grid-column: 1 / -1;
+    background: transparent; border: 1.5px dashed var(--line-strong); color: var(--ink-faint); font-weight: 500;
+  }
+  .arch-store-box .arch-sub{ color: inherit; opacity: 0.75; }
+  .arch-connector{
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 0.4rem; position: relative;
+  }
+  .arch-connector .arrow-line{
+    width: 100%; height: 2px; background: var(--line-strong); position: relative;
+  }
+  .arch-connector .arrow-line::after{
+    content: "";
+    position: absolute; right: 0; top: 50%; transform: translateY(-50%);
+    width: 0; height: 0;
+    border-top: 5px solid transparent; border-bottom: 5px solid transparent;
+    border-left: 7px solid var(--line-strong);
+  }
+  .arch-connector .arrow-label{
+    font-family: var(--font-mono); font-size: 0.66rem; text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--ink-faint); text-align: center; white-space: nowrap;
+  }
+  .arch-legend{ display: flex; flex-wrap: wrap; gap: 0.9rem; align-items: center; margin: 1rem 0 0; font-size: 0.85rem; color: var(--ink-faint); }
+  .arch-legend .chip{ font-size: 0.72rem; }
+
+  @media (max-width: 880px){
+    .layout{ grid-template-columns: 1fr; }
+    nav.rail{
+      position: static; flex-direction: row; flex-wrap: wrap; gap: 0.3rem;
+      border-bottom: 1px solid var(--line); padding-bottom: 1rem; margin-bottom: 1rem;
+    }
+    nav.rail .rail-title{ display: none; }
+    nav.rail a{ border-left: none; border-bottom: 2px solid transparent; border-radius: 0; }
+    nav.rail a.active{ border-left: none; border-bottom-color: var(--accent); }
+    .tier-card, .fallback-box{ grid-template-columns: 1fr; }
+    .tier-badge{ flex-direction: row; align-items: center; }
+    .connector{ margin-left: 20px; }
+    .arch-diagram{ grid-template-columns: 1fr; gap: 0.9rem; }
+    .arch-connector{ flex-direction: row; padding: 0.2rem 0; }
+    .arch-connector .arrow-line{ width: 60px; height: 2px; }
+    .arch-connector .arrow-label{ white-space: normal; }
+  }
+
+  @media (prefers-reduced-motion: no-preference){
+    nav.rail a{ transition: background 0.15s ease, color 0.15s ease; }
+  }
+</style>
+</head>
+<body>
+
+<div class="shell">
+  <header class="masthead">
+    <span class="eyebrow">Internal engineering reference</span>
+    <h1 class="title">The Query &amp; Routing Pipeline</h1>
+    <p class="subtitle">How MANTHAN turns one chat question into a cited, synthesized answer — from embedding through three-tier store routing to final response.</p>
+    <dl class="meta-row">
+      <div><dt>System</dt><dd>MANTHAN multi-store RAG</dd></div>
+      <div><dt>Branch</dt><dd>ganesh_26-06-2026_new</dd></div>
+      <div><dt>As of</dt><dd>2026-07-03</dd></div>
+      <div><dt>Scope</dt><dd>Classic query path (default). Agentic &amp; GraphRAG noted as opt-in layers.</dd></div>
+    </dl>
+  </header>
+
+  <div class="layout">
+    <nav class="rail" aria-label="Section navigation">
+      <a href="#overview">Overview</a>
+      <a href="#architecture">Architecture diagram</a>
+      <a href="#ingestion">Ingestion pipeline</a>
+      <span class="rail-title">Query pipeline</span>
+      <a href="#step-embed">01 Embed query</a>
+      <a href="#step-route">02 Route to stores</a>
+      <a href="#step-retrieve">03 Retrieve</a>
+      <a href="#step-rerank">04 Pool &amp; rerank</a>
+      <a href="#step-structured">05 Structured facts</a>
+      <a href="#step-synthesize">06 Synthesize</a>
+      <span class="rail-title">Reference</span>
+      <a href="#agentic">Optional agentic layer</a>
+      <a href="#config">Config flags</a>
+      <a href="#example">Worked example</a>
+    </nav>
+
+    <main>
+
+      <section id="overview">
+        <div class="section-head">
+          <span class="kicker">Overview</span>
+          <h2>Two pipelines, one schema</h2>
+        </div>
+        <p class="lede">Documents flow in through <strong>ingestion</strong>, get classified and split into one of four specialised Postgres/pgvector stores. Chat queries flow through a separate <strong>query pipeline</strong> that embeds the question, decides which of those stores are worth searching, retrieves and reranks candidates, and hands the result to Gemma&nbsp;4 to write the answer.</p>
+
+        <div class="flowline" role="img" aria-label="Query pipeline overview: embed, route, retrieve, rerank, structured facts, synthesize, response">
+          <div class="step accent"><span class="tag">In</span><span class="label">Chat query</span></div>
+          <div class="step"><span class="tag">01</span><span class="label">Embed</span><span class="note">BGE-large, 1024-dim</span></div>
+          <div class="step"><span class="tag">02</span><span class="label">Route</span><span class="note">rules → embeddings → LLM</span></div>
+          <div class="step"><span class="tag">03</span><span class="label">Retrieve</span><span class="note">HNSW per store</span></div>
+          <div class="step"><span class="tag">04</span><span class="label">Rerank</span><span class="note">cross-encoder</span></div>
+          <div class="step optional"><span class="tag">05 · opt</span><span class="label">Structured fact</span><span class="note">exact SUM/AVG</span></div>
+          <div class="step"><span class="tag">06</span><span class="label">Synthesize</span><span class="note">Gemma 4</span></div>
+          <div class="step accent"><span class="tag">Out</span><span class="label">Answer + citations</span></div>
+        </div>
+
+        <p>This document walks the query pipeline in the order it actually executes, then covers the ingestion side and the optional agentic/GraphRAG layers that can sit on top of it.</p>
+      </section>
+
+      <section id="architecture">
+        <div class="section-head">
+          <span class="kicker">System architecture</span>
+          <h2>Ingestion and query meet at one shared store layer</h2>
+        </div>
+        <p class="lede">The two pipelines never talk to each other directly — they only share the Postgres/pgvector schema in the middle. Ingestion is the only writer; the query path is the only reader. That separation is why routing (Step&nbsp;02) matters: the query side has no way to know what's inside a store except by asking it.</p>
+
+        <div class="arch-diagram" role="img" aria-label="Architecture diagram: ingestion pipeline writes into four pgvector stores plus an image repository; the query pipeline embeds, routes, retrieves from those same stores, reranks, and synthesizes a response with Gemma 4.">
+          <div class="arch-lane">
+            <div class="arch-lane-title">Ingestion<span class="mono">Celery worker</span></div>
+            <div class="arch-box arch-endpoint">Document upload<span class="arch-sub">Supabase Storage</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box">Docling parse<span class="arch-sub">OCR + table structure</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box arch-emphasis">Gemma 4 — classify doc type<span class="arch-sub">rule-based fallback</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box">Chunk + embed<span class="arch-sub">BGE-large, 1024-dim</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box arch-emphasis">Store router<span class="arch-sub">by document type</span></div>
+          </div>
+
+          <div class="arch-connector">
+            <span class="arrow-label">writes chunks</span>
+            <div class="arrow-line"></div>
+          </div>
+
+          <div class="arch-lane">
+            <div class="arch-lane-title">Multi-store layer<span class="mono">manthan_rag_working</span></div>
+            <div class="arch-store-grid">
+              <div class="arch-store-box vector">vector_store</div>
+              <div class="arch-store-box clause">clause_store</div>
+              <div class="arch-store-box research">document_store</div>
+              <div class="arch-store-box table">table_store</div>
+              <div class="arch-store-box image">image_store<span class="arch-sub">extraction repo — not searchable</span></div>
+            </div>
+          </div>
+
+          <div class="arch-connector">
+            <span class="arrow-label">reads candidates</span>
+            <div class="arrow-line"></div>
+          </div>
+
+          <div class="arch-lane">
+            <div class="arch-lane-title">Query<span class="mono">FastAPI request</span></div>
+            <div class="arch-box arch-endpoint">Chat query</div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box">Embed query<span class="arch-sub">BGE-large + query prefix</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box arch-emphasis">Router — 3 tiers<span class="arch-sub">rules → embeddings → Gemma</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box">Retrieve<span class="arch-sub">HNSW, per selected store</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box">Pool + rerank<span class="arch-sub">cross-encoder</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box arch-emphasis">Synthesize — Gemma 4<span class="arch-sub">citations + confidence</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box arch-endpoint">Answer + citations</div>
+          </div>
+        </div>
+
+        <div class="arch-legend">
+          <span>Store color key:</span>
+          <span class="chip vector">vector</span>
+          <span class="chip clause">clause</span>
+          <span class="chip research">research</span>
+          <span class="chip table">table</span>
+          <span class="mono" style="font-size:0.78rem">— dashed = not part of retrieval</span>
+        </div>
+      </section>
+
+      <section id="ingestion">
+        <div class="section-head">
+          <span class="kicker">Ingestion</span>
+          <h2>How a document becomes searchable</h2>
+        </div>
+        <p class="lede">A Celery task (<code>ingestion_orchestrator.py</code>) runs five sequential stages per uploaded file, tracked in <code>ingestion_jobs</code>:</p>
+
+        <div class="stage-list">
+          <div class="stage">
+            <div class="rail-dot"><span class="num">1</span><span class="spine"></span></div>
+            <div class="stage-body"><h4>Parsing</h4><p>Docling extracts text, tables, and images (OCR + table structure) into a <code>ParsedDocument</code>. OCR dominates cost — roughly 180s for a 5-page image/table-heavy PDF on CPU.</p></div>
+          </div>
+          <div class="stage">
+            <div class="rail-dot"><span class="num">2</span><span class="spine"></span></div>
+            <div class="stage-body"><h4>Routing</h4><p>Gemma&nbsp;4 (CDAC endpoint) classifies the document into <code>policy</code> / <code>financial</code> / <code>legal</code> / <code>research</code>, falling back to rule-based classification if the endpoint is unavailable.</p></div>
+          </div>
+          <div class="stage">
+            <div class="rail-dot"><span class="num">3</span><span class="spine"></span></div>
+            <div class="stage-body"><h4>Chunking</h4><p>A type-aware, semantic-breakpoint splitter (LlamaIndex-style; top-5% dissimilarity percentile) divides the document. Legal documents additionally run <code>extract_legal_clauses()</code> as a separate pass.</p></div>
+          </div>
+          <div class="stage">
+            <div class="rail-dot"><span class="num">4</span><span class="spine"></span></div>
+            <div class="stage-body"><h4>Embedding</h4><p><code>BAAI/bge-large-en-v1.5</code> (1024-dim) embeds every chunk; financial table summaries are embedded separately from their surrounding narrative text.</p></div>
+          </div>
+          <div class="stage">
+            <div class="rail-dot"><span class="num">5</span></div>
+            <div class="stage-body"><h4>Storing</h4><p><code>storage_service.store_chunks()</code> routes each chunk into its destination store by document type — see the map below.</p></div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <caption>Document type → destination store</caption>
+            <thead><tr><th>Document type</th><th>Primary store</th><th>Notes</th></tr></thead>
+            <tbody>
+              <tr><td><span class="chip vector">vector</span></td><td><strong>policy</strong> documents</td><td>Semantic chunks, HNSW index</td></tr>
+              <tr><td><span class="chip table">table</span> + <span class="chip vector">vector</span></td><td><strong>financial</strong> documents</td><td>Tables as JSON + markdown; narrative text chunked separately</td></tr>
+              <tr><td><span class="chip clause">clause</span></td><td><strong>legal</strong> documents</td><td>Clause-level rows with <code>risk_level</code>, <code>parties</code>, <code>key_dates</code> (JSONB)</td></tr>
+              <tr><td><span class="chip research">research</span></td><td><strong>research</strong> documents</td><td>Chunks carry citation metadata</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p style="max-width:none">All four stores live in the <code>manthan_rag_working</code> Postgres/pgvector schema. A fifth store, <code>image_store</code>, holds extracted images as a pure repository — it has no embedding column and is never searched directly; searchable image-derived content (tables, clause text, prose) is cross-stored into the four stores above by a VLM-driven router (<code>store_router.py</code>).</p>
+      </section>
+
+      <section id="step-embed">
+        <div class="section-head">
+          <span class="kicker">Query pipeline · Step 01</span>
+          <h2>Embed the query</h2>
+        </div>
+        <p class="lede">The raw query string is embedded once, up front, with the same <code>BAAI/bge-large-en-v1.5</code> model used at ingestion — but with a retrieval-specific instruction prefix BGE requires for asymmetric search.</p>
+        <pre><code><span class="c"># embedding_service.py</span>
+QUERY_PREFIX = <span class="kw">"Represent this question for searching relevant passages: "</span>
+embedding = model.encode(QUERY_PREFIX + query, normalize_embeddings=<span class="kw">True</span>)</code></pre>
+        <p>The resulting 1024-dim, L2-normalized vector is used <strong>three times</strong> downstream: for the store-routing decision (Step 02), for the HNSW similarity search itself (Step 03), and — optionally, if <code>RETRIEVAL_CACHE_ENABLED</code> is on — it's cached in-process for up to 6 hours so an identical repeated query skips re-embedding entirely.</p>
+      </section>
+
+      <section id="step-route">
+        <div class="section-head">
+          <span class="kicker">Query pipeline · Step 02 — the centerpiece</span>
+          <h2>Route the query to the right stores</h2>
+        </div>
+        <p class="lede">Before any database is touched, <code>intent_service.classify_intent()</code> decides which of the four searchable stores are worth querying. It escalates through three tiers — cheapest first — and stops at the first one that produces a confident answer. Every tier that fails open still leaves the query <em>recall-safe</em>: an ambiguous query searches every store rather than guessing wrong.</p>
+
+        <div class="router-flow">
+          <div class="tier-card">
+            <div class="tier-badge"><span class="tier-no">01</span><span class="tier-cost">instant</span></div>
+            <div>
+              <h4>Rule-based keywords</h4>
+              <p class="mech"><code>_rule_based_intent()</code> matches the query text against six keyword sets (table, legal, financial, research, visual, policy) and maps each hit to its minimal store set. One category match → high confidence; several → medium; none → ambiguous.</p>
+              <div class="gate"><span>confidence ≥</span><strong class="num">0.80</strong><span class="arrow">→</span><span>return immediately, skip tiers 2 &amp; 3</span></div>
+            </div>
+          </div>
+          <div class="connector"></div>
+          <div class="tier-card">
+            <div class="tier-badge"><span class="tier-no">02</span><span class="tier-cost">~free</span></div>
+            <div>
+              <h4>Semantic router</h4>
+              <p class="mech"><code>semantic_router.classify()</code> compares the query embedding from Step&nbsp;01 — reused, not recomputed — against four precomputed centroid vectors, one per store, each averaged from a handful of representative prototype phrases. Cosine similarity is a plain dot product since every vector is already L2-normalized. Catches paraphrases the keyword list misses, at the cost of a few dot products.</p>
+              <div class="gate"><span>semantic confidence &gt; rule confidence</span><span class="arrow">→</span><span>return semantic result</span></div>
+            </div>
+          </div>
+          <div class="connector"></div>
+          <div class="tier-card">
+            <div class="tier-badge"><span class="tier-no">03</span><span class="tier-cost">network</span></div>
+            <div>
+              <h4>Gemma&nbsp;4 (LLM)</h4>
+              <p class="mech">A full round-trip to the CDAC Gemma&nbsp;4 endpoint with a store-classification system prompt, returning strict JSON (<code>stores</code>, <code>doc_types</code>, <code>confidence</code>, <code>reasoning</code>). Off by default — <code>INTENT_USE_LLM=False</code> — because it adds real latency to the query's critical path; reserved for deployments where routing precision matters more than speed.</p>
+              <div class="gate"><span>parses &amp; <code>INTENT_USE_LLM</code> on</span><span class="arrow">→</span><span>return parsed result</span></div>
+            </div>
+          </div>
+          <div class="connector"></div>
+          <div class="fallback-box">
+            <div class="tier-badge"><span class="tier-no">↺</span></div>
+            <div>
+              <h4>Recall-safe fallback</h4>
+              <p class="mech" style="margin-bottom:0">If nothing above resolved confidently, the rule-based result from tier&nbsp;1 is returned as-is — which, for a truly ambiguous query, already means <em>all four stores</em> at confidence <span class="num">0.4</span>.</p>
+            </div>
+          </div>
+        </div>
+
+        <h3>The final gate: is the routing decision trusted at all?</h3>
+        <p>Whichever tier wins, <code>retriever_service._select_stores()</code> applies one more check before trusting it. Below <code>INTENT_CONFIDENCE_THRESHOLD</code>, the narrowed store set is discarded and every store is searched — the router can only ever <em>narrow for speed</em>, never <em>narrow incorrectly and lose results</em>.</p>
+
+        <div class="axis-wrap">
+          <div class="axis">
+            <div class="mark" style="left:30%"><span class="val num">0.30</span><div class="dot"></div><span class="lbl">semantic min-similarity<br>floor</span></div>
+            <div class="mark" style="left:50%"><span class="val num">0.50</span><div class="dot"></div><span class="lbl">trust threshold<br>(select_stores gate)</span></div>
+            <div class="mark" style="left:80%"><span class="val num">0.80</span><div class="dot"></div><span class="lbl">rule tier-1<br>short-circuit</span></div>
+          </div>
+          <div class="axis-scale"><span>0.0 — ambiguous, search all</span><span>1.0 — fully confident</span></div>
+        </div>
+
+        <h3>Semantic router internals</h3>
+        <p>Four prototype centroids, one per store, built once per process from short representative phrases and cached:</p>
+        <div class="table-wrap">
+          <table>
+            <caption>Store prototypes (excerpt)</caption>
+            <thead><tr><th>Store</th><th>Representative phrasing</th></tr></thead>
+            <tbody>
+              <tr><td><span class="chip table">table</span></td><td>"show me the revenue table" · "what was the profit margin last fiscal year"</td></tr>
+              <tr><td><span class="chip clause">clause</span></td><td>"what does this contract clause say" · "what are the termination conditions"</td></tr>
+              <tr><td><span class="chip research">research</span></td><td>"summarize the study methodology" · "what dataset was used in this research"</td></tr>
+              <tr><td><span class="chip vector">vector</span></td><td>"what is the company policy on this topic" · "summarize this document"</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Given the top and second-best similarity scores, three outcomes are possible:</p>
+        <div class="table-wrap">
+          <table>
+            <caption>semantic_router.classify() decision table</caption>
+            <thead><tr><th>Condition</th><th>Result</th><th>Confidence</th></tr></thead>
+            <tbody>
+              <tr><td>top score &lt; <span class="num">0.30</span></td><td>all 4 stores (ambiguous)</td><td class="num">0.35</td></tr>
+              <tr><td>gap to 2nd-best ≥ <span class="num">0.05</span></td><td>single winning store</td><td class="num">min(0.95, 0.6 + gap×2)</td></tr>
+              <tr><td>gap to 2nd-best &lt; <span class="num">0.05</span></td><td>every store within the gap</td><td class="num">0.55</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="step-retrieve">
+        <div class="section-head">
+          <span class="kicker">Query pipeline · Step 03</span>
+          <h2>Retrieve from the selected stores</h2>
+        </div>
+        <p class="lede">Every store flagged "in" by Step&nbsp;02 runs an HNSW approximate-nearest-neighbor search in parallel against its own embedding column, returning up to 10 candidates per store on the classic path (the module-level default is 15, used by the agentic path and <code>hybrid_retrieve()</code>'s own default).</p>
+        <ul style="max-width:64ch; color:var(--ink-soft)">
+          <li><strong>Table filters</strong> — an optional structured prefilter (currency, fiscal year, table category, numeric-only, minimum extraction quality) narrows <code>table_store</code> before the vector search runs, not after.</li>
+          <li><strong>Hybrid mode</strong> (<code>HYBRID_IN_CLASSIC_PATH</code>, off by default) — fuses this semantic pass with a parallel full-text keyword search (Postgres <code>tsvector</code>/GIN) via Reciprocal Rank Fusion, so exact-term matches surface even when embeddings miss them.</li>
+          <li><strong>GraphRAG expansion</strong> (<code>GRAPHRAG_ENABLED</code>, off by default) — for un-pinned queries, a lightweight router decides <em>global</em> (map-reduce over community summaries), <em>local</em> (entity-neighborhood expansion, 1 hop), or <em>none</em>, and merges any extra chunks in before reranking.</li>
+        </ul>
+      </section>
+
+      <section id="step-rerank">
+        <div class="section-head">
+          <span class="kicker">Query pipeline · Step 04</span>
+          <h2>Balance the pool, then rerank</h2>
+        </div>
+        <p class="lede">Raw ANN results are capped at 8 per store (<code>RERANK_PER_STORE_CAP</code>) before ranking — so one chatty store can't crowd out the others purely by volume.</p>
+        <p>The balanced pool (≤40 candidates, <code>MAX_RERANK_CANDIDATES</code>) is scored by <code>BAAI/bge-reranker-large</code>, a cross-encoder that sees the query and each chunk together rather than comparing independent embeddings. Raw logits are converted to a usable [0,1] score with a blended formula, because a plain sigmoid made genuinely correct matches read as ~18% confident:</p>
+        <pre><code>final_score = 0.3 × sigmoid(logit) + 0.7 × minmax(logit within this batch)</code></pre>
+        <p>If the reranker errors, results fall back to Reciprocal Rank Fusion (<code>rrf_merge</code>) over the raw distance order rather than failing the request.</p>
+      </section>
+
+      <section id="step-structured">
+        <div class="section-head">
+          <span class="kicker">Query pipeline · Step 05 · optional</span>
+          <h2>Exact structured facts, alongside semantic retrieval</h2>
+        </div>
+        <p class="lede">When <code>STRUCTURED_QUERY_ENABLED</code> is on (default), <code>table_query_engine.try_structured_query()</code> runs in parallel with the steps above — never instead of them. If the query is recognized as an exact aggregate (SUM/AVG/COUNT/MIN/MAX) or a specific row/column lookup, it computes the answer directly from <code>table_store.json_data</code> and prefixes it to the synthesis prompt as an authoritative fact:</p>
+        <pre><code><span class="c">"Exact computed result (structured query): SUM(revenue) = 4.2M across 4 rows (FY2024, all quarters)"</span></code></pre>
+        <p>This lets Gemma cite the precise number instead of estimating it from retrieved prose. When nothing is recognized, this step is a silent no-op — the synthesis prompt is byte-identical to the ordinary path.</p>
+      </section>
+
+      <section id="step-synthesize">
+        <div class="section-head">
+          <span class="kicker">Query pipeline · Step 06</span>
+          <h2>Synthesize the answer</h2>
+        </div>
+        <p class="lede">The final chunks — numbered, labeled by store type, truncated to fit <code>SYNTHESIS_CONTEXT_MAX_CHARS</code> (12,000 chars) — are handed to Gemma&nbsp;4 with a citation-aware system prompt. It returns strict JSON: <code>answer</code> (with inline <code>[1]</code>-style citations), <code>confidence</code>, <code>sources_used</code>, and <code>notes</code>.</p>
+        <div class="table-wrap">
+          <table>
+            <caption>Gemma's self-rated confidence rubric</caption>
+            <thead><tr><th>Band</th><th>Meaning</th></tr></thead>
+            <tbody>
+              <tr><td class="num">0.85 – 1.00</td><td>Context directly and completely answers the query</td></tr>
+              <tr><td class="num">0.65 – 0.84</td><td>Mostly covered; some details inferred</td></tr>
+              <tr><td class="num">0.40 – 0.64</td><td>Only partial information available</td></tr>
+              <tr><td class="num">&lt; 0.40</td><td>Context is largely irrelevant</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>The streaming endpoint (<code>/query/stream</code>) can't carry this JSON envelope alongside token deltas, so it streams the answer as plain text and issues one small follow-up grading call afterward against the completed answer — falling back to a retrieval-only confidence score if that call fails. If Gemma is unreachable at all, synthesis falls back to a plain concatenation of the top chunks with a retrieval-derived confidence, rather than failing the request.</p>
+        <p>All Gemma calls — synthesis, routing tier&nbsp;3, RAVEN, SPYDER — share one pooled <code>httpx</code> client and a semaphore capped at <code>GEMMA4_MAX_CONCURRENT</code> (5 by default), so a burst of concurrent users queues gracefully instead of flooding the CDAC endpoint. Transient 429/5xx responses retry with exponential backoff (capped at 4s); a read timeout does not retry, since the model is already generating.</p>
+      </section>
+
+      <section id="agentic">
+        <div class="section-head">
+          <span class="kicker">Optional layer · off by default</span>
+          <h2>The agentic path: RAVEN → hybrid loop → SPYDER</h2>
+        </div>
+        <p class="lede">When <code>AGENTIC_RAG_ENABLED=True</code>, steps 02–04 above are replaced by a bounded reasoning loop (<code>agentic_pipeline.run()</code>) instead of a single routing decision:</p>
+        <div class="stage-list">
+          <div class="stage">
+            <div class="rail-dot"><span class="num">R</span><span class="spine"></span></div>
+            <div class="stage-body"><h4>RAVEN reframes</h4><p>A separate Gemma call cleans up the query, optionally splits it into up to 3 sub-questions, and may emit its own <code>store_hint</code> — a routing guess independent of <code>intent_service</code>.</p></div>
+          </div>
+          <div class="stage">
+            <div class="rail-dot"><span class="num">↻</span><span class="spine"></span></div>
+            <div class="stage-body"><h4>Bounded retrieve-and-judge loop</h4><p>Fans out <code>hybrid_retrieve()</code> across the primary query and every sub-query, deduplicates, expands via the graph if available, then reranks. Runs at most <code>AGENTIC_MAX_LOOPS</code> (2) times.</p></div>
+          </div>
+          <div class="stage">
+            <div class="rail-dot"><span class="num">S</span></div>
+            <div class="stage-body"><h4>SPYDER judges sufficiency</h4><p>Asks Gemma whether the reranked chunks actually answer the query. Stops the loop on <code>sufficient=true</code>, confidence ≥ <code>SPYDER_MIN_CONFIDENCE</code> (0.6), or no better query to try; otherwise retries with SPYDER's reframed query. Fails open (assumes sufficient) on any error, so a Gemma outage can't cause an infinite loop.</p></div>
+          </div>
+        </div>
+        <div class="callout">
+          <span class="callout-label">Worth knowing</span>
+          <p>RAVEN's <code>store_hint</code> still lists <code>image</code> as a valid store name in its prompt, even though <code>image_store</code> has no embedding column and is never searched directly (image-derived content lives in the four searchable stores instead). Harmless in practice — <code>get_handler()</code>-style routing elsewhere already excludes it — but worth knowing if you're auditing RAVEN's raw output.</p>
+        </div>
+      </section>
+
+      <section id="config">
+        <div class="section-head">
+          <span class="kicker">Reference</span>
+          <h2>Settings that shape this pipeline</h2>
+        </div>
+        <p class="lede">All read from <code>app/config.py</code> via <code>pydantic-settings</code>, sourced from root <code>.env</code> then <code>backend/.env</code> as override.</p>
+        <div class="table-wrap">
+          <table>
+            <caption>Routing &amp; retrieval flags</caption>
+            <thead><tr><th>Flag</th><th>Default</th><th>Effect</th></tr></thead>
+            <tbody>
+              <tr><td class="mono flag-name">INTENT_USE_SEMANTIC_ROUTER</td><td class="mono default-true">True</td><td>Enables tier&nbsp;2 (embedding centroid router)</td></tr>
+              <tr><td class="mono flag-name">INTENT_SEMANTIC_MIN_SIMILARITY</td><td class="mono num">0.30</td><td>Floor below which the semantic tier calls a query ambiguous</td></tr>
+              <tr><td class="mono flag-name">INTENT_SEMANTIC_MARGIN</td><td class="mono num">0.05</td><td>Gap required to call a single-store winner vs. a close cluster</td></tr>
+              <tr><td class="mono flag-name">INTENT_USE_LLM</td><td class="mono default-false">False</td><td>Enables tier&nbsp;3 (Gemma routing round-trip)</td></tr>
+              <tr><td class="mono flag-name">INTENT_CONFIDENCE_THRESHOLD</td><td class="mono num">0.50</td><td>Retriever-side gate — below this, search all stores regardless of tier result</td></tr>
+              <tr><td class="mono flag-name">HYBRID_IN_CLASSIC_PATH</td><td class="mono default-false">False</td><td>Adds keyword+RRF fusion to the classic (non-agentic) path</td></tr>
+              <tr><td class="mono flag-name">GRAPHRAG_ENABLED</td><td class="mono default-false">False</td><td>Enables local/global graph-community expansion</td></tr>
+              <tr><td class="mono flag-name">AGENTIC_RAG_ENABLED</td><td class="mono default-false">False</td><td>Swaps in the RAVEN → loop → SPYDER path</td></tr>
+              <tr><td class="mono flag-name">STRUCTURED_QUERY_ENABLED</td><td class="mono default-true">True</td><td>Enables exact aggregate/lookup facts alongside retrieval</td></tr>
+              <tr><td class="mono flag-name">RETRIEVAL_CACHE_ENABLED</td><td class="mono default-false">False</td><td>Master switch for the in-process query-embedding / result caches</td></tr>
+              <tr><td class="mono flag-name">GEMMA4_MAX_CONCURRENT</td><td class="mono num">5</td><td>Parallel Gemma calls allowed across all callers (sync + async)</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="example">
+        <div class="section-head">
+          <span class="kicker">Worked example</span>
+          <h2>Tracing one query through the router</h2>
+        </div>
+
+        <p class="lede">Two queries through <code>classify_intent()</code>, showing where each one resolves.</p>
+
+        <span class="query-sample">"show me the revenue table for Q3"</span>
+        <div class="trace">
+          <div class="trace-step">
+            <span class="t-label">Tier 1 — rules</span>
+            <p><code>_TABLE_KW</code> matches "table" as the sole category hit → <span class="chip table">table</span> only, confidence <span class="num">0.85</span>.</p>
+          </div>
+          <div class="trace-step">
+            <span class="t-label">Gate</span>
+            <p><span class="num">0.85</span> ≥ <span class="num">0.80</span> → return immediately. Tiers 2 and 3 never run.</p>
+          </div>
+          <div class="trace-step">
+            <span class="t-label">Result</span>
+            <p>Only <code>table_store</code> is searched. Zero wasted ANN queries against clause/research/vector.</p>
+          </div>
+        </div>
+
+        <span class="query-sample">"what did the firm bring in last quarter"</span>
+        <div class="trace">
+          <div class="trace-step">
+            <span class="t-label">Tier 1 — rules</span>
+            <p>No literal match in any keyword list (no "revenue", "fiscal", "earnings"...) → ambiguous, all 4 stores, confidence <span class="num">0.40</span>.</p>
+          </div>
+          <div class="trace-step">
+            <span class="t-label">Tier 2 — semantic router</span>
+            <p>The query embedding sits close to the <span class="chip table">table</span> centroid ("what was the profit margin last fiscal year") with a wide margin over the rest → single store, confidence ≈ <span class="num">0.85</span>.</p>
+          </div>
+          <div class="trace-step">
+            <span class="t-label">Gate</span>
+            <p><span class="num">0.85</span> &gt; <span class="num">0.40</span> → semantic result wins over the ambiguous rule-based fallback.</p>
+          </div>
+          <div class="trace-step">
+            <span class="t-label">Result</span>
+            <p>A paraphrase with zero shared keywords still routes to <code>table_store</code> alone — the improvement the semantic tier exists for.</p>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <footer class="colophon">
+    <p style="max-width:none">Primary source files for this document:</p>
+    <div class="files">
+      <div>backend/app/api/routes/query.py</div>
+      <div>backend/app/services/intent_service.py</div>
+      <div>backend/app/services/semantic_router.py</div>
+      <div>backend/app/services/retriever_service.py</div>
+      <div>backend/app/services/hybrid_search_service.py</div>
+      <div>backend/app/services/reranker_service.py</div>
+      <div>backend/app/services/synthesis_service.py</div>
+      <div>backend/app/services/gemma_client.py</div>
+      <div>backend/app/services/agents/agentic_pipeline.py</div>
+      <div>backend/app/services/agents/raven_agent.py</div>
+      <div>backend/app/services/agents/spyder_agent.py</div>
+      <div>backend/app/services/store_router.py</div>
+      <div>backend/app/config.py</div>
+    </div>
+  </footer>
+</div>
+
+<script>
+(function(){
+  var links = Array.prototype.slice.call(document.querySelectorAll('nav.rail a'));
+  var sections = links.map(function(a){ return document.querySelector(a.getAttribute('href')); }).filter(Boolean);
+  if (!('IntersectionObserver' in window) || !sections.length) return;
+
+  var current = null;
+  function setActive(id){
+    if (id === current) return;
+    current = id;
+    links.forEach(function(a){
+      a.classList.toggle('active', a.getAttribute('href') === '#' + id);
+    });
+  }
+
+  var observer = new IntersectionObserver(function(entries){
+    entries.forEach(function(entry){
+      if (entry.isIntersecting) setActive(entry.target.id);
+    });
+  }, { rootMargin: '-15% 0px -70% 0px', threshold: 0 });
+
+  sections.forEach(function(s){ observer.observe(s); });
+})();
+</script>
+</body>
+</html>
