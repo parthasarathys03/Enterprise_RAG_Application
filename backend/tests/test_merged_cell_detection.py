@@ -340,11 +340,16 @@ def test_has_merged_cells_keys_present_alongside_new_cells_list():
 
 # ── End-to-end: _extract_tables with a fake Docling `doc` ────────────────
 
-def _fake_full_table(grid_rows, cells, page_no=1):
+def _fake_full_table(grid_rows, cells, page_no=1, caption_text=""):
     """A fake Docling `table` object exposing everything _extract_tables /
     _get_table_page / _get_table_bbox / _parse_table_data / _detect_merged_cells
     touch. get_image raises (fails open to table_png=None), no prov/bbox
-    (fails open to page 1 / bbox None) unless page_no given."""
+    (fails open to page 1 / bbox None) unless page_no given.
+
+    Real Docling TableItem has NO `.caption` attribute — only a
+    caption_text(doc) method that resolves caption ref(s) against the parent
+    document (see document_parser._extract_tables). Mirror that here so this
+    fixture reflects the actual API instead of the wrong attribute name."""
     grid = [[_FakeGridCell(t) for t in row] for row in grid_rows]
 
     def _get_image(_doc):
@@ -353,9 +358,9 @@ def _fake_full_table(grid_rows, cells, page_no=1):
     prov = [SimpleNamespace(page_no=page_no, bbox=None)]
     return SimpleNamespace(
         data=SimpleNamespace(grid=grid, table_cells=cells),
-        caption=None,
         prov=prov,
         get_image=_get_image,
+        caption_text=lambda _doc: caption_text,
     )
 
 
@@ -423,3 +428,40 @@ def test_extract_tables_single_row_header_identical_to_before():
     # (matches prior-round behaviour: empty dict when has_merged_cells is
     # False and there's nothing else noteworthy to record).
     assert extracted.table_metadata == {}
+
+
+def test_extract_tables_resolves_caption_via_caption_text_method():
+    """Docling's TableItem has no `.caption` attribute — only a caption_text(doc)
+    method. getattr(table, "caption", None) silently returned None for every
+    table (AttributeError swallowed by the default) even when Docling had
+    correctly detected a caption. _extract_tables must call caption_text(doc)."""
+    grid_rows = [["Name", "Score"], ["Alice", "90"]]
+    cells = [
+        _cell(text="Name", row_start=0, col_start=0, column_header=True),
+        _cell(text="Score", row_start=0, col_start=1, column_header=True),
+        _cell(text="Alice", row_start=1, col_start=0, column_header=False),
+        _cell(text="90", row_start=1, col_start=1, column_header=False),
+    ]
+    table = _fake_full_table(grid_rows, cells, caption_text="Table 1: Player Scores")
+    doc = _fake_doc([table])
+
+    tables = _extract_tables(doc)
+    assert tables[0].caption == "Table 1: Player Scores"
+
+
+def test_extract_tables_no_caption_yields_none_not_empty_string():
+    """An empty caption_text() result (no captions at all) must store None, not
+    "" — downstream code (`table.caption or f"Table {i}"`) relies on falsy-but-
+    not-empty-string None to trigger its fallback consistently."""
+    grid_rows = [["Name", "Score"], ["Alice", "90"]]
+    cells = [
+        _cell(text="Name", row_start=0, col_start=0, column_header=True),
+        _cell(text="Score", row_start=0, col_start=1, column_header=True),
+        _cell(text="Alice", row_start=1, col_start=0, column_header=False),
+        _cell(text="90", row_start=1, col_start=1, column_header=False),
+    ]
+    table = _fake_full_table(grid_rows, cells)  # caption_text defaults to ""
+    doc = _fake_doc([table])
+
+    tables = _extract_tables(doc)
+    assert tables[0].caption is None
