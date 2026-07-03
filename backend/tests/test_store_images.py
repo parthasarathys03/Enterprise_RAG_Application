@@ -117,22 +117,25 @@ def test_store_tables_writes_enrichment_columns_from_threaded_dict():
                 "detected_units", "table_summary"):
         assert col in sql
 
-    # 27 columns total (21 pre-Slice-3 + 6 new); template placeholders and each
-    # row tuple must all agree on that count.
-    assert captured["template"].count("%s") == 27
+    # 28 columns total (21 pre-Slice-3 + 6 enrichment + 1 table_metadata);
+    # template placeholders and each row tuple must all agree on that count.
+    assert captured["template"].count("%s") == 28
 
     r0, r1 = captured["rows"]
-    assert len(r0) == 27 and len(r1) == 27
+    assert len(r0) == 28 and len(r1) == 28
 
     # Enrichment columns appended AFTER provenance(20): fiscal_year(21),
     # reporting_period(22), currency(23), table_category(24), detected_units(25),
-    # table_summary(26).
+    # table_summary(26). table_metadata(27) is the deferred merged-cell-span
+    # capture (document_parser._detect_merged_cells) — empty here since these
+    # SimpleNamespace test doubles have no table_metadata attribute.
     assert r0[21] == "FY2024"
     assert r0[22] == "Q1 2024"
     assert r0[23] == "USD"
     assert r0[24] == "income_statement"
     assert r0[25] == ["USD millions"]
     assert r0[26] == "T0 summary"
+    assert r0[27] == "{}"
 
     # Table 1 was omitted from the enrichment dict — _store_tables must fall
     # back to enrich_table() internally rather than write NULLs across the board.
@@ -174,9 +177,10 @@ def test_store_tables_enrichment_fallback_when_dict_missing_entirely():
         svc._store_tables("doc", parsed)   # no table_enrichment kwarg at all
 
     (row,) = captured["rows"]
-    assert len(row) == 27
+    assert len(row) == 28
     assert row[26]                          # table_summary non-empty
     assert row[24] == "balance_sheet"       # derived from caption keyword
+    assert row[27] == "{}"                  # table_metadata: no attribute on this double -> {}
     assert row[23] == "USD"                 # derived from "$" in cell
     assert row[21] == "FY2024"              # derived from caption regex
 

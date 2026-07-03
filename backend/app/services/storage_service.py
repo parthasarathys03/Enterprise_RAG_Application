@@ -273,6 +273,17 @@ def _store_tables(
             from app.services.table_enrichment import enrich_table
             enrichment = enrich_table(table.headers, table.rows, table.caption)
 
+        # Merged-cell span metadata (document_parser._detect_merged_cells) and
+        # multi-page continuation metadata (document_parser._merge_continued_tables),
+        # preserved as-is in the pre-existing table_metadata JSONB column —
+        # additive, no migration needed. Nothing downstream reads the merged-cell
+        # part yet; it's forward-compatible capture only (deferred typed span model).
+        table_metadata_dict = dict(getattr(table, "table_metadata", None) or {})
+        row_page_numbers = getattr(table, "row_page_numbers", None)
+        if row_page_numbers is not None:
+            table_metadata_dict["row_page_numbers"] = row_page_numbers
+        table_metadata_json = json.dumps(table_metadata_dict)
+
         rows.append((
             document_id,
             table.table_index,
@@ -301,6 +312,7 @@ def _store_tables(
             enrichment.get("table_category"),
             enrichment.get("detected_units"),
             enrichment.get("table_summary"),
+            table_metadata_json,
         ))
 
     with get_db() as conn:
@@ -316,7 +328,7 @@ def _store_tables(
                      source_image_id, extraction_method, extraction_quality,
                      source_confidence, provenance,
                      fiscal_year, reporting_period, currency, table_category,
-                     detected_units, table_summary)
+                     detected_units, table_summary, table_metadata)
                 VALUES %s
                 RETURNING id
                 """,
@@ -324,7 +336,7 @@ def _store_tables(
                 template=(
                     "(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s::vector,"
                     " %s::uuid, %s, %s, %s, %s::jsonb,"
-                    " %s, %s, %s, %s, %s::text[], %s)"
+                    " %s, %s, %s, %s, %s::text[], %s, %s::jsonb)"
                 ),
                 page_size=200,
                 fetch=True,
@@ -864,8 +876,11 @@ def _update_image_stored_in_conn(conn, image_id: str, stored_in: str) -> None:
     """
     with conn.cursor() as cur:
         cur.execute(
-            "UPDATE manthan_rag_working.image_store SET stored_in = %s WHERE id = %s",
-            (stored_in, image_id),
+            """UPDATE manthan_rag_working.image_store
+               SET stored_in = %s,
+                   asset_role = CASE WHEN %s = 'table_store' THEN 'table_crop' ELSE asset_role END
+               WHERE id = %s""",
+            (stored_in, stored_in, image_id),
         )
 
 

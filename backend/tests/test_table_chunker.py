@@ -106,6 +106,68 @@ class TestBuildRowWindows:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# build_row_windows — oversized single-row edge case (truncation + warning)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestOversizedSingleRow:
+    """A single row whose serialized text alone exceeds max_tokens must still
+    be included (no infinite loop / no data loss), but now bounded in size
+    (~4 chars/token heuristic) and logged as a warning for observability."""
+
+    def _oversized_table(self, table_index: int = 0) -> ExtractedTable:
+        # One data cell far larger than any reasonable token budget. Must be
+        # many separate words (not one giant unbroken string) since the
+        # windowing budget is a WORD-count heuristic (_word_count splits on
+        # whitespace) — a single unbroken blob only counts as ~1-2 "words"
+        # and would never trip the degenerate (budget-busting) branch at all.
+        huge_value = " ".join(["word"] * 2000)  # ~2000 words, ~10000 chars
+        return ExtractedTable(
+            table_index=table_index,
+            page_number=1,
+            headers=["Notes"],
+            rows=[[huge_value]],
+            caption="Huge Row Table",
+            raw_text="",
+            markdown_text="",
+        )
+
+    def test_oversized_row_is_included_not_dropped(self):
+        table = self._oversized_table()
+        windows = build_row_windows(table, max_tokens=50, max_rows=25, overlap_rows=0)
+        assert len(windows) == 1
+        assert windows[0].row_start == 0 and windows[0].row_end == 0
+
+    def test_oversized_row_is_truncated_to_max_tokens_times_4_chars(self):
+        table = self._oversized_table()
+        max_tokens = 50
+        windows = build_row_windows(table, max_tokens=max_tokens, max_rows=25, overlap_rows=0)
+        serialized_text = windows[0].serialized_text
+        # serialized_text = header_line + "\n" + row_text; the row portion
+        # (after the header line) must be bounded to max_tokens*4 chars.
+        header_line, row_part = serialized_text.split("\n", 1)
+        assert len(row_part) <= max_tokens * 4
+
+    def test_oversized_row_logs_warning_with_table_index(self, caplog):
+        import logging
+        table = self._oversized_table(table_index=7)
+        with caplog.at_level(logging.WARNING, logger="app.services.table_chunker"):
+            build_row_windows(table, max_tokens=50, max_rows=25, overlap_rows=0)
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) >= 1
+        assert any("7" in r.getMessage() for r in warnings)
+
+    def test_non_oversized_row_is_not_truncated_or_warned(self, caplog):
+        import logging
+        table = _make_table(1)  # small row, well within budget
+        with caplog.at_level(logging.WARNING, logger="app.services.table_chunker"):
+            windows = build_row_windows(table, max_tokens=256, max_rows=25, overlap_rows=0)
+
+        assert not any(r.levelno == logging.WARNING for r in caplog.records)
+        assert len(windows) == 1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # build_table_summary_text — the parent vector text
 # ─────────────────────────────────────────────────────────────────────────────
 

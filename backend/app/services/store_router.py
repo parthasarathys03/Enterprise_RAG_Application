@@ -35,16 +35,10 @@ re-declared here so this module is self-contained:
 
 Migration note (document_store.from_image_store)
 -------------------------------------------------
-Migration 007 adds ``from_image_store`` to vector_store, table_store, clause_store, and
-image_store.  The spec states that document_store should also carry this column and that
-"the column IS in 007".  If the live 007 script does not yet ALTER document_store, extend
-it with::
-
-    ALTER TABLE document_store ADD COLUMN IF NOT EXISTS from_image_store BOOLEAN
-        NOT NULL DEFAULT FALSE;
-
-until that column exists in the database the DocumentHandler.insert() call will raise and
-the caller will leave stored_in unchanged (the honest failure path).
+Migration 007 (app/db/migrations/007_from_image_store.sql) adds ``from_image_store`` to
+all five stores — vector_store, table_store, clause_store, document_store, and
+image_store — and has been applied to the live database. DocumentHandler.insert() can
+rely on the column existing.
 """
 
 import csv
@@ -906,13 +900,9 @@ class DocumentStoreHandler(StoreHandler):
 
     Migration note
     --------------
-    ``from_image_store`` is set TRUE in the INSERT.  Ensure migration 007 has been
-    extended to include::
-
-        ALTER TABLE document_store ADD COLUMN IF NOT EXISTS from_image_store
-            BOOLEAN NOT NULL DEFAULT FALSE;
-
-    before this handler is invoked against a live database.
+    ``from_image_store`` is set TRUE in the INSERT. Migration 007
+    (app/db/migrations/007_from_image_store.sql) already adds this column to
+    document_store and has been applied to the live database.
     """
 
     name = "document_store"
@@ -987,10 +977,9 @@ class DocumentStoreHandler(StoreHandler):
         contains_method, entities_mentioned, embedding, chunk_metadata,
         from_image_store.
 
-        Requires migration 007 to be extended with::
-
-            ALTER TABLE document_store ADD COLUMN IF NOT EXISTS from_image_store
-                BOOLEAN NOT NULL DEFAULT FALSE;
+        Requires migration 007 (app/db/migrations/007_from_image_store.sql), which
+        already adds this column to document_store and is applied to the live
+        database.
         """
         chunk_text = parsed.get("chunk_text") or ""
         chunk_index = _IMAGE_CHUNK_INDEX_OFFSET + ctx.image_index

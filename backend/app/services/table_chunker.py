@@ -115,6 +115,24 @@ def build_row_windows(
             if window_rows and (window_word_count + w) > word_budget_for_rows:
                 # This row would bust the budget — close window before adding it
                 break
+            if not window_rows and w > word_budget_for_rows:
+                # Degenerate: this single row exceeds the budget on its own —
+                # it is still the first (and only, for now) row of the window,
+                # so it gets force-added below to avoid an infinite loop where
+                # no row is ever added. Bound its serialized size so the
+                # resulting embedding input stays sane (~4 chars/token
+                # heuristic, same ratio used for SYNTHESIS_CONTEXT_MAX_CHARS
+                # in config.py), and log it for observability.
+                approx_tokens = w / _WORDS_PER_TOKEN
+                max_chars = max_tokens * 4
+                if len(serialized) > max_chars:
+                    logger.warning(
+                        "table_chunker: table %d row %d serializes to ~%.0f "
+                        "tokens (budget %d) — truncating to %d chars before "
+                        "embedding",
+                        table.table_index, i, approx_tokens, max_tokens, max_chars,
+                    )
+                    serialized = serialized[:max_chars]
             window_rows.append(serialized)
             window_word_count += w
             i += 1
@@ -122,8 +140,9 @@ def build_row_windows(
         row_end = i - 1  # last row index included (inclusive)
 
         if not window_rows:
-            # Degenerate: single row exceeds budget on its own — include it anyway
-            # to avoid an infinite loop, then move past it.
+            # Degenerate fallback: window_rows still empty after the inner loop
+            # (e.g. max_rows == 0 misconfiguration) — include the row anyway to
+            # avoid an infinite loop, then move past it.
             window_rows.append(serialize_row(headers, rows[i - 1] if i > 0 else []))
             row_end = i - 1
             if i <= row_end:
@@ -136,6 +155,17 @@ def build_row_windows(
         if table.table_metadata.get("oversized"):
             meta["oversized"] = True
             meta["parent_row_count"] = table.table_metadata.get("row_count")
+
+        # Multi-page continuation tables (document_parser._merge_continued_tables)
+        # carry a per-row page array; record which page(s) this window's row
+        # range spans so a chunk can be traced back to its source page(s) even
+        # after the fragments were merged into one logical table upstream.
+        row_page_numbers = getattr(table, "row_page_numbers", None)
+        if row_page_numbers:
+            page_slice = row_page_numbers[row_start:row_end + 1]
+            if page_slice:
+                meta["page_start"] = page_slice[0]
+                meta["page_end"] = page_slice[-1]
 
         chunks.append(TableRowChunk(
             table_index=table.table_index,

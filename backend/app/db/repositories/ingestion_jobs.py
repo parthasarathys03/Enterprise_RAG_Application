@@ -16,7 +16,8 @@ def update_job(job_id: str, stage: str, progress: int = 0, **kwargs) -> None:
         sets.append("started_at = COALESCE(started_at, NOW())")
 
     for field in ("total_chunks", "processed_chunks", "celery_task_id",
-                  "error_message", "error_traceback", "is_retryable"):
+                  "error_message", "error_traceback", "is_retryable",
+                  "worker_id", "code_version"):
         if field in kwargs:
             sets.append(f"{field} = %s")
             params.append(kwargs[field])

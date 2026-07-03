@@ -21,7 +21,7 @@ def _vlm_table_json(headers, rows, title="T"):
     return json.dumps({"title": title, "headers": headers, "rows": rows})
 
 
-def _table(idx=0, img=b"\x89PNG", raw_text="", headers=None, rows=None):
+def _table(idx=0, img=b"\x89PNG", raw_text="", headers=None, rows=None, table_metadata=None):
     headers = headers if headers is not None else []
     rows = rows if rows is not None else []
     return SimpleNamespace(
@@ -32,6 +32,7 @@ def _table(idx=0, img=b"\x89PNG", raw_text="", headers=None, rows=None):
         rows=rows,
         markdown_text="",
         caption=None,
+        table_metadata=table_metadata if table_metadata is not None else {},
     )
 
 
@@ -136,6 +137,83 @@ def test_faithfulness_passes_when_vlm_has_no_numbers():
     assert issues == []
 
 
+# ── faithfulness_ok: merged-cell middle tier ────────────────────────────────
+# Docling's own `grid` property always reports uniform row widths (a spanned
+# cell's text is duplicated into every position it covers), so a merged-cell
+# table looks "well-formed" to _rows_consistent_width even though it's the
+# shape Docling's extraction handles least reliably. has_merged_cells=True
+# (from document_parser._detect_merged_cells) should downgrade the strict
+# zero-tolerance rule to a middle 8% tolerance — stricter than the 20% loose
+# tier, looser than zero.
+
+def test_faithfulness_middle_tier_tolerates_small_fraction_with_merged_cells():
+    # Well-formed (uniform) Docling grid + has_merged_cells=True: 1/13 ≈ 7.7%
+    # unseen numbers is within the 8% middle tolerance -> passes, whereas the
+    # strict rule (no merged cells) would reject on any unseen number.
+    docling_rows = [["Q1", "100"], ["Q2", "150"]]
+    vlm_rows = [["Q1", "100", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"], ["Q2", "999"]]
+    ok, issues = faithfulness_ok(
+        vlm_rows, "Q1 100 Q2 150 1 2 3 4 5 6 7 8 9 10 11", docling_rows,
+        has_merged_cells=True,
+    )
+    assert ok is True
+    assert issues == []
+
+
+def test_faithfulness_middle_tier_rejects_when_unseen_fraction_too_high():
+    # Same well-formed + merged-cell setup, but unseen fraction (1/2 = 50%)
+    # exceeds the 8% middle tolerance -> rejected.
+    docling_rows = [["Q1", "100"], ["Q2", "150"]]
+    vlm_rows = [["Q1", "100"], ["Q2", "999"]]
+    ok, issues = faithfulness_ok(
+        vlm_rows, "Q1 100 Q2 150", docling_rows, has_merged_cells=True,
+    )
+    assert ok is False
+    assert issues
+    assert "999" in issues[0]
+    assert "merged-cell" in issues[0]
+
+
+def test_faithfulness_middle_tier_stricter_than_loose_tier():
+    # Same numeric profile that PASSES the loose (ragged-grid, 20%) tier must
+    # FAIL the merged-cell middle (8%) tier when the Docling grid is
+    # well-formed -- proves the tiers are ordered strict < middle < loose and
+    # the merged-cell branch really does apply tighter scrutiny than loose.
+    vlm_rows = [["100", "200", "300", "400", "500"]]  # 1/5 = 20% unseen
+    docling_rows_wellformed = [["100"], ["200"], ["300"], ["400"]]
+
+    ok_ragged, _ = faithfulness_ok(vlm_rows, "100 200 300 400", docling_rows=[])
+    assert ok_ragged is True  # loose tier (no wellformed grid): 20% <= 20% tolerated
+
+    ok_merged, issues = faithfulness_ok(
+        vlm_rows, "100 200 300 400", docling_rows_wellformed, has_merged_cells=True,
+    )
+    assert ok_merged is False  # middle tier: 20% > 8% tolerance
+    assert issues
+
+
+def test_faithfulness_merged_cells_flag_false_keeps_strict_behavior_unchanged():
+    # No regression: has_merged_cells defaults to False, so a well-formed grid
+    # still uses the original strict (zero-tolerance) rule.
+    docling_rows = [["Q1", "100"], ["Q2", "150"]]
+    vlm_rows = [["Q1", "100"], ["Q2", "999"]]
+    ok, issues = faithfulness_ok(vlm_rows, "Q1 100 Q2 150", docling_rows)
+    assert ok is False
+    assert "well-formed Docling grid present" in issues[0]
+
+
+def test_faithfulness_merged_cells_true_but_grid_not_wellformed_uses_loose_tier():
+    # has_merged_cells=True only matters when the Docling grid is well-formed;
+    # when the grid itself is empty/ragged, the original loose (20%) tier
+    # still applies (no special-casing needed / no double-discount).
+    vlm_rows = [["100", "200", "300", "400", "500"]]  # 1/5 = 20% unseen
+    ok, issues = faithfulness_ok(
+        vlm_rows, "100 200 300 400", docling_rows=[], has_merged_cells=True,
+    )
+    assert ok is True
+    assert issues == []
+
+
 # ── reconcile_table ──────────────────────────────────────────────────────────
 
 def test_reconcile_no_vlm_table_keeps_pdf_grid():
@@ -185,6 +263,38 @@ def test_reconcile_vlm_hallucination_vs_wellformed_docling_rejects_vlm():
     assert result["canonical_rows"] == docling_rows
     assert result["issues"]
     assert "999" in result["issues"][0]
+
+
+def test_reconcile_merged_cells_flag_relaxes_strict_rejection():
+    # Without has_merged_cells: strict rule rejects on the single unseen "999".
+    docling_headers = ["Quarter", "Rev"]
+    docling_rows = [["Q1", "100"], ["Q2", "150"]]
+    vlm_parsed = ("Title", ["Quarter", "Rev"], [["Q1", "100"], ["Q2", "999"]])
+
+    strict = reconcile_table(docling_headers, docling_rows, "Q1 100 Q2 150", vlm_parsed)
+    assert strict["method"] == "pdf_grid"
+    assert strict["use_vlm"] is False
+    assert strict["issues"]
+
+    # With has_merged_cells=True but unseen fraction (1/2=50%) still exceeds
+    # the 8% middle tolerance -> still rejected, just via the middle-tier path
+    # (message differs) rather than the strict zero-tolerance path.
+    middle = reconcile_table(
+        docling_headers, docling_rows, "Q1 100 Q2 150", vlm_parsed, has_merged_cells=True,
+    )
+    assert middle["method"] == "pdf_grid"
+    assert middle["use_vlm"] is False
+    assert "merged-cell" in middle["issues"][0]
+
+
+def test_reconcile_merged_cells_flag_defaults_to_false_no_regression():
+    docling_headers = ["Quarter", "Rev"]
+    docling_rows = [["Q1", "100"], ["Q2", "200"]]
+    vlm_parsed = ("Title", ["Quarter", "Rev"], [["Q1", "100"], ["Q2", "200"]])
+    result = reconcile_table(docling_headers, docling_rows, "Q1 100 Q2 200", vlm_parsed)
+    assert result["method"] == "pdf_grid"
+    assert result["quality"] == "high"
+    assert result["issues"] == []
 
 
 def test_reconcile_quality_buckets():
@@ -274,5 +384,53 @@ def test_reconstruct_rejects_hallucinated_vlm_and_records_issue():
     assert t.rows == [["Q1", "100"], ["Q2", "150"]]   # Docling kept — no hallucinated number leaks in
     assert analyses[0]["method"] == "pdf_grid"
     assert analyses[0]["extraction_quality"] == "low"
+    assert analyses[0]["provenance"]["issues"]
+    assert "999" in analyses[0]["provenance"]["issues"][0]
+
+
+# ── reconstruct_tables_with_vlm: merged-cell signal wiring ──────────────────
+
+def test_reconstruct_reads_merged_cells_flag_from_table_metadata():
+    # table_metadata carries document_parser._detect_merged_cells' output;
+    # reconstruct_tables_with_vlm must read it and apply the middle tolerance
+    # instead of outright rejecting a VLM value not seen verbatim elsewhere.
+    # raw_text (the OCR reference reconstruct_tables_with_vlm passes to the
+    # gate) carries all but one of the VLM's numeric tokens, so only 1/13
+    # (~7.7%) is unseen — within the 8% merged-cell tolerance.
+    t = _table(
+        rows=[["Q1", "100"], ["Q2", "150"]], headers=["Quarter", "Rev"],
+        raw_text="Q1 100 Q2 150 1 2 3 4 5 6 7 8 9 10",
+        table_metadata={"merged_cells": {"has_merged_cells": True, "max_row_span": 2,
+                                          "max_col_span": 1, "spanned_cell_count": 1}},
+    )
+    doc = _doc([t])
+
+    def fake_analyze(png, ocr):
+        return {"structured_content": _vlm_table_json(
+            ["Quarter", "Rev"],
+            [["Q1", "100", "1", "2", "3", "4", "5", "6"], ["Q2", "150", "7", "8", "9", "10", "11"]],
+        )}
+
+    analyses = reconstruct_tables_with_vlm(doc, analyze_fn=fake_analyze)
+    assert analyses[0]["provenance"]["issues"] == []
+
+
+def test_reconstruct_missing_table_metadata_defaults_to_no_merged_cells():
+    # A table object with no table_metadata attribute at all (e.g. an older
+    # test double / caller) must fail open to has_merged_cells=False, not
+    # raise — preserves existing strict-path behavior.
+    t = SimpleNamespace(
+        table_index=0, image_png_bytes=b"\x89PNG", raw_text="Q1 100 Q2 150",
+        headers=["Quarter", "Rev"], rows=[["Q1", "100"], ["Q2", "150"]],
+        markdown_text="", caption=None,
+        # deliberately no `table_metadata` attribute
+    )
+    doc = _doc([t])
+
+    def fake_analyze(png, ocr):
+        return {"structured_content": _vlm_table_json(["Quarter", "Rev"], [["Q1", "100"], ["Q2", "999"]])}
+
+    analyses = reconstruct_tables_with_vlm(doc, analyze_fn=fake_analyze)
+    assert t.rows == [["Q1", "100"], ["Q2", "150"]]
     assert analyses[0]["provenance"]["issues"]
     assert "999" in analyses[0]["provenance"]["issues"][0]

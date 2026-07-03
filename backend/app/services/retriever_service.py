@@ -53,6 +53,14 @@ class RetrievedChunk:
     document_type: str = ""
     relevance_score: float = 0.0  # populated by reranker
     page_number: Optional[int] = None
+    # Multi-page continuation tables (Phase 1: document_parser._merge_continued_tables
+    # + table_chunker.build_row_windows) record page_start/page_end per child window
+    # in table_chunk_store.chunk_metadata. page_number carries page_start (unchanged
+    # field/semantics for ordinary single-page chunks); page_number_end is the extra
+    # end-of-range page, populated ONLY when it differs from page_number. None for
+    # every non-table store and for single-page table windows — fully backward
+    # compatible default.
+    page_number_end: Optional[int] = None
     section_title: Optional[str] = None
     clause_type: Optional[str] = None
     risk_level: Optional[str] = None
@@ -462,6 +470,44 @@ def _query_document_store(conn, embedding: np.ndarray, document_types, document_
     ]
 
 
+def _resolve_chunk_page_range(page_number, chunk_metadata) -> tuple:
+    """Derive (page_number, page_number_end) for a table_chunk_store window.
+
+    Phase 1 (document_parser._merge_continued_tables + table_chunker.
+    build_row_windows) stamps chunk_metadata['page_start']/['page_end'] on
+    windows of continuation-merged tables that span more than one source page.
+    Ordinary single-page chunks have no such keys (or page_start == page_end),
+    so this is a no-op for them: page_number is returned unchanged and
+    page_number_end is None.
+
+    `chunk_metadata` may already be a dict (psycopg2 can auto-adapt JSONB) or a
+    JSON string, or None/missing — handled defensively so a malformed value
+    degrades to "no range info" rather than raising.
+    """
+    if not chunk_metadata:
+        return page_number, None
+
+    meta = chunk_metadata
+    if isinstance(meta, str):
+        try:
+            import json as _json
+            meta = _json.loads(meta)
+        except Exception:
+            return page_number, None
+
+    if not isinstance(meta, dict):
+        return page_number, None
+
+    page_start = meta.get("page_start")
+    page_end = meta.get("page_end")
+    if page_start is None or page_end is None:
+        return page_number, None
+
+    resolved_start = page_start if page_number is None else page_number
+    page_number_end = page_end if page_end != page_start else None
+    return resolved_start, page_number_end
+
+
 def _query_table_store(conn, embedding: np.ndarray, document_types, document_id, top_k: int,
                         table_filters: Optional["TableFilters"] = None) -> list:
     """Query table content via child row-windows (table_chunk_store) when
@@ -469,7 +515,9 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
     that have no children (tiny/image-derived tables with empty json_data).
 
     Result deduplication: multiple windows from the same table_id are collapsed
-    to the best-distance window so one wide table can't flood the pool.
+    to the top-K best-distance windows (K = settings.TABLE_MAX_WINDOWS_PER_QUERY_RESULT,
+    default 2) so one wide table can't flood the pool, while still allowing more
+    than one genuinely relevant row-window from the same table to survive.
     When TABLE_CHILD_SEARCH_ENABLED is False, the original parent-only ANN path
     is used unchanged.
 
@@ -505,7 +553,8 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
             dr.storage_path,
             dr.storage_bucket,
             ts.bbox,
-            ts.id::text AS table_id
+            ts.id::text AS table_id,
+            tcs.chunk_metadata
         FROM manthan_rag_working.table_chunk_store tcs
         JOIN manthan_rag_working.table_store ts
              ON ts.id = tcs.table_id
@@ -523,25 +572,31 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
         cur.execute(child_sql, child_params)
         child_rows = cur.fetchall()
 
-    # Build child results, then dedup by table_id keeping best (lowest) distance
-    child_chunks: list[RetrievedChunk] = []
-    seen_table_ids: dict[str, RetrievedChunk] = {}  # table_id → best chunk so far
+    # Build child results, then dedup by table_id keeping the top-K best
+    # (lowest) distance windows per table, instead of only the single best.
+    max_windows_per_table = max(1, _cfg.TABLE_MAX_WINDOWS_PER_QUERY_RESULT)
+    windows_by_table_id: dict[str, list[RetrievedChunk]] = {}  # table_id → windows seen so far (unsorted)
+    seen_table_ids: set = set()
 
     for r in child_rows:
+        page_number, page_number_end = _resolve_chunk_page_range(r[3], r[12])
         chunk = RetrievedChunk(
             chunk_id=r[0], document_id=r[1], text=r[2],
-            page_number=r[3], table_markdown=r[4],
+            page_number=page_number, table_markdown=r[4],
             distance=float(r[5]),
             document_filename=r[6], document_type=r[7],
             pdf_storage_path=r[8], pdf_bucket=r[9], bbox=r[10],
             store_type="table",
+            page_number_end=page_number_end,
         )
         table_id = r[11]
-        prior = seen_table_ids.get(table_id)
-        if prior is None or chunk.distance < prior.distance:
-            seen_table_ids[table_id] = chunk
+        seen_table_ids.add(table_id)
+        windows_by_table_id.setdefault(table_id, []).append(chunk)
 
-    child_chunks = list(seen_table_ids.values())
+    child_chunks: list[RetrievedChunk] = []
+    for table_id, windows in windows_by_table_id.items():
+        windows.sort(key=lambda c: c.distance)
+        child_chunks.extend(windows[:max_windows_per_table])
 
     # ── Fallback parent ANN for tables with 0 children ────────────────────────
     # These are tables inserted via image-crop OCR or tiny tables that produced

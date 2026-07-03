@@ -473,7 +473,18 @@ def _extract_items(doc, page_offset: int = 0, image_index_start: int = 0):
 def _extract_tables(doc, page_offset: int = 0, table_index_start: int = 0) -> list[ExtractedTable]:
     tables: list[ExtractedTable] = []
     for table in doc.tables:
-        headers, rows = _parse_table_data(table)
+        # Merged-cell + header-row-count span detection (table-store
+        # enterprise follow-up — see table_reconstruction._grid_wellformed):
+        # captured here from Docling's raw table_cells (the dense `grid` used
+        # below always reports uniform row widths, so it can never itself
+        # surface span/header info) and preserved in table_metadata for the
+        # faithfulness gate and future consumers. Computed BEFORE
+        # _parse_table_data so a genuine multi-row header (header_row_count>1,
+        # positively confirmed via Docling's own column_header cell flags —
+        # never guessed from row content) can be combined into a single
+        # header row instead of being misread as data rows.
+        span_info = _detect_merged_cells(table)
+        headers, rows = _parse_table_data(table, header_row_count=span_info["header_row_count"])
         # Docling's TableFormer flags chart/figure regions (bar charts, pie
         # charts, icon clusters) as tables but extracts no cell grid → 0×0.
         # These produce empty "No table data" entries and placeholder table-crop
@@ -493,6 +504,7 @@ def _extract_tables(doc, page_offset: int = 0, table_index_start: int = 0) -> li
                 table_png, _, _ = _pil_to_png_bytes(tpil)
         except Exception:
             table_png = None
+        has_span_info = span_info["has_merged_cells"] or span_info["header_row_count"] > 1 or span_info["cells"]
         tables.append(ExtractedTable(
             # Contiguous index even when earlier tables were skipped.
             table_index=table_index_start + len(tables),
@@ -504,8 +516,116 @@ def _extract_tables(doc, page_offset: int = 0, table_index_start: int = 0) -> li
             raw_text=_table_to_text(headers, rows),
             markdown_text=_table_to_markdown(headers, rows),
             image_png_bytes=table_png,
+            table_metadata={"merged_cells": span_info} if has_span_info else {},
         ))
     return tables
+
+
+def _merge_continued_tables(tables: list[ExtractedTable]) -> list[ExtractedTable]:
+    """Merge multi-page table continuations that Docling splits into separate
+    table objects at page boundaries — even within a single whole-document
+    convert() call with zero chunking (empirically confirmed: a 70-row
+    synthetic PDF with continuous row numbering came back as 3 separate
+    Docling tables, one per page).
+
+    Detection heuristic (two tables A, B are a continuation pair when ALL hold):
+      (a) B.page_number == A.page_number + 1        — strictly consecutive pages
+      (b) A.headers == B.headers                     — identical header list,
+          exact match (this is exactly what reportlab's repeatRows produces
+          for a genuine multi-page continuation in a real report)
+      (c) every row in both tables has len(row) == len(headers)  — same column
+          count, checked directly on the rows rather than merely implied by (b)
+
+    Consecutive pairs are chained transitively so 3+ page continuations (A
+    continues B continues C) collapse into a single group, not just adjacent
+    pairs.
+
+    KNOWN FALSE-POSITIVE TRADEOFF (accepted, not a bug): two genuinely
+    independent tables with identical column headers on consecutive pages
+    (e.g. two unrelated "Name / Value" tables) will be merged by this
+    heuristic. This is an explicit, accepted tradeoff for this feature —
+    header+adjacency is the strongest cheap signal available without deeper
+    semantic analysis, and real multi-page continuations vastly outnumber
+    coincidental identical-header adjacent tables in practice.
+
+    Non-continuation tables (the common case) pass through unchanged: no
+    `table_metadata['continuation']` key, `row_page_numbers` stays None,
+    `table_index` values are still renumbered contiguously (0..N-1) exactly as
+    the pre-merge list already guaranteed — this function does not change that
+    contract, it just may reduce the number of surviving tables first.
+    """
+    if not tables:
+        return tables
+
+    # Preserve encounter order but group strictly by ascending page number so
+    # transitive chaining only ever looks at the immediately-preceding table.
+    ordered = sorted(tables, key=lambda t: (t.page_number, t.table_index))
+
+    groups: list[list[ExtractedTable]] = []
+    for t in ordered:
+        if groups:
+            prev = groups[-1][-1]
+            same_headers = prev.headers == t.headers
+            consecutive_page = t.page_number == prev.page_number + 1
+            rows_match_header = all(
+                len(r) == len(t.headers) for r in t.rows
+            ) and all(
+                len(r) == len(prev.headers) for r in prev.rows
+            )
+            if consecutive_page and same_headers and rows_match_header and t.headers:
+                groups[-1].append(t)
+                continue
+        groups.append([t])
+
+    merged: list[ExtractedTable] = []
+    for group in groups:
+        if len(group) == 1:
+            merged.append(group[0])
+            continue
+
+        first = group[0]
+        combined_rows: list[list[str]] = []
+        combined_row_pages: list[int] = []
+        for frag in group:
+            combined_rows.extend(frag.rows)
+            combined_row_pages.extend([frag.page_number] * len(frag.rows))
+
+        merged_metadata = dict(first.table_metadata or {})
+        merged_metadata["continuation"] = {
+            "is_continuation": True,
+            "fragment_count": len(group),
+            "fragment_pages": [f.page_number for f in group],
+            "fragment_table_indices": [f.table_index for f in group],
+        }
+
+        merged_table = ExtractedTable(
+            table_index=first.table_index,  # renumbered contiguously below
+            page_number=first.page_number,
+            headers=first.headers,
+            rows=combined_rows,
+            caption=first.caption,
+            bbox=first.bbox,
+            raw_text=_table_to_text(first.headers, combined_rows),
+            markdown_text=_table_to_markdown(first.headers, combined_rows),
+            image_png_bytes=first.image_png_bytes,
+            table_metadata=merged_metadata,
+            row_page_numbers=combined_row_pages,
+        )
+        merged.append(merged_table)
+        logger.info(
+            "Merged %d-page table continuation (pages %s) into one logical table",
+            len(group), [f.page_number for f in group],
+        )
+
+    # Renumber table_index contiguously across the final merged list — same
+    # contract the pre-merge extraction already provided (contiguous even when
+    # earlier tables were skipped), now also holding after continuation-merge
+    # collapses some entries. Downstream code (crop rendering, table_store's
+    # unique (document_id, table_index) index) depends on this contract.
+    for i, t in enumerate(merged):
+        t.table_index = i
+
+    return merged
 
 
 def _docling_metadata(doc) -> dict:
@@ -526,6 +646,7 @@ def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
 
     text_blocks, raw_parts, images, image_pages = _extract_items(doc)
     tables = _extract_tables(doc)
+    tables = _merge_continued_tables(tables)
     raw_text = "\n\n".join(raw_parts)
 
     return ParsedDocument(
@@ -660,6 +781,7 @@ def parse_document_chunked(
         src.close()
 
     raw_text = "\n\n".join(all_raw)
+    all_tables = _merge_continued_tables(all_tables)
     return ParsedDocument(
         doc_id=doc_id,
         filename=path.name,
@@ -747,16 +869,189 @@ def _get_table_bbox(table) -> Optional[BoundingBox]:
         return None
 
 
-def _parse_table_data(table) -> tuple[list[str], list[list[str]]]:
+def _parse_table_data(table, header_row_count: int = 0) -> tuple[list[str], list[list[str]]]:
+    """Split Docling's dense ``grid`` into (headers, rows).
+
+    Conservative multi-row-header fix: when ``header_row_count`` (computed by
+    _detect_merged_cells from Docling's OWN column_header cell flags — never
+    from heuristics about row content) is 2 or more, combine that many leading
+    grid rows into a single header row by joining each column's text across
+    those rows (e.g. "Q1 2024" over "Budget" -> "Q1 2024 - Budget"), and
+    exclude all of those rows from the data ``rows`` list.
+
+    For header_row_count == 0 or 1 (the overwhelming common case, and the only
+    case possible when the caller doesn't pass span info) behaviour is
+    IDENTICAL to before this change: row 0 is the header, rows[1:] are data.
+    header_row_count is clamped to len(grid) - 1 defensively so a table with
+    only header rows and no data can't wipe out its own header via an
+    out-of-range slice, and to at least 1 so it never disables the header row
+    entirely.
+    """
     try:
         grid = table.data.grid
         if not grid:
             return [], []
-        headers = [str(cell.text) for cell in grid[0]]
-        rows = [[str(cell.text) for cell in row] for row in grid[1:]]
-        return headers, rows
+
+        if header_row_count and header_row_count > 1:
+            # Clamp: never consume the entire grid as "header" (leave at
+            # least a 0-row data section is fine, but never go negative/out
+            # of range), and never go below 1 (that would mean "no header").
+            hrc = max(1, min(header_row_count, len(grid) - 1)) if len(grid) > 1 else 1
+        else:
+            hrc = 1
+
+        if hrc <= 1:
+            headers = [str(cell.text) for cell in grid[0]]
+            rows = [[str(cell.text) for cell in row] for row in grid[1:]]
+            return headers, rows
+
+        # Multi-row header: combine text from each of the leading `hrc` rows,
+        # per column, skipping blank/duplicate fragments (a spanned header
+        # cell's text is duplicated by Docling's `grid` into every column it
+        # covers, and a sub-header directly beneath a blank super-header cell
+        # should not gain a stray leading separator).
+        num_cols = len(grid[0])
+        combined_headers: list[str] = []
+        for col_idx in range(num_cols):
+            parts: list[str] = []
+            for row_idx in range(hrc):
+                if col_idx < len(grid[row_idx]):
+                    text = str(grid[row_idx][col_idx].text or "").strip()
+                    if text and (not parts or parts[-1] != text):
+                        parts.append(text)
+            combined_headers.append(" - ".join(parts))
+        data_rows = [[str(cell.text) for cell in row] for row in grid[hrc:]]
+        return combined_headers, data_rows
     except Exception:
         return [], []
+
+
+def _detect_merged_cells(table) -> dict:
+    """Inspect Docling's raw ``table.data.table_cells`` (NOT the dense ``grid``
+    property, which duplicates a spanned cell's text into every position it
+    covers and therefore always reports uniform row widths). ``table_cells``
+    retains the true ``row_span``/``col_span`` Docling's TableFormer assigned,
+    so this is the only place genuine merged-cell geometry is still visible.
+
+    This is the single canonical span-detection function used across the
+    pipeline: storage_service._store_tables persists its return value verbatim
+    into table_metadata['merged_cells'], and table_reconstruction's
+    faithfulness gate reads only the ``has_merged_cells`` key from it — both
+    of those integrations are additive-only and unaffected by the new keys
+    added here (header_row_count, cells).
+
+    Verified against the installed docling_core 2.74.0
+    (docling_core.types.doc.document.TableCell) field names:
+      row_span: int = 1
+      col_span: int = 1
+      start_row_offset_idx: int   # 0-based, inclusive
+      end_row_offset_idx: int     # 0-based, EXCLUSIVE — TableData.grid builds
+                                  # the dense grid via range(start, end)
+      start_col_offset_idx: int   # 0-based, inclusive
+      end_col_offset_idx: int     # 0-based, EXCLUSIVE
+      text: str
+      column_header: bool = False  # TableFormer's real "this cell is part of
+                                    # a header row" flag (also set by the
+                                    # HTML/XML backends) — used below both for
+                                    # is_header and header_row_count.
+      row_header: bool = False     # marks a header *column*, not used here.
+    There is no single unified ``is_header`` field on TableCell; the closest
+    (and correct, per docling.models.table_structure_model usage) analogue for
+    "this is a header row" is ``column_header``.
+
+    Returns a JSON-safe summary (never raises — fail-open to "no span info" so
+    a Docling version without these fields, or any parsing hiccup, never
+    breaks table extraction):
+      {
+        "has_merged_cells": bool,
+        "max_row_span": int,
+        "max_col_span": int,
+        "spanned_cell_count": int,
+        "header_row_count": int,   # leading contiguous rows (from row 0) that
+                                    # Docling's own column_header flag marks
+        "cells": [                 # ONLY cells with row_span>1 or col_span>1
+          {"row_start": int, "row_end": int, "col_start": int, "col_end": int,
+           "text": str, "is_header": bool},
+          ...
+        ],
+      }
+    Absence of the ``table_cells``/span attributes (e.g. older Docling, or a
+    non-PDF table shape) yields ``has_merged_cells: False`` rather than an
+    error — callers must treat that as "unknown", not "confirmed simple".
+    header_row_count/cells are computed independently of has_merged_cells
+    (header_row_count matters even when there are zero merged cells).
+    """
+    summary = {
+        "has_merged_cells": False,
+        "max_row_span": 1,
+        "max_col_span": 1,
+        "spanned_cell_count": 0,
+        "header_row_count": 0,
+        "cells": [],
+    }
+    try:
+        cells = table.data.table_cells
+    except Exception:
+        return summary
+    if not cells:
+        return summary
+
+    spanned = 0
+    max_row_span = 1
+    max_col_span = 1
+    span_entries: list[dict] = []
+    header_rows: set[int] = set()
+    for cell in cells:
+        row_span = int(getattr(cell, "row_span", 1) or 1)
+        col_span = int(getattr(cell, "col_span", 1) or 1)
+        max_row_span = max(max_row_span, row_span)
+        max_col_span = max(max_col_span, col_span)
+
+        is_header = bool(getattr(cell, "column_header", False))
+        if is_header:
+            # A header cell can itself span multiple rows (e.g. a merged
+            # header label) — every row it covers counts toward the leading
+            # header block, not just its start row.
+            try:
+                r0 = int(getattr(cell, "start_row_offset_idx"))
+                r1 = int(getattr(cell, "end_row_offset_idx"))
+                header_rows.update(range(r0, r1))
+            except Exception:
+                pass
+
+        if row_span > 1 or col_span > 1:
+            spanned += 1
+            try:
+                span_entries.append({
+                    "row_start": int(getattr(cell, "start_row_offset_idx")),
+                    "row_end": int(getattr(cell, "end_row_offset_idx")),
+                    "col_start": int(getattr(cell, "start_col_offset_idx")),
+                    "col_end": int(getattr(cell, "end_col_offset_idx")),
+                    "text": str(getattr(cell, "text", "") or ""),
+                    "is_header": is_header,
+                })
+            except Exception:
+                # Missing offset attrs on this cell (older Docling/test double)
+                # — still counted above in spanned_cell_count/max spans, just
+                # not representable as a concrete span-map entry.
+                pass
+
+    # header_row_count: size of the contiguous leading block of header rows
+    # starting at row 0 (a header row appearing after a data row, or a doc
+    # with no row-0 header cells at all, does not count).
+    header_row_count = 0
+    r = 0
+    while r in header_rows:
+        header_row_count += 1
+        r += 1
+
+    summary["has_merged_cells"] = spanned > 0
+    summary["max_row_span"] = max_row_span
+    summary["max_col_span"] = max_col_span
+    summary["spanned_cell_count"] = spanned
+    summary["header_row_count"] = header_row_count
+    summary["cells"] = span_entries
+    return summary
 
 
 def _table_to_text(headers: list[str], rows: list[list[str]]) -> str:

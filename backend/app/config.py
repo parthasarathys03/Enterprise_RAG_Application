@@ -164,10 +164,21 @@ class Settings(BaseSettings):
     TABLE_CHUNK_MAX_ROWS: int = 25             # hard row-count cap per window
     TABLE_CHUNK_OVERLAP_ROWS: int = 0          # rows to repeat between consecutive windows
     TABLE_MAX_WINDOWS_PER_TABLE: int = 200     # cap windows/table; excess → coarser windows
+    # Cap on how many child row-windows from the SAME table_id may survive the
+    # per-table dedup step in one query result (retrieval-time, not ingestion-time
+    # like TABLE_MAX_WINDOWS_PER_TABLE above). Keeps the top-K closest windows per
+    # table_id instead of collapsing to a single best window, so a wide table with
+    # multiple genuinely relevant row-windows isn't reduced to just one. Still
+    # subject to the overall top_k truncation of the final result list.
+    TABLE_MAX_WINDOWS_PER_QUERY_RESULT: int = 2
     # Enable ANN search over table_chunk_store (child) instead of parent-only table_store
     TABLE_CHILD_SEARCH_ENABLED: bool = True
-    # Reserved for future exact-value/aggregation JSONB path (structured query)
-    TABLE_STRUCTURED_PATH_ENABLED: bool = True
+    # Exact structured table query engine (Phase 2, additive) — rule-based
+    # SUM/AVG/COUNT/MIN/MAX + exact row/column lookup over table_store.json_data,
+    # run ALONGSIDE (never instead of) the semantic retrieval+synthesis path.
+    # False disables the feature entirely: try_structured_query is never called
+    # and response.structured_result stays absent — zero behavior change.
+    STRUCTURED_QUERY_ENABLED: bool = True
 
     # ── Staged ingestion (Feature 1.6) ────────────────────────
     # Master flag — False (default) keeps the original monolithic ingest_document
