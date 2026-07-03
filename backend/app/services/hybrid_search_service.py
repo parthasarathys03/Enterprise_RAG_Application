@@ -316,12 +316,18 @@ def hybrid_retrieve(
     document_id: Optional[str] = None,
     top_k_per_store: int = 15,
     intent: Optional[dict] = None,
+    table_filters=None,
 ) -> list:
     """Hybrid semantic + keyword retrieval, fused via RRF.
 
     When HYBRID_SEARCH_ENABLED=False, falls through to pure semantic retrieve().
     The keyword half is gated on the same flag so a missing migration (no tsv
     columns yet) degrades to semantic-only rather than failing.
+
+    table_filters (optional TableFilters): forwarded to the SEMANTIC side only.
+    The keyword side doesn't apply it — a table row excluded by the filter can
+    still surface via a keyword-only match (narrow precision gap, flagged as a
+    follow-up); the filter is never bypassed on the semantic side.
 
     Returns list[RetrievedChunk] sorted by RRF relevance_score descending
     (ready for balanced_pool / _rank_chunks).
@@ -333,6 +339,7 @@ def hybrid_retrieve(
         top_k_per_store=top_k_per_store,
         use_intent=True,
         intent=intent,
+        table_filters=table_filters,
     )
 
     if not settings.HYBRID_SEARCH_ENABLED:

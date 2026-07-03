@@ -5,6 +5,7 @@ from typing import Optional
 
 import numpy as np
 
+from app.config import settings
 from app.db.connection import get_db
 from app.services.embedding_service import embed_query as _embed_query
 
@@ -73,6 +74,12 @@ class RetrievedChunk:
     bbox: Optional[dict] = None          # {x1,y1,x2,y2} region in the source PDF
     pdf_storage_path: Optional[str] = None  # original PDF path in the bucket
     pdf_bucket: Optional[str] = None
+    # True when `text` is a specific table_chunk_store row-window match (vs. a
+    # table_store parent-summary/full-table match). Only ever True for
+    # store_type == "table" chunks built via the child-hit branch of
+    # _query_table_store(). Synthesis uses this to render the matched rows
+    # instead of a generic head-of-table slice.
+    is_child_match: bool = False
 
 
 def retrieve(
@@ -91,7 +98,20 @@ def retrieve(
     columns (currency/fiscal_year/table_category/numeric_only/min_quality),
     applied only to the 'table' store BEFORE its vector ANN. None (default)
     is a no-op — identical behavior to before this parameter existed.
+
+    Optionally cached (RETRIEVAL_CACHE_ENABLED + RETRIEVAL_CACHE_RESULTS_ENABLED):
+    a cache hit returns results up to RETRIEVAL_CACHE_RESULT_TTL_SECONDS stale
+    with respect to the most recent ingestion — a documented, opt-in tradeoff.
     """
+    _result_cache_on = settings.RETRIEVAL_CACHE_ENABLED and settings.RETRIEVAL_CACHE_RESULTS_ENABLED
+    if _result_cache_on:
+        from app.services import retrieval_cache
+        cached = retrieval_cache.get_cached_retrieval(
+            query, document_types, document_id, top_k_per_store,
+            use_intent, intent, table_filters)
+        if cached is not None:
+            return cached  # already per-object defensive copies
+
     try:
         query_embedding = _embed_query(query)
     except Exception as e:
@@ -101,7 +121,7 @@ def retrieve(
     if not document_types and use_intent and intent is None:
         try:
             from app.services.intent_service import classify_intent
-            intent = classify_intent(query)
+            intent = classify_intent(query, query_embedding=query_embedding)
         except Exception as e:
             logger.warning("Intent classification failed (%s) — searching all stores", e)
 
@@ -136,6 +156,13 @@ def retrieve(
                 results.extend(f.result())
 
     results.sort(key=lambda c: c.distance)
+
+    if _result_cache_on:
+        from app.services import retrieval_cache
+        retrieval_cache.put_cached_retrieval(
+            query, document_types, document_id, top_k_per_store,
+            use_intent, intent, table_filters, results)
+
     return results
 
 
@@ -248,6 +275,205 @@ def graph_expanded_chunks(
     except Exception as exc:
         logger.warning("graph expansion failed (non-fatal): %s", exc)
         return []
+
+
+# Neo4j Chunk.store holds the Postgres table name (graph_build_service writes
+# "vector_store" | "clause_store" | "document_store"); RetrievedChunk.store_type
+# uses the short keys. table_store is included defensively — the graph builder
+# never writes it today, but a future build pass might.
+_GRAPH_STORE_TO_STORE_TYPE = {
+    "vector_store": "vector",
+    "clause_store": "clause",
+    "document_store": "research",
+    "table_store": "table",
+}
+
+
+def graphrag_local_chunks(
+    query: str,
+    document_types: Optional[list] = None,
+    document_id: Optional[str] = None,
+    top_k: int = 10,
+) -> list:
+    """Hydrate GraphRAG local-search hits into full RetrievedChunk objects.
+
+    graphrag_retriever.local_search() returns bare graph records
+    ({pg_id, document_id, store, score}) — node identity only, no text. This
+    function batch-fetches the actual store rows by primary key (per store,
+    one WHERE id = ANY(...) query) so the results carry real chunk text and
+    citation metadata, exactly like any other retrieval path.
+
+    score → distance: local_neighborhood scores are discrete (1.0 for chunks
+    mentioning a seed entity, 0.5 for 1-hop neighbours). distance = 1.0 - score
+    is a rough analog of cosine distance whose only job is to survive
+    balanced_pool's per-store cap; the cross-encoder reranker downstream does
+    the real relevance ordering against ANN hits.
+
+    Degradation-safe: returns [] on any failure (matching the best-effort
+    try/except at the call sites in query.py).
+    """
+    try:
+        from app.services import graphrag_retriever
+
+        hits = graphrag_retriever.local_search(query, document_types)
+        if not hits:
+            return []
+
+        # Group pg_ids by store, capped at top_k per store (hits arrive
+        # best-score-first from local_neighborhood).
+        by_store: dict[str, list[str]] = {}
+        scores: dict[str, float] = {}  # pg_id → score
+        for h in hits:
+            store = h.get("store")
+            pg_id = h.get("pg_id")
+            if store not in _GRAPH_STORE_TO_STORE_TYPE or not pg_id:
+                continue
+            group = by_store.setdefault(store, [])
+            if len(group) < top_k:
+                group.append(pg_id)
+                scores[pg_id] = float(h.get("score") or 0.5)
+
+        if not by_store:
+            return []
+
+        chunks: list = []
+        for store, pg_ids in by_store.items():
+            try:
+                with get_db() as conn:
+                    rows = _fetch_chunks_by_ids(conn, store, pg_ids, document_types, document_id)
+            except Exception as exc:
+                logger.warning("graphrag hydrate for %s failed (skipping): %s", store, exc)
+                continue
+            for c in rows:
+                c.distance = 1.0 - scores.get(c.chunk_id, 0.5)
+                chunks.append(c)
+
+        logger.info("graphrag local: %d graph hits → %d hydrated chunks", len(hits), len(chunks))
+        return chunks
+    except Exception as exc:
+        logger.warning("graphrag_local_chunks failed (non-fatal): %s", exc)
+        return []
+
+
+def _fetch_chunks_by_ids(conn, store: str, pg_ids: list, document_types, document_id) -> list:
+    """Batch-fetch rows by primary key from one store, mirroring the SELECT/JOIN
+    column shape of the corresponding _query_*_store function so downstream
+    consumers (context rendering, citations) see identical fields."""
+    type_sql, type_params = _type_filter(document_types)
+    store_alias = {"vector_store": "vs", "clause_store": "cs",
+                   "document_store": "ds", "table_store": "ts"}[store]
+    doc_sql, doc_params = _doc_filter(document_id, store_alias)
+
+    if store == "vector_store":
+        sql = f"""
+            SELECT
+                vs.id::text, vs.document_id::text, vs.chunk_text,
+                vs.page_number, vs.section_title,
+                dr.original_filename, dr.document_type,
+                dr.storage_path, dr.storage_bucket, vs.bbox
+            FROM manthan_rag_working.vector_store vs
+            JOIN manthan_rag_working.document_registry dr ON dr.id = vs.document_id
+            WHERE dr.status = 'completed' AND vs.id = ANY(%s::uuid[])
+            {type_sql} {doc_sql}
+        """
+        with conn.cursor() as cur:
+            cur.execute(sql, [pg_ids] + type_params + doc_params)
+            rows = cur.fetchall()
+        return [
+            RetrievedChunk(
+                chunk_id=r[0], document_id=r[1], text=r[2],
+                page_number=r[3], section_title=r[4],
+                distance=0.5,  # placeholder; caller overwrites from graph score
+                document_filename=r[5], document_type=r[6],
+                pdf_storage_path=r[7], pdf_bucket=r[8], bbox=r[9],
+                store_type="vector",
+            )
+            for r in rows
+        ]
+
+    if store == "clause_store":
+        sql = f"""
+            SELECT
+                cs.id::text, cs.document_id::text, cs.clause_text,
+                cs.page_number, cs.clause_type, cs.risk_level,
+                dr.original_filename, dr.document_type,
+                dr.storage_path, dr.storage_bucket
+            FROM manthan_rag_working.clause_store cs
+            JOIN manthan_rag_working.document_registry dr ON dr.id = cs.document_id
+            WHERE dr.status = 'completed' AND cs.id = ANY(%s::uuid[])
+            {type_sql} {doc_sql}
+        """
+        with conn.cursor() as cur:
+            cur.execute(sql, [pg_ids] + type_params + doc_params)
+            rows = cur.fetchall()
+        return [
+            RetrievedChunk(
+                chunk_id=r[0], document_id=r[1], text=r[2],
+                page_number=r[3], clause_type=r[4], risk_level=r[5],
+                distance=0.5,
+                document_filename=r[6], document_type=r[7],
+                pdf_storage_path=r[8], pdf_bucket=r[9],
+                store_type="clause",
+            )
+            for r in rows
+        ]
+
+    if store == "document_store":
+        sql = f"""
+            SELECT
+                ds.id::text, ds.document_id::text, ds.chunk_text,
+                ds.page_number, ds.chunk_type, ds.section_title, ds.source_doi,
+                dr.original_filename, dr.document_type,
+                dr.storage_path, dr.storage_bucket
+            FROM manthan_rag_working.document_store ds
+            JOIN manthan_rag_working.document_registry dr ON dr.id = ds.document_id
+            WHERE dr.status = 'completed' AND ds.id = ANY(%s::uuid[])
+            {type_sql} {doc_sql}
+        """
+        with conn.cursor() as cur:
+            cur.execute(sql, [pg_ids] + type_params + doc_params)
+            rows = cur.fetchall()
+        return [
+            RetrievedChunk(
+                chunk_id=r[0], document_id=r[1], text=r[2],
+                page_number=r[3], chunk_type=r[4], section_title=r[5], source_doi=r[6],
+                distance=0.5,
+                document_filename=r[7], document_type=r[8],
+                pdf_storage_path=r[9], pdf_bucket=r[10],
+                store_type="research",
+            )
+            for r in rows
+        ]
+
+    if store == "table_store":
+        sql = f"""
+            SELECT
+                ts.id::text, ts.document_id::text,
+                COALESCE(ts.table_summary, ts.raw_text, '') AS text,
+                ts.page_number, ts.markdown_text,
+                dr.original_filename, dr.document_type,
+                dr.storage_path, dr.storage_bucket, ts.bbox
+            FROM manthan_rag_working.table_store ts
+            JOIN manthan_rag_working.document_registry dr ON dr.id = ts.document_id
+            WHERE dr.status = 'completed' AND ts.id = ANY(%s::uuid[])
+            {type_sql} {doc_sql}
+        """
+        with conn.cursor() as cur:
+            cur.execute(sql, [pg_ids] + type_params + doc_params)
+            rows = cur.fetchall()
+        return [
+            RetrievedChunk(
+                chunk_id=r[0], document_id=r[1], text=r[2],
+                page_number=r[3], table_markdown=r[4],
+                distance=0.5,
+                document_filename=r[5], document_type=r[6],
+                pdf_storage_path=r[7], pdf_bucket=r[8], bbox=r[9],
+                store_type="table",
+            )
+            for r in rows
+        ]
+
+    return []
 
 
 def _emb_str(embedding: np.ndarray) -> str:
@@ -588,6 +814,7 @@ def _query_table_store(conn, embedding: np.ndarray, document_types, document_id,
             pdf_storage_path=r[8], pdf_bucket=r[9], bbox=r[10],
             store_type="table",
             page_number_end=page_number_end,
+            is_child_match=True,
         )
         table_id = r[11]
         seen_table_ids.add(table_id)

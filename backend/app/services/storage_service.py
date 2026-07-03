@@ -679,6 +679,7 @@ def store_image_derived_chunks(document_id: str) -> None:
             detected_store=detected_store,
             confidence=confidence,
             reason=reason,
+            structured_content=structured_content,
         )
 
         try:

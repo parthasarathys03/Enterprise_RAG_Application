@@ -29,6 +29,27 @@ Return ONLY a JSON object (no markdown fences, no text before or after it):
   "notes": "<brief note about limitations or gaps, or null>"
 }}"""
 
+_RATING_SYSTEM_PROMPT = (
+    "You are a strict grader. Judge how well the given context supports the "
+    "given answer to the given query. Do not answer the query yourself."
+)
+
+_RATING_USER_TEMPLATE = """Query: {query}
+
+Context:
+{context_blocks}
+
+Answer to grade:
+{answer}
+
+Rate 0.0-1.0 how well the context supports this answer. Use 0.85-1.0 when the
+context directly and completely supports it. Use 0.65-0.84 when mostly
+supported with minor inference. Use 0.40-0.64 when only partially supported.
+Use below 0.40 when largely unsupported by the context.
+
+Return ONLY a JSON object (no markdown fences, no text before or after it):
+{{"confidence": <number 0.0-1.0>}}"""
+
 
 async def synthesize(query: str, chunks: list) -> dict:
     """Generate synthesized answer with citations. Falls back if Gemma unavailable."""
@@ -39,22 +60,23 @@ async def synthesize(query: str, chunks: list) -> dict:
                 "Please try a different search or upload relevant documents first."
             ),
             "confidence": 0.0,
+            "confidence_breakdown": _retrieval_only_breakdown(retrieval_confidence_breakdown([])),
             "sources_used": [],
             "notes": "No matching content found in the knowledge base.",
         }
 
     context_blocks = _build_context(chunks)
-    ret_conf = retrieval_confidence(chunks)
+    ret_breakdown = retrieval_confidence_breakdown(chunks)
 
     if not settings.GEMMA4_BASE_URL:
         logger.info("GEMMA4_BASE_URL not set — using fallback synthesis")
-        return _fallback(chunks, ret_conf)
+        return _fallback(chunks, ret_breakdown)
 
     try:
-        return await _call_gemma(query, context_blocks, retrieval_confidence=ret_conf)
+        return await _call_gemma(query, context_blocks, retrieval_breakdown=ret_breakdown)
     except Exception as e:
         logger.warning("Gemma synthesis failed (%s), using fallback", e)
-        return _fallback(chunks, ret_conf)
+        return _fallback(chunks, ret_breakdown)
 
 
 _STORE_LABELS = {
@@ -137,6 +159,18 @@ def _content_for_chunk(chunk) -> str:
     Tables → markdown grid; images → caption + OCR; everything else → text."""
     store = chunk.store_type
     if store == "table":
+        # Child row-window match: chunk.text is the SPECIFIC rows that matched
+        # the query (table_chunk_store.serialized_text) — render those first,
+        # then a short parent-table excerpt for header/column context. Without
+        # this, the full-table markdown's [:1000] head slice could drop the
+        # very rows the fine-grained search matched. getattr (not attribute
+        # access) so objects lacking the field degrade to the legacy render.
+        if getattr(chunk, "is_child_match", False) and chunk.text:
+            child_part = chunk.text[:700]
+            parent_part = (chunk.table_markdown or "")[:300]
+            if parent_part:
+                return f"{child_part}\n\n(Full table excerpt: {parent_part})"
+            return child_part
         return (chunk.table_markdown or chunk.text or "")[:1000]
     if store == "image":
         parts = []
@@ -148,7 +182,7 @@ def _content_for_chunk(chunk) -> str:
     return (chunk.text or "")[:600]
 
 
-async def _call_gemma(query: str, context_blocks: str, retrieval_confidence: float = 0.0) -> dict:
+async def _call_gemma(query: str, context_blocks: str, retrieval_breakdown: dict) -> dict:
     user_prompt = _USER_TEMPLATE.format(query=query, context_blocks=context_blocks)
     raw = await gemma_client.chat_async(
         messages=[
@@ -158,10 +192,10 @@ async def _call_gemma(query: str, context_blocks: str, retrieval_confidence: flo
         max_tokens=settings.GEMMA4_MAX_TOKENS,
         temperature=0.1,
     )
-    return _parse_answer(raw, retrieval_confidence=retrieval_confidence)
+    return _parse_answer(raw, retrieval_breakdown=retrieval_breakdown)
 
 
-def _parse_answer(raw: str, retrieval_confidence: float = 0.0) -> dict:
+def _parse_answer(raw: str, retrieval_breakdown: dict) -> dict:
     """Turn Gemma's reply into the answer dict, tolerating the model's habits.
 
     The CDAC Gemma endpoint frequently wraps JSON in markdown fences, appends a
@@ -173,13 +207,15 @@ def _parse_answer(raw: str, retrieval_confidence: float = 0.0) -> dict:
     Blends the LLM's self-rated confidence with the retrieval signal so that a
     correct answer backed by high-scoring retrieved chunks always scores well,
     regardless of LLM conservatism."""
+    retrieval_conf = retrieval_breakdown["score"]
     obj = _extract_first_json_object(raw)
     if obj and str(obj.get("answer", "")).strip():
-        llm_conf = _safe_float(obj.get("confidence"), retrieval_confidence)
-        blended = _blend_confidence(llm_conf, retrieval_confidence)
+        llm_conf = _safe_float(obj.get("confidence"), retrieval_conf)
+        blended = _blend_confidence(llm_conf, retrieval_conf)
         return {
             "answer": _sanitize_html(str(obj["answer"]).strip()),
             "confidence": blended,
+            "confidence_breakdown": _blended_breakdown(llm_conf, retrieval_breakdown),
             "sources_used": obj.get("sources_used") or [],
             "notes": obj.get("notes"),
         }
@@ -189,10 +225,12 @@ def _parse_answer(raw: str, retrieval_confidence: float = 0.0) -> dict:
     if prose:
         # Pull any [n] citation numbers the model included inline.
         cites = sorted({int(n) for n in re.findall(r"\[(\d+)\]", prose)})
-        blended = _blend_confidence(0.65, retrieval_confidence)
+        assumed_llm_conf = 0.65  # no self-rating available from plain prose
+        blended = _blend_confidence(assumed_llm_conf, retrieval_conf)
         return {
             "answer": _sanitize_html(prose),
             "confidence": blended,
+            "confidence_breakdown": _blended_breakdown(assumed_llm_conf, retrieval_breakdown),
             "sources_used": cites,
             "notes": None,
         }
@@ -244,23 +282,45 @@ def _safe_float(value, default: float) -> float:
         return default
 
 
-def retrieval_confidence(chunks: list) -> float:
-    """Derive a 0-1 confidence from the reranker relevance scores of the top chunks.
+_RETRIEVAL_TOP_CHUNK_WEIGHT = 0.6
+_RETRIEVAL_TOP3_MEAN_WEIGHT = 0.4
+_BLEND_LLM_WEIGHT = 0.4
+_BLEND_RETRIEVAL_WEIGHT = 0.6
+
+
+def retrieval_confidence_breakdown(chunks: list) -> dict:
+    """Derive a 0-1 confidence from the reranker relevance scores of the top chunks,
+    with every weighted component broken out (for UI display / debugging).
 
     Strategy: take the MAX relevance score (the best-matching chunk drives trust),
     then blend with the mean of the top-3 to avoid a single fluke chunk inflating
     the score. Clamp to [0, 1]."""
     if not chunks:
-        return 0.0
+        return {
+            "top_chunk_score": 0.0,
+            "top3_mean_score": 0.0,
+            "weights": {"top_chunk": _RETRIEVAL_TOP_CHUNK_WEIGHT, "top3_mean": _RETRIEVAL_TOP3_MEAN_WEIGHT},
+            "score": 0.0,
+        }
     scores = sorted(
         (getattr(c, "relevance_score", 0.0) for c in chunks),
         reverse=True,
     )
     top_score = scores[0]
     top3_mean = sum(scores[:3]) / min(len(scores), 3)
-    # 60 % weight on best chunk, 40 % on top-3 mean
-    raw = 0.6 * top_score + 0.4 * top3_mean
-    return round(min(max(raw, 0.0), 1.0), 4)
+    raw = _RETRIEVAL_TOP_CHUNK_WEIGHT * top_score + _RETRIEVAL_TOP3_MEAN_WEIGHT * top3_mean
+    return {
+        "top_chunk_score": round(min(max(top_score, 0.0), 1.0), 4),
+        "top3_mean_score": round(min(max(top3_mean, 0.0), 1.0), 4),
+        "weights": {"top_chunk": _RETRIEVAL_TOP_CHUNK_WEIGHT, "top3_mean": _RETRIEVAL_TOP3_MEAN_WEIGHT},
+        "score": round(min(max(raw, 0.0), 1.0), 4),
+    }
+
+
+def retrieval_confidence(chunks: list) -> float:
+    """Thin wrapper over retrieval_confidence_breakdown() for callers that only
+    need the final float (unchanged public behavior)."""
+    return retrieval_confidence_breakdown(chunks)["score"]
 
 
 def _blend_confidence(llm_conf: float, retrieval_conf: float) -> float:
@@ -270,8 +330,56 @@ def _blend_confidence(llm_conf: float, retrieval_conf: float) -> float:
     weight it higher. Both values are clamped to [0, 1] before blending."""
     llm = min(max(llm_conf, 0.0), 1.0)
     ret = min(max(retrieval_conf, 0.0), 1.0)
-    blended = 0.4 * llm + 0.6 * ret
+    blended = _BLEND_LLM_WEIGHT * llm + _BLEND_RETRIEVAL_WEIGHT * ret
     return round(min(max(blended, 0.0), 1.0), 4)
+
+
+def _blended_breakdown(llm_conf: float, retrieval_breakdown: dict) -> dict:
+    """Full confidence_breakdown dict for paths where a real Gemma self-rating
+    exists alongside the retrieval signal (JSON synthesis, or the streaming
+    path's post-hoc rating call — see rate_gemma_confidence)."""
+    llm = round(min(max(llm_conf, 0.0), 1.0), 4)
+    blended = _blend_confidence(llm_conf, retrieval_breakdown["score"])
+    return {
+        "method": "blended",
+        "final": blended,
+        "components": [
+            {
+                "label": "Retrieval confidence",
+                "score": retrieval_breakdown["score"],
+                "weight": _BLEND_RETRIEVAL_WEIGHT,
+                "detail": retrieval_breakdown,
+            },
+            {
+                "label": "Gemma confidence",
+                "score": llm,
+                "weight": _BLEND_LLM_WEIGHT,
+                "detail": None,
+            },
+        ],
+    }
+
+
+def _retrieval_only_breakdown(retrieval_breakdown: dict, final: float | None = None) -> dict:
+    """confidence_breakdown dict for paths with no Gemma self-rating available
+    at all (e.g. GEMMA4_BASE_URL unset — see _fallback).
+
+    ``final`` overrides the reported top-level score when the caller applies
+    extra adjustment on top of the raw retrieval score (e.g. _fallback's 0.5
+    floor) — keeps confidence_breakdown["final"] equal to the "confidence"
+    value actually shown to the user."""
+    return {
+        "method": "retrieval_only",
+        "final": retrieval_breakdown["score"] if final is None else round(final, 4),
+        "components": [
+            {
+                "label": "Retrieval confidence",
+                "score": retrieval_breakdown["score"],
+                "weight": 1.0,
+                "detail": retrieval_breakdown,
+            },
+        ],
+    }
 
 
 _STREAM_USER_TEMPLATE = """Query: {query}
@@ -295,7 +403,7 @@ async def synthesize_stream(query: str, chunks: list):
     context_blocks = _build_context(chunks)
 
     if not settings.GEMMA4_BASE_URL:
-        yield _fallback(chunks)["answer"]
+        yield _fallback(chunks, None)["answer"]
         return
 
     user_prompt = _STREAM_USER_TEMPLATE.format(query=query, context_blocks=context_blocks)
@@ -311,10 +419,68 @@ async def synthesize_stream(query: str, chunks: list):
             yield token
     except Exception as e:
         logger.warning("Gemma stream failed (%s) — yielding fallback", e)
-        yield _fallback(chunks)["answer"]
+        yield _fallback(chunks, None)["answer"]
 
 
-def _fallback(chunks: list, ret_conf: float = 0.0) -> dict:
+async def rate_gemma_confidence(query: str, answer: str, chunks: list) -> float | None:
+    """Post-hoc self-rating call for the streaming path.
+
+    synthesize_stream() yields raw token deltas with no JSON envelope, so
+    there's no way to get Gemma's own confidence for a streamed answer the
+    way _parse_answer() does for the non-streaming path. This makes one
+    small, fast follow-up call (low max_tokens, temperature=0, no retries —
+    it's a nice-to-have, not worth retry latency) asking Gemma to grade the
+    already-generated answer against the context. Returns None on any
+    failure so the caller falls back to a retrieval-only confidence."""
+    if not settings.GEMMA4_BASE_URL or not chunks:
+        return None
+    try:
+        context_blocks = _build_context(chunks)
+        raw = await gemma_client.chat_async(
+            messages=[
+                {"role": "system", "content": _RATING_SYSTEM_PROMPT},
+                {"role": "user", "content": _RATING_USER_TEMPLATE.format(
+                    query=query, context_blocks=context_blocks, answer=answer,
+                )},
+            ],
+            max_tokens=40,
+            temperature=0.0,
+            retries=0,
+        )
+    except Exception as e:
+        logger.warning("Gemma confidence rating call failed (%s)", e)
+        return None
+
+    obj = _extract_first_json_object(raw)
+    if not obj or "confidence" not in obj:
+        return None
+    try:
+        return float(obj["confidence"])
+    except (TypeError, ValueError):
+        return None
+
+
+async def blended_confidence_for_stream(query: str, answer: str, chunks: list) -> dict:
+    """confidence + confidence_breakdown for the streaming path.
+
+    Makes the rate_gemma_confidence() follow-up call and blends it with the
+    retrieval signal exactly like the non-streaming path (_blend_confidence /
+    _blended_breakdown) when it succeeds; falls back to a retrieval-only
+    breakdown when Gemma is unreachable or the rating call fails/times out."""
+    ret_breakdown = retrieval_confidence_breakdown(chunks)
+    llm_conf = await rate_gemma_confidence(query, answer, chunks)
+    if llm_conf is None:
+        return {
+            "confidence": ret_breakdown["score"],
+            "confidence_breakdown": _retrieval_only_breakdown(ret_breakdown),
+        }
+    return {
+        "confidence": _blend_confidence(llm_conf, ret_breakdown["score"]),
+        "confidence_breakdown": _blended_breakdown(llm_conf, ret_breakdown),
+    }
+
+
+def _fallback(chunks: list, ret_breakdown: dict | None) -> dict:
     parts = []
     for i, chunk in enumerate(chunks[:5], 1):
         preview = chunk.text[:400].rstrip()
@@ -326,11 +492,14 @@ def _fallback(chunks: list, ret_conf: float = 0.0) -> dict:
         + "\n\n_Note: Gemma 4 synthesis is unavailable — showing direct retrieved content._"
     )
 
+    ret_breakdown = ret_breakdown or retrieval_confidence_breakdown(chunks)
+    ret_conf = ret_breakdown["score"]
     # Use retrieval confidence directly in fallback (no LLM to blend with)
     conf = round(min(max(ret_conf, 0.5), 1.0), 4) if ret_conf > 0 else 0.5
     return {
         "answer": answer,
         "confidence": conf,
+        "confidence_breakdown": _retrieval_only_breakdown(ret_breakdown, final=conf),
         "sources_used": list(range(1, len(parts) + 1)),
         "notes": "LLM synthesis unavailable. Displaying top retrieved chunks directly.",
     }
