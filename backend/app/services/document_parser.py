@@ -505,13 +505,19 @@ def _extract_tables(doc, page_offset: int = 0, table_index_start: int = 0) -> li
         except Exception:
             table_png = None
         has_span_info = span_info["has_merged_cells"] or span_info["header_row_count"] > 1 or span_info["cells"]
+        # Docling's TableItem has no `.caption` attribute — only a caption_text(doc)
+        # method that resolves the caption ref(s) against the parent document.
+        # getattr(table, "caption", None) silently returned None for every table
+        # (AttributeError swallowed by the default), even when Docling had
+        # correctly detected a caption.
+        caption_text = table.caption_text(doc) or None
         tables.append(ExtractedTable(
             # Contiguous index even when earlier tables were skipped.
             table_index=table_index_start + len(tables),
             page_number=_get_table_page(table) + page_offset,
             headers=headers,
             rows=rows,
-            caption=getattr(table, "caption", None),
+            caption=caption_text,
             bbox=_get_table_bbox(table),
             raw_text=_table_to_text(headers, rows),
             markdown_text=_table_to_markdown(headers, rows),

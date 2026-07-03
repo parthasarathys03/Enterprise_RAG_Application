@@ -246,8 +246,16 @@ def _store_tables(
 
         # ── Write-time lineage (migration 014, Slice 2a) — fail-open: a missing
         # table_index entry yields NULL source_image_id / 'pdf_grid' method / no
-        # confidence, never a crash. ─────────────────────────────────────────
-        source_image_id = table_source_image_ids.get(table.table_index)
+        # confidence, never a crash.
+        #
+        # _store_tables() never sets from_image_store (it stays at its column
+        # default, FALSE — that flag is reserved for rows written by the
+        # image-cross-store pathway in store_router.py). Keep source_image_id
+        # consistent with that: only a row whose content genuinely came from
+        # the image pipeline (from_image_store=TRUE) should carry a link back
+        # to it, so it is always NULL here regardless of whether a crop image
+        # exists for this table. ──────────────────────────────────────────────
+        source_image_id = None
         extraction_info = table_extraction.get(table.table_index) or {}
         extraction_method = extraction_info.get("method") or "pdf_grid"
         source_confidence = extraction_info.get("confidence")

@@ -12,11 +12,17 @@ from app.services.gemma_clause_extractor import (
     ExtractionMeta,
     MAX_RETRIES,
     MAX_SEGMENT_CHARS,
+    MIN_SEGMENT_COVERAGE,
     _GemmaClause,
     _build_segments,
     _dedup_pairs,
+    _extract_segment,
     _fingerprint,
+    _is_continuation,
     _parse_gemma_response,
+    _retry_low_coverage_segment,
+    _segment_coverage,
+    _stitch_continuations,
     _to_legal_clause,
     extract_clauses_gemma,
 )
@@ -278,7 +284,7 @@ class TestFingerprintAndDedup:
 class TestToLegalClause:
     def test_all_fields_mapped(self):
         gc = _make_gemma_clause()
-        clause = _to_legal_clause(0, gc, page=3)
+        clause = _to_legal_clause(0, gc, pages=[3])
         assert clause.clause_index == 0
         assert clause.clause_text == gc.clause_text
         assert clause.clause_number == "1.1"
@@ -297,13 +303,253 @@ class TestToLegalClause:
 
     def test_no_clause_number_gives_empty_section_path(self):
         gc = _make_gemma_clause(clause_number=None)
-        clause = _to_legal_clause(0, gc, page=1)
+        clause = _to_legal_clause(0, gc, pages=[1])
         assert clause.section_path == []
 
     def test_index_set_correctly(self):
         gc = _make_gemma_clause()
         for i in range(5):
-            assert _to_legal_clause(i, gc, page=1).clause_index == i
+            assert _to_legal_clause(i, gc, pages=[1]).clause_index == i
+
+    def test_multiple_pages_sorted_and_deduped(self):
+        gc = _make_gemma_clause()
+        clause = _to_legal_clause(0, gc, pages=[4, 3, 4])
+        assert clause.page_number == 4          # first page passed in, unsorted
+        assert clause.page_numbers == [3, 4]     # sorted + deduped for display
+
+
+# ── _segment_coverage / _retry_low_coverage_segment ─────────────────────────────
+
+class TestSegmentCoverage:
+    def test_full_coverage_when_clause_text_matches_segment(self):
+        text = "This is the entire segment content."
+        clause = _make_gemma_clause(clause_text=text)
+        assert _segment_coverage(text, [clause]) == 1.0
+
+    def test_empty_segment_is_full_coverage_trivially(self):
+        assert _segment_coverage("", []) == 1.0
+
+    def test_low_coverage_when_clauses_account_for_little_text(self):
+        """Reproduces the reported bug: a dense segment (Section A heading + 4
+        sibling policy statements) where only the LAST item survived extraction —
+        the returned clause accounts for a small fraction of the segment."""
+        segment = (
+            "Section A - Technology Policy Statements\n\n"
+            "Data Retention Policy\nNovaTech Solutions and its contracted clients "
+            "shall adhere to the following data retention framework...\n\n"
+            "AI Model Governance Policy\nAll AI and machine learning models deployed "
+            "by NovaTech within client environments shall be subject to...\n\n"
+            "Cloud Security Policy\nNovaTech's managed cloud environments are "
+            "operated in accordance with ISO/IEC 27001:2022...\n\n"
+            "Vendor Management Policy\nNovaTech maintains a tiered vendor "
+            "management programme governing all third-party technology suppliers."
+        )
+        only_last_item = _make_gemma_clause(
+            clause_number=None, clause_title="Vendor Management Policy",
+            clause_text="NovaTech maintains a tiered vendor management programme "
+                        "governing all third-party technology suppliers.",
+        )
+        coverage = _segment_coverage(segment, [only_last_item])
+        assert coverage < MIN_SEGMENT_COVERAGE
+
+    def test_capped_at_one_when_clause_text_exceeds_segment_length(self):
+        """A clause_text slightly reworded/longer than the raw segment (Gemma
+        lightly paraphrasing) must not produce a coverage ratio above 1.0."""
+        clause = _make_gemma_clause(clause_text="A" * 200)
+        assert _segment_coverage("A" * 100, [clause]) == 1.0
+
+
+class TestRetryLowCoverageSegment:
+    @patch("app.services.gemma_clause_extractor.httpx.Client")
+    def test_merges_first_and_second_pass(self, mock_cls):
+        first = [_make_gemma_clause(clause_number=None, clause_title="Vendor Management Policy")]
+        second_response = _gemma_response([
+            _clause_dict(clause_number=None, clause_title="Section A - Technology Policy Statements",
+                         clause_text="Section A intro text."),
+            _clause_dict(clause_number=None, clause_title="Data Retention Policy",
+                         clause_text="NovaTech shall retain financial records for seven years."),
+            _clause_dict(clause_number=None, clause_title="AI Model Governance Policy",
+                         clause_text="All AI models deployed by NovaTech require human review."),
+            _clause_dict(clause_number=None, clause_title="Cloud Security Policy",
+                         clause_text="NovaTech's cloud environments follow ISO/IEC 27001:2022."),
+        ])
+        mock_cls.return_value = _mock_client(second_response)
+        result = _retry_low_coverage_segment("segment text", start_page=12, first_pass=first)
+        assert result is not None
+        titles = {c.clause_title for c in result}
+        assert titles == {
+            "Vendor Management Policy", "Section A - Technology Policy Statements",
+            "Data Retention Policy", "AI Model Governance Policy", "Cloud Security Policy",
+        }
+
+    @patch("app.services.gemma_clause_extractor.httpx.Client")
+    def test_dedups_items_present_in_both_passes(self, mock_cls):
+        first = [_make_gemma_clause(clause_number="4", clause_title="IP Rights")]
+        second_response = _gemma_response([
+            _clause_dict(clause_number="4", clause_title="IP Rights"),
+            _clause_dict(clause_number=None, clause_title="Missed Heading"),
+        ])
+        mock_cls.return_value = _mock_client(second_response)
+        result = _retry_low_coverage_segment("segment text", start_page=1, first_pass=first)
+        assert len(result) == 2  # clause 4 not duplicated
+
+    @patch("app.services.gemma_clause_extractor.httpx.Client")
+    def test_returns_none_when_retry_also_finds_nothing(self, mock_cls):
+        mock_cls.return_value = _mock_client(_gemma_response([]))
+        first = [_make_gemma_clause()]
+        assert _retry_low_coverage_segment("segment text", start_page=1, first_pass=first) is None
+
+    @patch("app.services.gemma_clause_extractor.httpx.Client")
+    def test_returns_none_when_retry_call_raises(self, mock_cls):
+        mock_cls.side_effect = httpx.ConnectError("endpoint down")
+        first = [_make_gemma_clause()]
+        assert _retry_low_coverage_segment("segment text", start_page=1, first_pass=first) is None
+
+
+class TestExtractSegmentCoverageRetry:
+    @patch("app.services.gemma_clause_extractor.httpx.Client")
+    def test_low_coverage_triggers_retry_and_returns_merged_result(self, mock_cls):
+        segment = "X" * 2000  # long segment, first pass covers almost none of it
+        thin_first_pass = _gemma_response([_clause_dict(clause_text="short bit")])
+        fuller_second_pass = _gemma_response([
+            _clause_dict(clause_number=None, clause_title="Missed Heading 1", clause_text="Y" * 900),
+            _clause_dict(clause_number=None, clause_title="Missed Heading 2", clause_text="Z" * 900),
+        ])
+        client = MagicMock()
+        client.__enter__ = MagicMock(return_value=client)
+        client.__exit__ = MagicMock(return_value=False)
+        resp1, resp2 = MagicMock(), MagicMock()
+        resp1.json.return_value = thin_first_pass
+        resp1.raise_for_status = MagicMock()
+        resp2.json.return_value = fuller_second_pass
+        resp2.raise_for_status = MagicMock()
+        client.post.side_effect = [resp1, resp2]
+        mock_cls.return_value = client
+
+        result = _extract_segment(segment, start_page=12, seg_idx=0)
+        assert client.post.call_count == 2  # first pass + corrective retry
+        titles = {c.clause_title for c in result}
+        assert "Missed Heading 1" in titles and "Missed Heading 2" in titles
+
+    @patch("app.services.gemma_clause_extractor.httpx.Client")
+    def test_good_coverage_does_not_trigger_retry(self, mock_cls):
+        segment = "Short segment text."
+        mock_cls.return_value = _mock_client(
+            _gemma_response([_clause_dict(clause_text=segment)])
+        )
+        _extract_segment(segment, start_page=1, seg_idx=0)
+        assert mock_cls.return_value.post.call_count == 1  # no corrective retry
+
+
+# ── _is_continuation ───────────────────────────────────────────────────────────
+
+class TestIsContinuation:
+    @patch("app.services.gemma_clause_extractor.httpx.Client")
+    def test_true_when_gemma_says_continuation(self, mock_cls):
+        mock_cls.return_value = _mock_client(
+            {"choices": [{"message": {"content": '{"continuation": true}'}}]}
+        )
+        assert _is_continuation("...provided that NovaTech", "shall not incorporate...") is True
+
+    @patch("app.services.gemma_clause_extractor.httpx.Client")
+    def test_false_when_gemma_says_not_continuation(self, mock_cls):
+        mock_cls.return_value = _mock_client(
+            {"choices": [{"message": {"content": '{"continuation": false}'}}]}
+        )
+        assert _is_continuation("...end of clause 4.", "5. A brand new clause.") is False
+
+    @patch("app.services.gemma_clause_extractor.httpx.Client")
+    def test_fails_open_to_true_on_http_error(self, mock_cls):
+        mock_cls.side_effect = httpx.ConnectError("endpoint down")
+        assert _is_continuation("tail text", "fragment text") is True
+
+    @patch("app.services.gemma_clause_extractor.httpx.Client")
+    def test_fails_open_to_true_on_unparseable_response(self, mock_cls):
+        mock_cls.return_value = _mock_client(
+            {"choices": [{"message": {"content": "I'm not sure, maybe?"}}]}
+        )
+        assert _is_continuation("tail text", "fragment text") is True
+
+
+# ── _stitch_continuations ───────────────────────────────────────────────────────
+
+class TestStitchContinuations:
+    def test_empty_list_returns_empty(self):
+        assert _stitch_continuations([]) == []
+
+    def test_no_orphans_leaves_pairs_unchanged(self):
+        gc1 = _make_gemma_clause(clause_number="1", clause_title="A")
+        gc2 = _make_gemma_clause(clause_number="2", clause_title="B")
+        result = _stitch_continuations([(gc1, 1), (gc2, 2)])
+        assert result == [(gc1, [1]), (gc2, [2])]
+
+    @patch("app.services.gemma_clause_extractor._is_continuation", return_value=True)
+    def test_orphan_fragment_merged_into_preceding_clause(self, mock_check):
+        """Reproduces the reported bug: clause 4's tail lands in its own segment as
+        an unlabeled fragment (its heading separated by page-footer/header noise).
+        Confirmed a continuation -> merged back, not left as its own row."""
+        gc4 = _make_gemma_clause(
+            clause_number="4", clause_title="Intellectual Property Rights",
+            clause_text="All pre-existing intellectual property... provided that NovaTech",
+        )
+        orphan = _make_gemma_clause(
+            clause_number=None, clause_title=None,
+            clause_text="shall not incorporate any Confidential Information of Meridian "
+                        "into any generally available product or service without prior "
+                        "written consent.",
+        )
+        result = _stitch_continuations([(gc4, 3), (orphan, 4)])
+        assert len(result) == 1
+        merged_gc, pages = result[0]
+        assert merged_gc is gc4
+        assert pages == [3, 4]
+        assert merged_gc.clause_text == (
+            "All pre-existing intellectual property... provided that NovaTech "
+            "shall not incorporate any Confidential Information of Meridian into "
+            "any generally available product or service without prior written consent."
+        )
+        mock_check.assert_called_once()
+
+    @patch("app.services.gemma_clause_extractor._is_continuation", return_value=False)
+    def test_orphan_fragment_kept_separate_when_not_a_continuation(self, mock_check):
+        """A genuinely freestanding unlabeled clause (Gemma says no) must NOT be
+        merged into an unrelated preceding clause."""
+        gc1 = _make_gemma_clause(clause_number="1", clause_title="Definitions")
+        orphan = _make_gemma_clause(
+            clause_number=None, clause_title=None,
+            clause_text="This preamble text has no number or heading of its own.",
+        )
+        result = _stitch_continuations([(gc1, 1), (orphan, 2)])
+        assert len(result) == 2
+        assert result[1] == (orphan, [2])
+
+    def test_leading_orphan_with_no_preceding_clause_kept_as_is(self):
+        orphan = _make_gemma_clause(clause_number=None, clause_title=None)
+        result = _stitch_continuations([(orphan, 1)])
+        assert result == [(orphan, [1])]
+
+    @patch("app.services.gemma_clause_extractor._is_continuation", return_value=True)
+    def test_multiple_consecutive_orphans_all_merge_into_same_clause(self, mock_check):
+        """A clause split across 3+ segments (rare, but possible for very long
+        clauses) should still collapse into a single row."""
+        gc1 = _make_gemma_clause(clause_number="1", clause_title="A", clause_text="Start.")
+        frag_a = _make_gemma_clause(clause_number=None, clause_title=None, clause_text="middle part one.")
+        frag_b = _make_gemma_clause(clause_number=None, clause_title=None, clause_text="middle part two.")
+        result = _stitch_continuations([(gc1, 1), (frag_a, 2), (frag_b, 3)])
+        assert len(result) == 1
+        merged_gc, pages = result[0]
+        assert pages == [1, 2, 3]
+        assert merged_gc.clause_text == "Start. middle part one. middle part two."
+
+    @patch("app.services.gemma_clause_extractor._is_continuation")
+    def test_titled_orphan_never_triggers_continuation_check(self, mock_check):
+        """A clause WITH a number or title is never treated as an orphan fragment,
+        even if it happens to follow another clause — no Gemma call needed."""
+        gc1 = _make_gemma_clause(clause_number="1", clause_title="A")
+        gc2 = _make_gemma_clause(clause_number="2", clause_title="B")
+        result = _stitch_continuations([(gc1, 1), (gc2, 2)])
+        assert len(result) == 2
+        mock_check.assert_not_called()
 
 
 # ── extract_clauses_gemma (integration-level, mocked HTTP) ────────────────────

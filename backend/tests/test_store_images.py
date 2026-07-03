@@ -16,9 +16,14 @@ from app.services.storage_service import _image_rows
 
 
 def test_store_tables_writes_lineage_columns():
-    """Slice 2a: _store_tables writes source_image_id + extraction_method (+quality/
-    confidence/provenance) at insert time from the threaded dicts, and defaults to
-    'pdf_grid'/NULL when a table_index is absent from the dicts."""
+    """Slice 2a: _store_tables writes extraction_method (+quality/confidence/
+    provenance) at insert time from the threaded dicts, and defaults to 'pdf_grid'/
+    NULL when a table_index is absent from the dicts.
+
+    source_image_id is always NULL from this function: _store_tables() never sets
+    from_image_store (it stays at its column default, FALSE), and source_image_id
+    is only meaningful for rows where from_image_store=TRUE (written by the
+    image-cross-store pathway in store_router.py instead)."""
     import app.services.storage_service as svc
 
     captured = {}
@@ -62,7 +67,7 @@ def test_store_tables_writes_lineage_columns():
     # extraction_method(17), extraction_quality(18), source_confidence(19), provenance(20).
     # Slice 3's 6 enrichment columns append AFTER provenance (indices 21-26), so
     # these lineage indices are unaffected by that change.
-    assert r0[16] == "img-uuid-0" and r0[17] == "image_vlm"
+    assert r0[16] is None and r0[17] == "image_vlm"    # source_image_id always NULL here
     assert r0[18] == "high" and r0[19] == 0.9          # bucket(0.9) == high
     assert r1[16] is None and r1[17] == "pdf_grid"     # omitted table -> defaults
     assert r1[19] is None
