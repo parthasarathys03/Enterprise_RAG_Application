@@ -277,30 +277,48 @@ def chunk_embed_store_task(self, prev: dict, document_id: str, job_id: str) -> d
 
         # Import shared helpers (defined in orchestrator, no duplication)
         from app.services.ingestion_orchestrator import (
-            _build_image_records,
+            _build_image_records_parallel,
             _is_permanent_error,
             _get_current_stage,
         )
 
         # ── Stage 1b: IMAGES ──────────────────────────────────
+        # Mirrors the monolith's Stage 1b (ingestion_orchestrator.ingest_document):
+        # bounded-parallel VLM calls, each record appended to image_store the
+        # moment it finishes (no embedding here — image_store is a pure
+        # repository; the destination-store embedding happens later in
+        # store_image_derived_chunks).
         if parsed_doc.images:
             job_repo.update_job(job_id, "images", progress=0)
             t0 = time.monotonic()
             try:
-                from app.services.embedding_service import embed_passages as _embed
-                from app.services.storage_service import store_images
+                from app.services.storage_service import clear_document_images, append_images
 
                 bucket = settings.SUPABASE_STORAGE_BUCKET
-                records, embed_texts = _build_image_records(parsed_doc, document_id, bucket)
-                if records:
-                    img_embs = _embed(embed_texts)
-                    store_images(document_id, records, img_embs)
+                n_images = len(parsed_doc.images)
+                clear_document_images(document_id)   # once — appends below survive
+
+                _stored = {"n": 0}
+
+                def _on_record(_i, _res):
+                    append_images(document_id, [_res[0]])
+                    _stored["n"] += 1
+                    job_repo.update_job(
+                        job_id, "images", progress=round(_stored["n"] / n_images * 100),
+                    )
+
+                records, _embed_texts = _build_image_records_parallel(
+                    parsed_doc, document_id, bucket,
+                    on_record=_on_record,
+                    max_workers=settings.VLM_MAX_CONCURRENCY,
+                )
+                if _stored["n"]:
+                    logger.info("[%s] Stored %d/%d images (incremental)", document_id, _stored["n"], n_images)
                 else:
                     logger.warning(
                         "[%s] %d image(s) detected but 0 records built — all uploads/captions failed",
                         document_id, len(parsed_doc.images),
                     )
-                logger.info("[%s] Stored %d images", document_id, len(records))
             except Exception:
                 logger.error(
                     "[%s] Image stage failed (non-fatal):\n%s",
