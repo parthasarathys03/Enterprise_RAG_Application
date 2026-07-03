@@ -98,6 +98,12 @@ class ImageCtx:
         Router confidence in [0, 1].
     reason:
         Human-readable rationale for the store selection.
+    structured_content:
+        Raw image_store.structured_content string (the VLM's structured JSON
+        extraction, pre-parse). Used by prose-store handlers (clause/vector/
+        document) as the preferred fallback source ahead of ocr_text — the
+        VLM's own extraction is richer than blind Docling/Tesseract OCR of
+        the same image. May be None.
     """
 
     document_id: str
@@ -111,6 +117,7 @@ class ImageCtx:
     detected_store: str
     confidence: float = 0.0
     reason: str = ""
+    structured_content: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -596,7 +603,10 @@ class ClauseStoreHandler(StoreHandler):
                 "clause_title": data.get("clause_title") or None,
                 "clause_number": data.get("clause_number") or None,
                 "clause_subtype": data.get("clause_subtype") or None,
-                "clause_text": data.get("clause_text") or (ctx.ocr_text or ""),
+                # Prefer the raw structured_content over ocr_text when the VLM's
+                # JSON omitted clause_text — the VLM's own extraction is richer
+                # than blind OCR of the same image.
+                "clause_text": data.get("clause_text") or (structured_raw or ""),
                 "clause_type": data.get("clause_type") or "general",
                 "parties": data.get("parties") or [],
                 "obligor": data.get("obligor") or None,
@@ -626,8 +636,12 @@ class ClauseStoreHandler(StoreHandler):
         }
 
     def canonical_text(self, parsed: dict, ctx: ImageCtx) -> str:
-        """Canonical text = clause_text (the text that gets embedded and searched)."""
-        return parsed.get("clause_text") or ctx.ocr_text or ""
+        """Canonical text = clause_text (the text that gets embedded and searched).
+
+        Falls back to structured_content (the VLM's raw extraction) ahead of
+        ocr_text — see ImageCtx.structured_content.
+        """
+        return parsed.get("clause_text") or ctx.structured_content or ""
 
     def insert(self, conn, parsed: dict, embedding: list, ctx: ImageCtx) -> int:
         """INSERT a fully-populated clause_store row.
@@ -636,7 +650,7 @@ class ClauseStoreHandler(StoreHandler):
         clause_word_count, clause_type, risk_level, risk_rationale, obligor,
         obligee, parties_mentioned, key_dates, monetary_values, conditions,
         page_number, page_numbers, section_path, embedding, clause_metadata,
-        from_image_store.
+        from_image_store, source_image_id.
         """
         clause_text = parsed.get("clause_text") or ""
         clause_index = _IMAGE_CHUNK_INDEX_OFFSET + ctx.image_index
@@ -659,7 +673,8 @@ class ClauseStoreHandler(StoreHandler):
                  page_number, page_numbers, section_path,
                  embedding,
                  clause_metadata,
-                 from_image_store)
+                 from_image_store,
+                 source_image_id)
             VALUES (
                 %s, %s,
                 %s, %s, %s, %s,
@@ -670,7 +685,8 @@ class ClauseStoreHandler(StoreHandler):
                 %s, %s::int[], %s::text[],
                 %s::vector,
                 %s::jsonb,
-                TRUE
+                TRUE,
+                %s::uuid
             )
             """,
             (
@@ -695,6 +711,7 @@ class ClauseStoreHandler(StoreHandler):
                 [],  # section_path — no structural context for image-derived clauses
                 embedding,
                 json.dumps(metadata),
+                ctx.image_id,
             ),
         )
         return cur.rowcount
@@ -765,7 +782,10 @@ class VectorStoreHandler(StoreHandler):
         data = _try_json(structured_raw)
         if data is not None:
             return {
-                "chunk_text": data.get("text") or (ctx.ocr_text or ""),
+                # Prefer the raw structured_content over ocr_text when the
+                # VLM's JSON omitted "text" — the VLM's own extraction is
+                # richer than blind OCR of the same image.
+                "chunk_text": data.get("text") or (structured_raw or ""),
                 "section_title": data.get("section_title") or None,
                 "keywords": data.get("keywords") or [],
                 "semantic_type": data.get("semantic_type") or "image_text",
@@ -780,8 +800,12 @@ class VectorStoreHandler(StoreHandler):
         }
 
     def canonical_text(self, parsed: dict, ctx: ImageCtx) -> str:
-        """Canonical text = chunk_text."""
-        return parsed.get("chunk_text") or ctx.ocr_text or ""
+        """Canonical text = chunk_text.
+
+        Falls back to structured_content (the VLM's raw extraction) ahead of
+        ocr_text — see ImageCtx.structured_content.
+        """
+        return parsed.get("chunk_text") or ctx.structured_content or ""
 
     def insert(self, conn, parsed: dict, embedding: list, ctx: ImageCtx) -> int:
         """INSERT a fully-populated vector_store row.
@@ -789,7 +813,7 @@ class VectorStoreHandler(StoreHandler):
         Populates: document_id, chunk_index, chunk_text, chunk_word_count,
         chunk_char_count, page_number, page_numbers, bbox, section_title,
         section_level, semantic_type, keywords, embedding, chunk_metadata,
-        from_image_store.
+        from_image_store, source_image_id.
         """
         chunk_text = parsed.get("chunk_text") or ""
         chunk_index = _IMAGE_CHUNK_INDEX_OFFSET + ctx.image_index
@@ -807,7 +831,8 @@ class VectorStoreHandler(StoreHandler):
                  semantic_type, keywords,
                  embedding,
                  chunk_metadata,
-                 from_image_store)
+                 from_image_store,
+                 source_image_id)
             VALUES (
                 %s, %s,
                 %s, %s, %s,
@@ -816,7 +841,8 @@ class VectorStoreHandler(StoreHandler):
                 %s, %s::text[],
                 %s::vector,
                 %s::jsonb,
-                TRUE
+                TRUE,
+                %s::uuid
             )
             """,
             (
@@ -834,6 +860,7 @@ class VectorStoreHandler(StoreHandler):
                 keywords,
                 embedding,
                 json.dumps(metadata),
+                ctx.image_id,
             ),
         )
         return cur.rowcount
@@ -927,7 +954,10 @@ class DocumentStoreHandler(StoreHandler):
         if data is not None:
             citation = data.get("citation") or {}
             return {
-                "chunk_text": data.get("chunk_text") or (ctx.ocr_text or ""),
+                # Prefer the raw structured_content over ocr_text when the
+                # VLM's JSON omitted chunk_text — the VLM's own extraction is
+                # richer than blind OCR of the same image.
+                "chunk_text": data.get("chunk_text") or (structured_raw or ""),
                 "chunk_type": data.get("chunk_type") or "body",
                 "section_title": data.get("section_title") or None,
                 "citation_key": citation.get("key") or None,
@@ -964,8 +994,12 @@ class DocumentStoreHandler(StoreHandler):
         }
 
     def canonical_text(self, parsed: dict, ctx: ImageCtx) -> str:
-        """Canonical text = chunk_text."""
-        return parsed.get("chunk_text") or ctx.ocr_text or ""
+        """Canonical text = chunk_text.
+
+        Falls back to structured_content (the VLM's raw extraction) ahead of
+        ocr_text — see ImageCtx.structured_content.
+        """
+        return parsed.get("chunk_text") or ctx.structured_content or ""
 
     def insert(self, conn, parsed: dict, embedding: list, ctx: ImageCtx) -> int:
         """INSERT a fully-populated document_store row.
@@ -975,7 +1009,7 @@ class DocumentStoreHandler(StoreHandler):
         source_url, source_journal, source_confidence, page_number,
         section_title, section_type, contains_hypothesis, contains_finding,
         contains_method, entities_mentioned, embedding, chunk_metadata,
-        from_image_store.
+        from_image_store, source_image_id.
 
         Requires migration 007 (app/db/migrations/007_from_image_store.sql), which
         already adds this column to document_store and is applied to the live
@@ -1000,7 +1034,8 @@ class DocumentStoreHandler(StoreHandler):
                  entities_mentioned,
                  embedding,
                  chunk_metadata,
-                 from_image_store)
+                 from_image_store,
+                 source_image_id)
             VALUES (
                 %s, %s,
                 %s, %s,
@@ -1011,7 +1046,8 @@ class DocumentStoreHandler(StoreHandler):
                 %s::text[],
                 %s::vector,
                 %s::jsonb,
-                TRUE
+                TRUE,
+                %s::uuid
             )
             """,
             (
@@ -1036,6 +1072,7 @@ class DocumentStoreHandler(StoreHandler):
                 entities,
                 embedding,
                 json.dumps(metadata),
+                ctx.image_id,
             ),
         )
         return cur.rowcount

@@ -1,8 +1,25 @@
 """
 Query intent classifier — decides which stores likely hold the answer so
 retrieval can route to them (precision + speed) while staying recall-safe:
-ambiguous queries fall back to searching all stores. Gemma-4 with a
-keyword-based fallback when the endpoint is unavailable or errors.
+ambiguous queries fall back to searching all stores.
+
+classify_intent() escalates through three tiers, from cheapest to most
+expensive, and stops at the first one that produces a confident answer:
+
+  1. Rule-based keywords (_rule_based_intent) — instant, no model call. Wins
+     outright on an unambiguous single-category keyword hit.
+  2. Semantic router (semantic_router.classify) — cosine similarity against
+     per-store prototype embeddings, using the query embedding retrieve()
+     already computed. No extra model call or network round-trip; catches
+     paraphrases the keyword list misses. Gated by INTENT_USE_SEMANTIC_ROUTER
+     (default True) and only usable when the caller passes query_embedding.
+  3. Gemma-4 (gemma_client) — a full LLM round-trip. Gated by INTENT_USE_LLM
+     (default False) since it adds real latency to the query's critical path;
+     reserved for cases the first two tiers couldn't resolve confidently.
+
+Whichever tier wins, the result is only *trusted* by the caller
+(retriever_service._select_stores) above INTENT_CONFIDENCE_THRESHOLD — below
+that, the caller searches all stores regardless of what's returned here.
 """
 import json
 import logging
@@ -12,6 +29,11 @@ from app.config import settings
 from app.services import gemma_client
 
 logger = logging.getLogger(__name__)
+
+# A rule-based match at/above this confidence is an unambiguous single-category
+# keyword hit (see _rule_based_intent) — cheap and reliable enough to skip the
+# semantic/LLM tiers entirely.
+RULE_HIGH_CONFIDENCE = 0.8
 
 # image_store is NOT a searchable store (migration 008 — pure repository, no
 # embedding). Image-derived searchable content lives in the destination stores
@@ -117,15 +139,30 @@ def _parse_intent(raw: str) -> dict | None:
     }
 
 
-def classify_intent(query: str) -> dict:
+def classify_intent(query: str, query_embedding=None) -> dict:
     """Return {stores, doc_types, confidence, used_fallback}. Recall-safe.
 
-    Defaults to the instant rule-based classifier. The LLM path adds a full Gemma
-    round-trip on the query's critical path, so it's gated behind INTENT_USE_LLM —
-    only worth it when store-routing precision matters more than latency.
+    query_embedding (optional): the L2-normalized query vector retrieve()
+    already computed for the vector search itself. Passing it in lets tier 2
+    (semantic_router) classify for free — no extra embedding call. Omitting it
+    (e.g. from callers outside the retrieval path) just skips straight from
+    rules to the LLM tier, matching the pre-existing behavior.
     """
+    rule_intent = _rule_based_intent(query)
+    if rule_intent["confidence"] >= RULE_HIGH_CONFIDENCE:
+        return rule_intent
+
+    if settings.INTENT_USE_SEMANTIC_ROUTER and query_embedding is not None:
+        try:
+            from app.services import semantic_router
+            semantic_intent = semantic_router.classify(query_embedding)
+            if semantic_intent["confidence"] > rule_intent["confidence"]:
+                return semantic_intent
+        except Exception as exc:
+            logger.warning("Semantic router failed (%s) — continuing to next tier", exc)
+
     if not settings.INTENT_USE_LLM or not settings.GEMMA4_BASE_URL:
-        return _rule_based_intent(query)
+        return rule_intent
 
     try:
         content = gemma_client.chat(
@@ -143,4 +180,4 @@ def classify_intent(query: str) -> dict:
     except Exception as exc:
         logger.warning("Intent classification failed (%s) — using rule-based fallback", exc)
 
-    return _rule_based_intent(query)
+    return rule_intent
