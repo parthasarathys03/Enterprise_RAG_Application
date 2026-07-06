@@ -213,6 +213,33 @@ def _format_structured_fact(structured: dict) -> str:
     return f"Exact computed result (structured query): {summary}"
 
 
+_CONVERSATIONAL_PATTERNS = {
+    "hi", "hello", "hey", "hiya", "howdy",
+    "thanks", "thank you", "thank you!", "thanks!", "ty",
+    "ok", "okay", "ok!", "okay!", "cool", "got it", "alright",
+    "bye", "goodbye", "see you", "good morning", "good afternoon", "good evening",
+    "how are you", "how are you?", "what can you do", "what can you do?",
+    "who are you", "who are you?", "help", "help me",
+}
+
+
+def _is_conversational(query: str) -> bool:
+    """Return True if the query is a greeting, small talk, or otherwise unrelated
+    to document retrieval. Checked before any retrieval to avoid injecting document
+    context into conversational responses."""
+    q = query.strip().lower().rstrip("!?.,")
+    if q in _CONVERSATIONAL_PATTERNS:
+        return True
+    # Very short queries (<= 3 words) with no domain-specific words
+    words = q.split()
+    if len(words) <= 2 and not any(c.isdigit() for c in q):
+        # Allow through if it contains typical question starters that suggest doc intent
+        doc_starters = {"what", "which", "when", "where", "who", "how", "why", "list", "show", "find", "summarize", "explain"}
+        if not any(w in doc_starters for w in words):
+            return True
+    return False
+
+
 @router.post("/query", response_model=QueryResponse)
 async def query_documents(req: QueryRequest):
     """Async handler — blocking DB/rerank work runs in a thread pool so the
@@ -224,6 +251,18 @@ async def query_documents(req: QueryRequest):
     is replaced by agentic_pipeline.run() which runs RAVEN + bounded hybrid loop
     + SPYDER. The synthesis and response shape are unchanged."""
     start = time.time()
+
+    # Short-circuit: conversational / off-topic queries must not trigger retrieval.
+    if _is_conversational(req.query):
+        conv_answer = await synthesis_service.synthesize_conversational(req.query)
+        return QueryResponse(
+            answer=conv_answer,
+            confidence=1.0,
+            citations=[],
+            retrieval_stats={"total_retrieved": 0, "after_reranking": 0, "stores_searched": []},
+            query=req.query,
+            processing_time_seconds=round(time.time() - start, 3),
+        )
 
     if req.document_types:
         invalid = set(req.document_types) - _VALID_DOC_TYPES
@@ -481,6 +520,14 @@ async def query_documents_stream(req: QueryRequest):
     - The existing token/done contract is unchanged so old frontend keeps working.
     """
     start = time.time()
+
+    # Short-circuit: conversational / off-topic queries must not trigger retrieval.
+    if _is_conversational(req.query):
+        conv_answer = await synthesis_service.synthesize_conversational(req.query)
+        async def _conv_stream():
+            yield f"data: {_json.dumps({'type': 'token', 'token': conv_answer})}\n\n"
+            yield f"data: {_json.dumps({'type': 'done', 'answer': conv_answer, 'confidence': 1.0, 'citations': [], 'retrieval_stats': {'total_retrieved': 0, 'after_reranking': 0, 'stores_searched': []}, 'query': req.query, 'processing_time_seconds': round(time.time() - start, 3)})}\n\n"
+        return StreamingResponse(_conv_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
     if req.document_types:
         invalid = set(req.document_types) - _VALID_DOC_TYPES

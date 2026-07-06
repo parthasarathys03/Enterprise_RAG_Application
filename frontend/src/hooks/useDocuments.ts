@@ -84,13 +84,13 @@ export function useDocumentChunks(
   store: ChunkStore = "vector",
   enabled = true,
   refetchInterval: number | false = false,
+  page = 1,
+  limit = 50,
 ) {
   return useQuery({
-    queryKey: ["document-chunks", id, store],
-    queryFn: () => apiClient.getDocumentChunks(id!, store),
+    queryKey: ["document-chunks", id, store, page, limit],
+    queryFn: () => apiClient.getDocumentChunks(id!, store, page, limit),
     enabled: !!id && enabled,
-    // Poll while the doc is still processing so chunks/tables stream in as the
-    // worker stores them (the storing stage writes them near the very end).
     refetchInterval,
     refetchIntervalInBackground: true,
   });

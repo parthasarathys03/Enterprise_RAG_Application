@@ -5,6 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   ChevronDown,
   ChevronRight,
+  ChevronLeft,
   Loader2,
   Table2,
   Copy,
@@ -186,11 +187,13 @@ export function ChunkViewer({
   const [page, setPage] = useState(1);
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
 
+  const PAGE_SIZE = 50;
+
   const { data, isLoading } = useQuery({
     queryKey: ["chunks", documentId, activeTab, page],
     queryFn: () =>
       fetch(
-        `/api/v1/documents/${documentId}/chunks?store=${activeTab}&page=${page}&limit=20`
+        `/api/v1/documents/${documentId}/chunks?store=${activeTab}&page=${page}&limit=${PAGE_SIZE}`
       ).then((r) => r.json()),
     enabled: tabs.length > 0,
   });
@@ -279,6 +282,31 @@ export function ChunkViewer({
           />
         )}
       </div>
+
+      {/* Pagination */}
+      {!isLoading && (data?.total ?? 0) > PAGE_SIZE && (
+        <div className="flex items-center justify-between pt-2 border-t border-gray-100 dark:border-gray-800 text-xs text-gray-500 dark:text-gray-400">
+          <span>
+            {(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, data.total)} of {data.total}
+          </span>
+          <div className="flex gap-1">
+            <button
+              disabled={page === 1}
+              onClick={() => { setPage(page - 1); setExpanded(new Set()); }}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-gray-200 dark:border-gray-700 disabled:opacity-40 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" /> Prev
+            </button>
+            <button
+              disabled={page * PAGE_SIZE >= data.total}
+              onClick={() => { setPage(page + 1); setExpanded(new Set()); }}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-gray-200 dark:border-gray-700 disabled:opacity-40 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
+            >
+              Next <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
