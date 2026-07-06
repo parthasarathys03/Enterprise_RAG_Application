@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { FileText, Table2, Scale, FlaskConical, Loader2, ChevronDown } from "lucide-react";
+import { FileText, Table2, Scale, FlaskConical, Loader2, ChevronDown, ChevronLeft, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useDocumentChunks } from "@/hooks/useDocuments";
 import type { PipelineDocumentDetail, ChunkStore } from "@/lib/types";
@@ -414,6 +414,8 @@ export function ChunkingDetail({ doc }: Props) {
   const tabs = availableTabs.length > 0 ? availableTabs : [tabDefs[0]];
 
   const [activeStore, setActiveStore] = useState<ChunkStore>(tabs[0].store);
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 50;
 
   // Poll the active store while the doc is still processing so chunks/tables stream
   // in; the storing stage writes them right before completion.
@@ -423,8 +425,11 @@ export function ChunkingDetail({ doc }: Props) {
     activeStore,
     true,
     isProcessing ? 1500 : false,
+    page,
+    PAGE_SIZE,
   );
   const items = data?.items ?? [];
+  const total = data?.total ?? 0;
 
   // One final refetch when processing finishes — polling stops the instant the run
   // goes terminal, so the last-written chunks/tables would otherwise only appear
@@ -457,7 +462,7 @@ export function ChunkingDetail({ doc }: Props) {
             return (
               <button
                 key={store}
-                onClick={() => setActiveStore(store)}
+                onClick={() => { setActiveStore(store); setPage(1); }}
                 className={cn(
                   "flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors",
                   active
@@ -490,6 +495,31 @@ export function ChunkingDetail({ doc }: Props) {
             <ResearchList items={items} />
           )}
         </div>
+
+        {/* Pagination */}
+        {!isLoading && total > PAGE_SIZE && (
+          <div className="flex items-center justify-between pt-2 border-t border-gray-100 dark:border-gray-800 text-[10px] text-gray-500 dark:text-gray-400">
+            <span>
+              {(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, total)} of {total}
+            </span>
+            <div className="flex gap-1">
+              <button
+                disabled={page === 1}
+                onClick={() => setPage(page - 1)}
+                className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded border border-gray-200 dark:border-gray-700 disabled:opacity-40 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
+              >
+                <ChevronLeft size={10} /> Prev
+              </button>
+              <button
+                disabled={page * PAGE_SIZE >= total}
+                onClick={() => setPage(page + 1)}
+                className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded border border-gray-200 dark:border-gray-700 disabled:opacity-40 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
+              >
+                Next <ChevronRight size={10} />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

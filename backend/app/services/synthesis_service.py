@@ -13,6 +13,16 @@ _SYSTEM_PROMPT = (
     "Use markdown: **bold** key facts, - bullet points. Be concise."
 )
 
+_CONVERSATIONAL_SYSTEM_PROMPT = (
+    "You are a helpful assistant. "
+    "The user is making small talk or a general inquiry — NOT asking about any document. "
+    "Respond in one or two friendly sentences. "
+    "Do NOT mention, reference, summarize, or describe any documents, files, or data."
+)
+
+# Relevance score below this threshold → treat query as conversational/off-topic
+_MIN_RELEVANCE_THRESHOLD = 0.15
+
 _USER_TEMPLATE = """User Query: {query}
 
 Retrieved Context:
@@ -51,6 +61,18 @@ Return ONLY a JSON object (no markdown fences, no text before or after it):
 {{"confidence": <number 0.0-1.0>}}"""
 
 
+async def synthesize_conversational(query: str) -> str:
+    """Public entry-point for conversational queries (no document context).
+    Returns a plain answer string — callers build their own response envelope."""
+    if settings.GEMMA4_BASE_URL:
+        try:
+            result = await _call_gemma_conversational(query)
+            return result["answer"]
+        except Exception as e:
+            logger.warning("Gemma conversational call failed (%s)", e)
+    return "Hello! How can I help you with your documents?"
+
+
 async def synthesize(query: str, chunks: list) -> dict:
     """Generate synthesized answer with citations. Falls back if Gemma unavailable."""
     if not chunks:
@@ -63,6 +85,23 @@ async def synthesize(query: str, chunks: list) -> dict:
             "confidence_breakdown": _retrieval_only_breakdown(retrieval_confidence_breakdown([])),
             "sources_used": [],
             "notes": "No matching content found in the knowledge base.",
+        }
+
+    # If all retrieved chunks are irrelevant (low reranker scores), the query is
+    # conversational or off-topic — answer without injecting document context.
+    top_score = max((getattr(c, "relevance_score", 0.0) for c in chunks), default=0.0)
+    if top_score < _MIN_RELEVANCE_THRESHOLD:
+        if settings.GEMMA4_BASE_URL:
+            try:
+                return await _call_gemma_conversational(query)
+            except Exception as e:
+                logger.warning("Gemma conversational call failed (%s)", e)
+        return {
+            "answer": "Hello! How can I help you with your documents?",
+            "confidence": 1.0,
+            "confidence_breakdown": _retrieval_only_breakdown(retrieval_confidence_breakdown([])),
+            "sources_used": [],
+            "notes": None,
         }
 
     context_blocks = _build_context(chunks)
@@ -180,6 +219,30 @@ def _content_for_chunk(chunk) -> str:
             parts.append(f"Text in image: {chunk.ocr_text}")
         return ("\n".join(parts) or chunk.text or "(image)")[:1000]
     return (chunk.text or "")[:600]
+
+
+async def _call_gemma_conversational(query: str) -> dict:
+    """Call Gemma for greetings / off-topic queries without any document context."""
+    raw = await gemma_client.chat_async(
+        messages=[
+            {"role": "system", "content": _CONVERSATIONAL_SYSTEM_PROMPT},
+            {"role": "user", "content": query},
+        ],
+        max_tokens=256,
+        temperature=0.7,
+    )
+    answer = raw.strip() if isinstance(raw, str) else str(raw)
+    # Strip JSON if model still wraps response
+    obj = _extract_first_json_object(answer)
+    if obj and str(obj.get("answer", "")).strip():
+        answer = str(obj["answer"])
+    return {
+        "answer": answer,
+        "confidence": 1.0,
+        "confidence_breakdown": _retrieval_only_breakdown(retrieval_confidence_breakdown([])),
+        "sources_used": [],
+        "notes": None,
+    }
 
 
 async def _call_gemma(query: str, context_blocks: str, retrieval_breakdown: dict) -> dict:
