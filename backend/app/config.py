@@ -6,10 +6,10 @@ import json
 
 class Settings(BaseSettings):
     # ── Supabase ──────────────────────────────────────────────
-    SUPABASE_HOST: str = "aws-1-ap-south-1.pooler.supabase.com"
+    SUPABASE_HOST: str = ""
     SUPABASE_PORT: int = 6543
-    SUPABASE_DB: str = "postgres"
-    SUPABASE_USER: str = "postgres.uyukrupvxcrvihwntzjp"
+    SUPABASE_DB: str = ""
+    SUPABASE_USER: str = ""
     SUPABASE_PASSWORD: str = ""
     SUPABASE_SCHEMA: str = "manthan_rag_working"
     SUPABASE_URL: str = ""
@@ -68,10 +68,10 @@ class Settings(BaseSettings):
     # For Neo4j Aura: URI is neo4j+s://<id>.databases.neo4j.io,
     # NEO4J_USERNAME and NEO4J_DATABASE are both the instance ID.
     NEO4J_ENABLED: bool = False
-    NEO4J_URI: str = "bolt://localhost:7687"
-    NEO4J_USERNAME: str = "neo4j"
+    NEO4J_URI: str = ""
+    NEO4J_USERNAME: str = ""
     NEO4J_PASSWORD: str = ""
-    NEO4J_DATABASE: str = "neo4j"
+    NEO4J_DATABASE: str = ""
 
     # ── Multi-hop retrieval (entity-chained cross-document expansion) ─
     # Bounded hop count for retriever_service.graph_expanded_chunks(): each hop
