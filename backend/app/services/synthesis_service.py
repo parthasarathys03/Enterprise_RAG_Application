@@ -14,10 +14,12 @@ _SYSTEM_PROMPT = (
 )
 
 _CONVERSATIONAL_SYSTEM_PROMPT = (
-    "You are a helpful assistant. "
-    "The user is making small talk or a general inquiry — NOT asking about any document. "
-    "Respond in one or two friendly sentences. "
-    "Do NOT mention, reference, summarize, or describe any documents, files, or data."
+    "You are the assistant for a document Q&A tool. "
+    "The user just sent a greeting or general small talk — NOT a question about any specific "
+    "document. Respond warmly in one or two sentences, and naturally invite them to ask a "
+    "question about their uploaded documents. "
+    "Do NOT reference, summarize, or describe the CONTENTS of any specific document — you have "
+    "no document context for this message."
 )
 
 # Relevance score below this threshold → treat query as conversational/off-topic
