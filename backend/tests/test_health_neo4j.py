@@ -14,8 +14,9 @@ def test_neo4j_config_defaults_safe():
     # which is a legitimate per-environment override, not a code regression.
     default_field = Settings.model_fields["NEO4J_ENABLED"]
     assert default_field.default is False
-    assert settings.NEO4J_URI.startswith("bolt://")
-    assert settings.NEO4J_USER == "neo4j"
+    # NEO4J_USERNAME is the renamed field (was NEO4J_USER); accepts Aura-style neo4j+s:// too.
+    assert hasattr(settings, "NEO4J_USERNAME")
+    assert settings.NEO4J_USERNAME  # non-empty
 
 
 # ── health mapping ───────────────────────────────────────────────────

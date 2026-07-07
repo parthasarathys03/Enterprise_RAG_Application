@@ -13,9 +13,9 @@ echo   MANTHAN RAG - starting full stack
 echo ============================================
 echo.
 
-REM --- 1. Infra: Redis + Neo4j (Docker, detached) ---
-echo [1/4] Starting Redis + Neo4j (Docker)...
-docker compose up -d redis neo4j
+REM --- 1. Infra: Redis (Docker, detached) ---
+echo [1/4] Starting Redis (Docker)...
+docker compose up -d redis
 if errorlevel 1 (
   echo.
   echo ERROR: Docker failed. Is Docker Desktop running?
@@ -37,7 +37,6 @@ echo.
 echo ============================================
 echo   API       http://localhost:8000/docs
 echo   Frontend  http://localhost:3000
-echo   Neo4j     http://localhost:7474  (neo4j / manthan-graph)
 echo   Worker    loading BGE model (~60s before ready)
 echo ============================================
 echo.

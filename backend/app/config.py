@@ -65,9 +65,11 @@ class Settings(BaseSettings):
 
     # ── Neo4j (optional — disabled unless NEO4J_ENABLED=true) ─
     # Graph features no-op until opted in, so nothing breaks when Neo4j isn't running.
+    # For Neo4j Aura: URI is neo4j+s://<id>.databases.neo4j.io,
+    # NEO4J_USERNAME and NEO4J_DATABASE are both the instance ID.
     NEO4J_ENABLED: bool = False
-    NEO4J_URI: str = ""
-    NEO4J_USER: str = "neo4j"
+    NEO4J_URI: str = "bolt://localhost:7687"
+    NEO4J_USERNAME: str = "neo4j"
     NEO4J_PASSWORD: str = ""
     NEO4J_DATABASE: str = "neo4j"
 
@@ -272,8 +274,9 @@ class Settings(BaseSettings):
     GRAPHRAG_COMMUNITY_MIN_INTERVAL_SEC: int = 1800
     # Also rebuild if dirty doc count reaches this threshold before the interval.
     GRAPHRAG_COMMUNITY_DIRTY_DOCS: int = 5
-    # Hops to traverse in local neighborhood search (1 = entity + 1-hop neighbours).
-    GRAPHRAG_LOCAL_HOPS: int = 1
+    # Hops to traverse in local neighborhood search (2 = entity + up to 2-hop neighbours
+    # for true multi-hop cross-document reasoning).
+    GRAPHRAG_LOCAL_HOPS: int = 2
     # Max entities to extract from the query for local search.
     GRAPHRAG_LOCAL_TOP_ENTITIES: int = 10
     # Max communities to consider in global map-reduce search.
