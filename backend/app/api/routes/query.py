@@ -70,6 +70,8 @@ class QueryRequest(BaseModel):
     # agentic_pipeline.run() if/when the agentic path needs explicit table
     # filters too; not required for this slice (no LLM intent inference).
     table_filters: Optional[TableFilterRequest] = None
+    enable_hybrid: Optional[bool] = None
+    enable_graphrag: Optional[bool] = None
 
 
 class CitationItem(BaseModel):
@@ -282,6 +284,9 @@ async def query_documents(req: QueryRequest):
                 document_id=req.document_id,
                 top_k=req.top_k,
                 use_reranker=req.use_reranker,
+                table_filters=_to_table_filters(req.table_filters),
+                enable_hybrid=req.enable_hybrid,
+                enable_graphrag=req.enable_graphrag,
             )
             logger.info(
                 "STAGE agentic: %.2fs (loops=%d chunks=%d)",
@@ -556,6 +561,9 @@ async def query_documents_stream(req: QueryRequest):
                 top_k=req.top_k,
                 use_reranker=req.use_reranker,
                 on_stage=on_stage,
+                table_filters=_to_table_filters(req.table_filters),
+                enable_hybrid=req.enable_hybrid,
+                enable_graphrag=req.enable_graphrag,
             )
         except Exception as e:
             logger.exception("Agentic pipeline failed (stream)")
