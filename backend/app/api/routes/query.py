@@ -70,6 +70,8 @@ class QueryRequest(BaseModel):
     # agentic_pipeline.run() if/when the agentic path needs explicit table
     # filters too; not required for this slice (no LLM intent inference).
     table_filters: Optional[TableFilterRequest] = None
+    enable_hybrid: Optional[bool] = None
+    enable_graphrag: Optional[bool] = None
 
 
 class CitationItem(BaseModel):
@@ -282,6 +284,9 @@ async def query_documents(req: QueryRequest):
                 document_id=req.document_id,
                 top_k=req.top_k,
                 use_reranker=req.use_reranker,
+                table_filters=_to_table_filters(req.table_filters),
+                enable_hybrid=req.enable_hybrid,
+                enable_graphrag=req.enable_graphrag,
             )
             logger.info(
                 "STAGE agentic: %.2fs (loops=%d chunks=%d)",
@@ -525,7 +530,7 @@ async def query_documents_stream(req: QueryRequest):
     if _is_conversational(req.query):
         conv_answer = await synthesis_service.synthesize_conversational(req.query)
         async def _conv_stream():
-            yield f"data: {_json.dumps({'type': 'token', 'token': conv_answer})}\n\n"
+            yield f"data: {_json.dumps({'type': 'token', 'text': conv_answer})}\n\n"
             yield f"data: {_json.dumps({'type': 'done', 'answer': conv_answer, 'confidence': 1.0, 'citations': [], 'retrieval_stats': {'total_retrieved': 0, 'after_reranking': 0, 'stores_searched': []}, 'query': req.query, 'processing_time_seconds': round(time.time() - start, 3)})}\n\n"
         return StreamingResponse(_conv_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
@@ -556,6 +561,9 @@ async def query_documents_stream(req: QueryRequest):
                 top_k=req.top_k,
                 use_reranker=req.use_reranker,
                 on_stage=on_stage,
+                table_filters=_to_table_filters(req.table_filters),
+                enable_hybrid=req.enable_hybrid,
+                enable_graphrag=req.enable_graphrag,
             )
         except Exception as e:
             logger.exception("Agentic pipeline failed (stream)")

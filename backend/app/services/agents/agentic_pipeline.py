@@ -49,6 +49,9 @@ async def run(
     top_k: int = 5,
     use_reranker: bool = True,
     on_stage: Optional[Callable[[str, dict], Awaitable[None]]] = None,
+    table_filters=None,
+    enable_hybrid: Optional[bool] = None,
+    enable_graphrag: Optional[bool] = None,
 ) -> tuple:
     """Run the agentic retrieve → judge → refine loop.
 
@@ -61,6 +64,31 @@ async def run(
                 await on_stage(stage, detail or {})
             except Exception as exc:
                 logger.warning("on_stage callback error (%s): %s", stage, exc)
+
+    # ── Phase 0: GraphRAG Global Check ────────────────────────────────────────
+    use_graphrag = enable_graphrag if enable_graphrag is not None else settings.GRAPHRAG_ENABLED
+    graph_mode = "none"
+    
+    if use_graphrag and not document_id:
+        try:
+            from app.services import graph_service
+            if graph_service.is_available():
+                from app.services.graphrag_retriever import route_graphrag
+                graph_mode = await asyncio.to_thread(route_graphrag, query)
+                await _emit("graphrag_route", {"mode": graph_mode})
+                
+                if graph_mode == "global":
+                    from app.services.graphrag_retriever import global_search
+                    _t = asyncio.get_running_loop().time()
+                    global_answer = await global_search(query, max_communities=settings.GRAPHRAG_GLOBAL_MAX_COMMUNITIES)
+                    return [], {
+                        "loops": 0,
+                        "graph_mode": "global",
+                        "global_answer": global_answer
+                    }
+        except Exception as exc:
+            logger.warning("Agentic GraphRAG routing failed: %s", exc)
+            graph_mode = "none"
 
     # ── Phase 1: RAVEN reframing ──────────────────────────────────────────────
     await _emit("raven", {"query": query})
@@ -75,10 +103,12 @@ async def run(
         working_query[:80], len(sub_queries), raven_result.get("used_fallback"),
     )
 
+    use_hybrid = enable_hybrid if enable_hybrid is not None else settings.HYBRID_SEARCH_ENABLED
     agentic_stats = {
         "raven": raven_result,
         "loops": 0,
-        "hybrid": settings.HYBRID_SEARCH_ENABLED,
+        "hybrid": use_hybrid,
+        "graph_mode": graph_mode,
     }
 
     final_chunks: list = []
@@ -103,12 +133,21 @@ async def run(
             try:
                 chunks = await asyncio.to_thread(
                     hybrid_search_service.hybrid_retrieve,
-                    q,
-                    document_types,
-                    document_id,
-                    15,  # top_k_per_store
-                    store_hint,
+                    query=q,
+                    document_types=document_types,
+                    document_id=document_id,
+                    top_k_per_store=15,
+                    intent=store_hint,
+                    table_filters=table_filters,
                 )
+                if not use_hybrid:
+                    # If hybrid is disabled per request, we can just call semantic retrieve.
+                    # Actually, hybrid_retrieve internally respects settings.HYBRID_SEARCH_ENABLED,
+                    # but we also need to respect the request-level override here.
+                    from app.services.retriever_service import retrieve
+                    chunks = await asyncio.to_thread(
+                        retrieve, q, document_types, document_id, 15, True, store_hint, table_filters
+                    )
                 for c in chunks:
                     if c.chunk_id not in seen_ids:
                         seen_ids.add(c.chunk_id)
@@ -118,6 +157,19 @@ async def run(
 
         # Graph expansion (best-effort)
         if merged and not document_id:
+            if graph_mode == "local":
+                try:
+                    local_chunks = await asyncio.to_thread(
+                        retriever_service.graphrag_local_chunks,
+                        working_query, document_types,
+                    )
+                    for c in local_chunks:
+                        if c.chunk_id not in seen_ids:
+                            seen_ids.add(c.chunk_id)
+                            merged.append(c)
+                except Exception as exc:
+                    logger.warning("Agentic GraphRAG local expansion failed: %s", exc)
+
             try:
                 extra = await asyncio.to_thread(
                     retriever_service.graph_expanded_chunks,
