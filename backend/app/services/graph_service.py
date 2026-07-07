@@ -1,27 +1,50 @@
 """
-Neo4j multi-PDF graph (Phase 4 + Feature 1.3 GraphRAG).
+Neo4j knowledge graph — entity/relationship model (no Chunk nodes).
 
-Graph model (legacy):
-    ``(:Document {id, filename, doc_type})-[:MENTIONS {count}]->(:Entity {key, name, type})``
+The graph stores KNOWLEDGE extracted from chunks, not the chunks themselves.
+Chunk text + embeddings live only in Postgres (vector_store/clause_store/
+document_store/table_store); Neo4j holds entities, their typed relationships,
+and lightweight metadata that traces each entity/relationship back to the
+originating document + chunk (pg_id) for retrieval hydration.
 
-Feature 1.3 additions:
-    ``(:Chunk {id, pg_id, document_id, store, chunk_index, page_number,
-               section_title, text_preview})``
-    ``(:Document)-[:HAS_CHUNK]->(:Chunk)``
-    ``(:Chunk)-[:MENTIONS {count}]->(:Entity)``
-    ``(:Entity)-[:RELATES_TO {type, weight, description, doc_ids[]}]->(:Entity)``
+Graph model:
+    ``(:Document {id, filename, doc_type})``
+    ``(:Entity {key, name, type, description, doc_ids[], source_documents[]})``
+    ``(:Entity)-[:MENTIONED_IN {chunk_ids[], stores[], page_numbers[], confidence}]->(:Document)``
+        chunk_ids[] are Postgres pg_ids; stores[] the owning table; parallel arrays
+        aligned by index. This is the traceability link — NOT a Chunk node.
+    ``(:Entity)-[:<DYNAMIC_TYPE> {rel_type, description, weight, doc_ids[],
+        chunk_ids[], page_numbers[], source_documents[], confidence}]->(:Entity)``
+        DYNAMIC_TYPE is the extracted verb phrase (CONTAINS, MAY_CAUSE, REGULATES…).
     ``(:Community {id, level, title, summary, summary_embedding, version})``
     ``(:Entity)-[:IN_COMMUNITY]->(:Community)``
 
+Entity dedup / cross-document connection: every Entity is MERGEd by canonical
+`key`, so the same entity mentioned in different documents resolves to ONE node —
+shared entities automatically bridge documents (multi-hop across docs).
+
 **Degradation is mandatory.** Neo4j is not always running here, so every public
 call is wrapped: a disabled (``NEO4J_ENABLED=false``) or unreachable Neo4j makes
-writes no-op and reads return ``[]`` — never an exception. Ingestion and query
-then behave exactly as Phase 3.
+writes no-op and reads return ``[]`` — never an exception.
 """
 import logging
+import re
 
 from app.config import settings
 from app.services.entity_service import canonicalize
+
+# Sanitize an extracted relationship label into a safe Neo4j relationship type
+# token. Whitelists [A-Z0-9_] and requires a leading letter/underscore so the
+# value can be backtick-interpolated into Cypher without injection risk. Anything
+# unusable falls back to RELATES_TO.
+_REL_TYPE_RE = re.compile(r"[^A-Z0-9_]")
+
+
+def _safe_rel_type(raw: str) -> str:
+    t = _REL_TYPE_RE.sub("", (raw or "").strip().upper().replace(" ", "_"))
+    if not t or not re.match(r"^[A-Z_]", t):
+        return "RELATES_TO"
+    return t[:64]
 
 logger = logging.getLogger(__name__)
 
@@ -89,9 +112,13 @@ def upsert_document(doc_id: str, filename: str, doc_type: str) -> None:
         logger.warning("[%s] graph upsert_document failed (non-fatal): %s", doc_id, exc)
 
 
-def upsert_entities(doc_id: str, entities: list[dict]) -> None:
-    """MERGE Entity nodes (canonical key) and Document->MENTIONS->Entity edges.
-    No-op when graph is down or there are no entities."""
+def upsert_entities(doc_id: str, entities: list[dict], filename: str = "") -> None:
+    """MERGE Entity nodes (canonical key) + (Entity)-[:MENTIONED_IN]->(Document)
+    edges at document granularity (no chunk metadata).
+
+    Used by the lightweight legacy path (GRAPHRAG_ENABLED=False) so entities and
+    cross-document connectivity still exist without per-chunk relationship
+    extraction. No Chunk nodes. No-op when graph is down or no entities."""
     drv = _get_driver()
     if drv is None or not doc_id or not entities:
         return
@@ -109,14 +136,21 @@ def upsert_entities(doc_id: str, entities: list[dict]) -> None:
             session.run(
                 """
                 MERGE (d:Document {id: $doc_id})
+                  ON CREATE SET d.filename = $filename
                 WITH d
                 UNWIND $rows AS row
                 MERGE (e:Entity {key: row.key})
-                  ON CREATE SET e.name = row.name, e.type = row.type
-                MERGE (d)-[m:MENTIONS]->(e)
-                SET m.count = coalesce(m.count, 0) + 1
+                  ON CREATE SET e.name = row.name, e.type = row.type,
+                                e.doc_ids = [$doc_id], e.source_documents = [$filename]
+                  ON MATCH SET e.doc_ids = CASE WHEN $doc_id IN coalesce(e.doc_ids, [])
+                                 THEN e.doc_ids ELSE coalesce(e.doc_ids, []) + $doc_id END,
+                               e.source_documents = CASE WHEN $filename IN coalesce(e.source_documents, [])
+                                 THEN e.source_documents ELSE coalesce(e.source_documents, []) + $filename END
+                MERGE (e)-[m:MENTIONED_IN]->(d)
+                  ON CREATE SET m.count = 1
+                  ON MATCH  SET m.count = coalesce(m.count, 0) + 1
                 """,
-                doc_id=doc_id, rows=rows,
+                doc_id=doc_id, rows=rows, filename=filename or "",
             )
     except Exception as exc:
         logger.warning("[%s] graph upsert_entities failed (non-fatal): %s", doc_id, exc)
@@ -140,9 +174,9 @@ def related_documents(entity_names: list[str], exclude_doc_id: str | None = None
         with _session(drv) as session:
             result = session.run(
                 """
-                MATCH (e:Entity)<-[m:MENTIONS]-(d:Document)
+                MATCH (e:Entity)-[:MENTIONED_IN]->(d:Document)
                 WHERE e.key IN $keys AND ($exclude IS NULL OR d.id <> $exclude)
-                WITH d, sum(m.count) AS score
+                WITH d, count(DISTINCT e) AS score
                 RETURN d.id AS id
                 ORDER BY score DESC
                 LIMIT $limit
@@ -179,20 +213,16 @@ def ensure_schema() -> None:
         return
     try:
         with _session(drv) as session:
-            # Entity uniqueness (already used by legacy upsert_entities)
+            # Entity uniqueness — the dedup/MERGE key that fuses the same entity
+            # across documents into one node.
             session.run(
                 "CREATE CONSTRAINT entity_key_unique IF NOT EXISTS "
                 "FOR (e:Entity) REQUIRE e.key IS UNIQUE"
             )
-            # Document uniqueness (already used by legacy upsert_document)
+            # Document uniqueness (traceability anchor for MENTIONED_IN).
             session.run(
                 "CREATE CONSTRAINT document_id_unique IF NOT EXISTS "
                 "FOR (d:Document) REQUIRE d.id IS UNIQUE"
-            )
-            # Chunk uniqueness
-            session.run(
-                "CREATE CONSTRAINT chunk_id_unique IF NOT EXISTS "
-                "FOR (c:Chunk) REQUIRE c.id IS UNIQUE"
             )
             # Community uniqueness
             session.run(
@@ -210,73 +240,70 @@ def ensure_schema() -> None:
         logger.warning("ensure_schema failed (non-fatal): %s", exc)
 
 
-def upsert_chunk_graph(
+def upsert_entity_graph(
     document_id: str,
-    store: str,
-    chunk_index: int,
-    pg_id: str,
-    page_number,
-    section_title,
-    text_preview: str,
+    filename: str,
+    doc_type: str,
+    chunk_meta: dict,
     entities: list[dict],
     relationships: list[dict],
-) -> None:
-    """Single transaction: upsert a Chunk node + entity/relationship edges.
+) -> bool:
+    """Upsert the entities + relationships extracted from ONE chunk into the
+    knowledge graph. Creates NO Chunk node — the chunk's identity survives only
+    as traceability metadata (pg_id/store/page) on the MENTIONED_IN edge and on
+    each entity-entity relationship.
 
-    entities: [{"name", "key", "type", "description"}, ...]
-    relationships: [{"source_key", "target_key", "type", "description"}, ...]
+    chunk_meta: {"pg_id", "store", "chunk_index", "page_number"} — where this
+        chunk lives in Postgres, so retrieval can hydrate the real text later.
+    entities: [{"name", "key", "type", "description", "confidence"?}, ...]
+    relationships: [{"source_key", "target_key", "type", "description", "confidence"?}, ...]
 
-    Also updates doc-level (Document)-[:MENTIONS]->(Entity) so the legacy
-    graph_expanded_chunks still works. No-op on failure.
+    Entities are MERGEd by canonical key (dedup / cross-document fusion).
+    Relationship types are the extracted verb phrases, sanitized into real Neo4j
+    relationship types (CONTAINS, MAY_CAUSE, …).
+
+    Returns True on a confirmed write, False on any failure (driver down, or the
+    write itself errored — e.g. a dropped connection mid-ingestion). Callers
+    MUST check this return value rather than assume success: silently trusting
+    "no exception propagated" here previously let an entire document's graph
+    write fail with zero visible signal (build_document_graph's chunk/entity
+    counters came from EXTRACTION results, not confirmed persistence, and this
+    function used to return None unconditionally).
     """
     drv = _get_driver()
     if drv is None or not document_id:
-        return
+        return False
 
-    chunk_node_id = f"{document_id}:{store}:{chunk_index}"
+    pg_id = str(chunk_meta.get("pg_id") or "")
+    store = str(chunk_meta.get("store") or "vector_store")
+    page_number = chunk_meta.get("page_number")
+    # Neo4j lists cannot hold null — coerce a missing page to a -1 sentinel so it
+    # stays index-aligned with chunk_ids/stores on the MENTIONED_IN edge.
+    page_number = int(page_number) if page_number is not None else -1
+    fname = filename or ""
 
     try:
         with _session(drv) as session:
-            # 1. MERGE Chunk node + link Document → Chunk
+            # 1. Document anchor (traceability only — not a chunk).
             session.run(
                 """
                 MERGE (d:Document {id: $doc_id})
-                MERGE (c:Chunk {id: $chunk_id})
-                  ON CREATE SET
-                    c.pg_id = $pg_id,
-                    c.document_id = $doc_id,
-                    c.store = $store,
-                    c.chunk_index = $chunk_index,
-                    c.page_number = $page_number,
-                    c.section_title = $section_title,
-                    c.text_preview = $text_preview
-                  ON MATCH SET
-                    c.pg_id = $pg_id,
-                    c.page_number = $page_number,
-                    c.section_title = $section_title,
-                    c.text_preview = $text_preview
-                MERGE (d)-[:HAS_CHUNK]->(c)
+                  ON CREATE SET d.filename = $filename, d.doc_type = $doc_type
+                  ON MATCH  SET d.filename = coalesce(d.filename, $filename),
+                                d.doc_type = coalesce(d.doc_type, $doc_type)
                 """,
-                doc_id=document_id,
-                chunk_id=chunk_node_id,
-                pg_id=pg_id or "",
-                store=store or "",
-                chunk_index=chunk_index,
-                page_number=page_number,
-                section_title=section_title or "",
-                text_preview=(text_preview or "")[:200],
+                doc_id=document_id, filename=fname, doc_type=doc_type or "",
             )
 
-            if not entities:
-                return
-
-            # 2. MERGE Entity nodes + Chunk -[MENTIONS]-> Entity + Doc -[MENTIONS]-> Entity
+            # 2. Entities → MERGE by key (dedup) + (Entity)-[:MENTIONED_IN]->(Document)
+            #    carrying per-chunk pg_id/store/page as index-aligned arrays.
             entity_rows = [
                 {
                     "key": e["key"],
-                    "name": e["name"],
-                    "type": e.get("type", "misc"),
-                    "description": e.get("description", ""),
+                    "name": e.get("name") or e["key"],
+                    "type": e.get("type", "misc") or "misc",
+                    "description": e.get("description", "") or "",
+                    "confidence": e.get("confidence"),
                 }
                 for e in entities if e.get("key")
             ]
@@ -284,63 +311,108 @@ def upsert_chunk_graph(
                 session.run(
                     """
                     MATCH (d:Document {id: $doc_id})
-                    MATCH (c:Chunk {id: $chunk_id})
                     UNWIND $rows AS row
                     MERGE (e:Entity {key: row.key})
-                      ON CREATE SET
-                        e.name = row.name,
-                        e.type = row.type,
-                        e.description = row.description
-                    MERGE (c)-[cm:MENTIONS]->(e)
-                      ON CREATE SET cm.count = 1
-                      ON MATCH  SET cm.count = cm.count + 1
-                    MERGE (d)-[dm:MENTIONS]->(e)
-                      ON CREATE SET dm.count = 1
-                      ON MATCH  SET dm.count = dm.count + 1
+                      ON CREATE SET e.name = row.name, e.type = row.type,
+                                    e.description = row.description,
+                                    e.doc_ids = [$doc_id], e.source_documents = [$filename]
+                      ON MATCH SET e.description = CASE
+                                     WHEN (e.description IS NULL OR e.description = '')
+                                     THEN row.description ELSE e.description END,
+                                   e.doc_ids = CASE WHEN $doc_id IN coalesce(e.doc_ids, [])
+                                     THEN e.doc_ids ELSE coalesce(e.doc_ids, []) + $doc_id END,
+                                   e.source_documents = CASE WHEN $filename IN coalesce(e.source_documents, [])
+                                     THEN e.source_documents ELSE coalesce(e.source_documents, []) + $filename END
+                    MERGE (e)-[m:MENTIONED_IN]->(d)
+                    WITH m, row, ($pg_id <> '' AND $pg_id IN coalesce(m.chunk_ids, [])) AS already
+                    SET m.chunk_ids = CASE WHEN already OR $pg_id = '' THEN coalesce(m.chunk_ids, [])
+                                        ELSE coalesce(m.chunk_ids, []) + $pg_id END,
+                        m.stores = CASE WHEN already OR $pg_id = '' THEN coalesce(m.stores, [])
+                                     ELSE coalesce(m.stores, []) + $store END,
+                        m.page_numbers = CASE WHEN already OR $pg_id = '' THEN coalesce(m.page_numbers, [])
+                                          ELSE coalesce(m.page_numbers, []) + $page_number END,
+                        m.confidence = coalesce(m.confidence, row.confidence)
                     """,
-                    doc_id=document_id,
-                    chunk_id=chunk_node_id,
-                    rows=entity_rows,
+                    doc_id=document_id, rows=entity_rows, filename=fname,
+                    pg_id=pg_id, store=store, page_number=page_number,
                 )
 
-            # 3. MERGE RELATES_TO edges between entity pairs
-            if relationships:
-                rel_rows = [
-                    {
-                        "src": r["source_key"],
-                        "tgt": r["target_key"],
-                        "type": r.get("type", "RELATES_TO"),
-                        "description": r.get("description", ""),
-                        "doc_id": document_id,
-                    }
-                    for r in relationships
-                    if r.get("source_key") and r.get("target_key")
-                ]
-                if rel_rows:
-                    session.run(
-                        """
-                        UNWIND $rows AS row
-                        MATCH (src:Entity {key: row.src})
-                        MATCH (tgt:Entity {key: row.tgt})
-                        MERGE (src)-[r:RELATES_TO {type: row.type}]->(tgt)
-                          ON CREATE SET
-                            r.weight = 1,
-                            r.description = row.description,
-                            r.doc_ids = [row.doc_id]
-                          ON MATCH SET
-                            r.weight = r.weight + 1,
-                            r.doc_ids = CASE
-                              WHEN row.doc_id IN r.doc_ids THEN r.doc_ids
-                              ELSE r.doc_ids + [row.doc_id]
-                            END
-                        """,
-                        rows=rel_rows,
-                    )
+            # 3. Entity→Entity relationships as REAL typed edges (dynamic type).
+            #    One statement per sanitized type; type is backtick-quoted after
+            #    whitelisting so interpolation is injection-safe.
+            for r in relationships:
+                src = r.get("source_key")
+                tgt = r.get("target_key")
+                if not src or not tgt or src == tgt:
+                    continue
+                rel_type = _safe_rel_type(r.get("type", "RELATES_TO"))
+                session.run(
+                    f"""
+                    MERGE (src:Entity {{key: $src}})
+                      ON CREATE SET src.name = $src, src.type = 'misc',
+                                    src.doc_ids = [$doc_id], src.source_documents = [$filename]
+                    MERGE (tgt:Entity {{key: $tgt}})
+                      ON CREATE SET tgt.name = $tgt, tgt.type = 'misc',
+                                    tgt.doc_ids = [$doc_id], tgt.source_documents = [$filename]
+                    MERGE (src)-[r:`{rel_type}`]->(tgt)
+                    WITH r, ($doc_id IN coalesce(r.doc_ids, [])) AS had_doc,
+                            ($pg_id <> '' AND $pg_id IN coalesce(r.chunk_ids, [])) AS had_chunk
+                    SET r.rel_type = $rel_type,
+                        r.weight = coalesce(r.weight, 0) + 1,
+                        r.description = CASE WHEN (r.description IS NULL OR r.description = '')
+                                          THEN $description ELSE r.description END,
+                        r.doc_ids = CASE WHEN had_doc THEN r.doc_ids
+                                      ELSE coalesce(r.doc_ids, []) + $doc_id END,
+                        r.source_documents = CASE WHEN $filename IN coalesce(r.source_documents, [])
+                                      THEN r.source_documents ELSE coalesce(r.source_documents, []) + $filename END,
+                        r.chunk_ids = CASE WHEN had_chunk OR $pg_id = '' THEN coalesce(r.chunk_ids, [])
+                                        ELSE coalesce(r.chunk_ids, []) + $pg_id END,
+                        r.page_numbers = CASE WHEN had_chunk OR $pg_id = '' THEN coalesce(r.page_numbers, [])
+                                           ELSE coalesce(r.page_numbers, []) + $page_number END,
+                        r.confidence = coalesce(r.confidence, $confidence)
+                    """,
+                    src=src, tgt=tgt, doc_id=document_id, filename=fname,
+                    pg_id=pg_id, page_number=page_number, rel_type=rel_type,
+                    description=r.get("description", "") or "",
+                    confidence=r.get("confidence"),
+                )
+        return True
 
     except Exception as exc:
-        logger.warning(
-            "[%s] upsert_chunk_graph failed (non-fatal): %s", document_id, exc
+        # ERROR (not warning) — a silently-dropped graph write is exactly the
+        # failure mode that let an entire document's entities go missing while
+        # the ingestion log reported "success". Also drop the cached driver on
+        # anything that looks like a dead/broken connection so the NEXT chunk
+        # in this same document gets a fresh connection instead of repeating
+        # the same failure for the rest of the run.
+        logger.error(
+            "[%s] upsert_entity_graph FAILED — chunk pg_id=%s NOT written to Neo4j: %s",
+            document_id, pg_id, exc,
         )
+        _mark_driver_dead_if_connection_error(exc)
+        return False
+
+
+_CONNECTION_ERROR_MARKERS = (
+    "serviceunavailable", "sessionexpired", "connectionreset", "brokenpipe",
+    "defunct", "closed connection", "connection error", "routing table",
+)
+
+
+def _mark_driver_dead_if_connection_error(exc: Exception) -> None:
+    """Reset the cached driver singleton if `exc` looks like a dead/broken
+    connection, so the next call builds a fresh one instead of every subsequent
+    write in the same ingestion run failing against the same dead socket."""
+    global _driver
+    text = f"{type(exc).__name__} {exc}".lower()
+    if any(marker in text for marker in _CONNECTION_ERROR_MARKERS):
+        logger.warning("Resetting Neo4j driver after connection-class error: %s", exc)
+        try:
+            if _driver is not None:
+                _driver.close()
+        except Exception:
+            pass
+        _driver = None
 
 
 def fetch_entity_graph() -> tuple[list, list]:
@@ -366,11 +438,13 @@ def fetch_entity_graph() -> tuple[list, list]:
                 if key:
                     nodes.append(key)
 
-            # All RELATES_TO edges with weight
+            # All entity→entity knowledge edges (dynamic types) with weight.
+            # Both endpoints are :Entity, so MENTIONED_IN (→Document) and
+            # IN_COMMUNITY (→Community) are excluded automatically.
             result = session.run(
                 """
-                MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity)
-                RETURN a.key AS src, b.key AS tgt, r.weight AS weight
+                MATCH (a:Entity)-[r]->(b:Entity)
+                RETURN a.key AS src, b.key AS tgt, coalesce(r.weight, 1) AS weight
                 """
             )
             for record in result:
@@ -477,11 +551,17 @@ def local_neighborhood(
     hops: int = 2,
     limit: int = 40,
 ) -> list[dict]:
-    """Return chunks that MENTION seed entities + N-hop RELATES_TO neighbours.
+    """Return the Postgres chunks (pg_ids) that mention the seed entities, plus
+    those mentioning entities reachable within N relationship hops.
+
+    Multi-hop is real relationship traversal over entity→entity knowledge edges
+    (dynamic types), NOT co-mention: e.g. seed "Drug X" →CONTAINS→ "Penicillin"
+    →MAY_CAUSE→ "Allergic Reaction", crossing document boundaries wherever those
+    entities are shared. pg_ids come from the MENTIONED_IN edge's index-aligned
+    chunk_ids/stores arrays (no Chunk nodes).
 
     Supports up to 3 hops. Returns list of {pg_id, document_id, store, score,
-    hop_distance} where score = 1/(1+hop_distance) — closer chunks score higher.
-    Returns [] on failure.
+    hop_distance} where score = 1/(1+hop_distance). Returns [] on failure.
     """
     drv = _get_driver()
     if drv is None or not entity_keys:
@@ -490,20 +570,8 @@ def local_neighborhood(
         results: list[dict] = []
         seen_pg_ids: set[str] = set()
 
-        with _session(drv) as session:
-            # Hop 0: seed entity chunks
-            result = session.run(
-                """
-                MATCH (e:Entity)<-[:MENTIONS]-(c:Chunk)
-                WHERE e.key IN $keys
-                RETURN c.pg_id AS pg_id, c.document_id AS document_id,
-                       c.store AS store, 0 AS hop_distance
-                LIMIT $limit
-                """,
-                keys=entity_keys,
-                limit=limit,
-            )
-            for record in result:
+        def _collect(records, hop_distance: int, score: float):
+            for record in records:
                 pg_id = record["pg_id"]
                 if not pg_id or pg_id in seen_pg_ids:
                     continue
@@ -511,35 +579,45 @@ def local_neighborhood(
                 results.append({
                     "pg_id": pg_id,
                     "document_id": record["document_id"],
-                    "store": record["store"],
-                    "score": 1.0,
-                    "hop_distance": 0,
+                    "store": record["store"] or "vector_store",
+                    "score": score,
+                    "hop_distance": hop_distance,
                 })
 
-            # Hops 1..N: traverse RELATES_TO edges to neighbour entities
+        with _session(drv) as session:
+            # Hop 0: chunks that directly mention the seed entities. UNWIND the
+            # index-aligned arrays so each (pg_id, store) pair becomes a row.
+            result = session.run(
+                """
+                MATCH (e:Entity)-[m:MENTIONED_IN]->(d:Document)
+                WHERE e.key IN $keys AND m.chunk_ids IS NOT NULL
+                UNWIND range(0, size(m.chunk_ids) - 1) AS i
+                RETURN m.chunk_ids[i] AS pg_id, d.id AS document_id,
+                       CASE WHEN m.stores IS NULL OR i >= size(m.stores)
+                            THEN 'vector_store' ELSE m.stores[i] END AS store
+                LIMIT $limit
+                """,
+                keys=entity_keys, limit=limit,
+            )
+            _collect(result, 0, 1.0)
+
+            # Hops 1..N: neighbours reachable via H entity→entity edges. Every
+            # intermediate node is pinned to :Entity, so only knowledge edges are
+            # traversed (MENTIONED_IN/IN_COMMUNITY can't be — their far end isn't
+            # an Entity).
             for hop in range(1, min(hops, 3) + 1):
-                rel_pattern = "-[:RELATES_TO]-" * hop
+                middle = "-[]-(:Entity)" * (hop - 1)
                 cypher = f"""
-                MATCH (e:Entity){rel_pattern}(neighbour:Entity)<-[:MENTIONS]-(c:Chunk)
-                WHERE e.key IN $keys
-                RETURN c.pg_id AS pg_id, c.document_id AS document_id,
-                       c.store AS store, {hop} AS hop_distance
+                MATCH (e:Entity){middle}-[]-(nb:Entity)-[m:MENTIONED_IN]->(d:Document)
+                WHERE e.key IN $keys AND NOT nb.key IN $keys AND m.chunk_ids IS NOT NULL
+                UNWIND range(0, size(m.chunk_ids) - 1) AS i
+                RETURN m.chunk_ids[i] AS pg_id, d.id AS document_id,
+                       CASE WHEN m.stores IS NULL OR i >= size(m.stores)
+                            THEN 'vector_store' ELSE m.stores[i] END AS store
                 LIMIT $limit
                 """
                 result = session.run(cypher, keys=entity_keys, limit=limit)
-                hop_score = 1.0 / (1.0 + hop)
-                for record in result:
-                    pg_id = record["pg_id"]
-                    if not pg_id or pg_id in seen_pg_ids:
-                        continue
-                    seen_pg_ids.add(pg_id)
-                    results.append({
-                        "pg_id": pg_id,
-                        "document_id": record["document_id"],
-                        "store": record["store"],
-                        "score": hop_score,
-                        "hop_distance": hop,
-                    })
+                _collect(result, hop, 1.0 / (1.0 + hop))
 
         results.sort(key=lambda x: x["score"], reverse=True)
         return results[:limit]
@@ -644,35 +722,87 @@ def communities_by_embedding(query_emb: list, limit: int = 8) -> list[dict]:
 
 
 def clear_document_graph(document_id: str) -> None:
-    """Detach-delete all Chunk nodes for this document.
+    """Remove this document's contribution to the graph before re-ingestion.
 
-    Also decrements RELATES_TO weights from this doc's relationships.
-    Used before re-ingestion. No-op on failure.
+    Because entities are shared across documents (MERGEd by key), we do NOT
+    delete entities another document still references — we only unlink THIS
+    document: drop its MENTIONED_IN edges, strip its id from every entity/
+    relationship metadata array, delete knowledge edges left with no owning
+    document, and finally delete entities orphaned (no MENTIONED_IN left).
+    Also purges any legacy Chunk nodes from the old schema. No-op on failure.
     """
     drv = _get_driver()
     if drv is None or not document_id:
         return
     try:
         with _session(drv) as session:
-            # Decrement RELATES_TO weight for edges sourced from this doc
-            session.run(
+            # 1. Drop this doc's traceability edges, but first collect WHICH
+            #    entities they touched — every later step is scoped to exactly
+            #    this set, so entities/edges belonging only to OTHER documents
+            #    (including legacy pre-refactor entities with no MENTIONED_IN at
+            #    all) are never touched. This was the bug: earlier steps 3/5 ran
+            #    unscoped across the whole database and deleted unrelated data.
+            result = session.run(
                 """
-                MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity)
-                WHERE $doc_id IN r.doc_ids
-                SET r.doc_ids = [x IN r.doc_ids WHERE x <> $doc_id],
-                    r.weight = CASE WHEN r.weight > 1 THEN r.weight - 1 ELSE 1 END
+                MATCH (e:Entity)-[m:MENTIONED_IN]->(:Document {id: $doc_id})
+                WITH e, m
+                DELETE m
+                RETURN DISTINCT e.key AS key
                 """,
                 doc_id=document_id,
             )
-            # Detach-delete Chunk nodes for this document
+            touched_keys = [r["key"] for r in result if r["key"]]
+
+            if touched_keys:
+                # 2. Strip this doc from relationship metadata + weight, scoped to
+                #    edges touching a touched entity.
+                session.run(
+                    """
+                    MATCH (a:Entity)-[r]->(b:Entity)
+                    WHERE (a.key IN $keys OR b.key IN $keys)
+                      AND $doc_id IN coalesce(r.doc_ids, [])
+                    SET r.doc_ids = [x IN r.doc_ids WHERE x <> $doc_id],
+                        r.weight = CASE WHEN coalesce(r.weight, 1) > 1 THEN r.weight - 1 ELSE 1 END
+                    """,
+                    keys=touched_keys, doc_id=document_id,
+                )
+                # 3. Delete knowledge edges (among touched entities) no document
+                #    references anymore.
+                session.run(
+                    """
+                    MATCH (a:Entity)-[r]->(b:Entity)
+                    WHERE (a.key IN $keys OR b.key IN $keys)
+                      AND r.doc_ids IS NOT NULL AND size(r.doc_ids) = 0
+                    DELETE r
+                    """,
+                    keys=touched_keys,
+                )
+                # 4. Strip this doc from touched entities' metadata arrays.
+                session.run(
+                    """
+                    MATCH (e:Entity) WHERE e.key IN $keys
+                    SET e.doc_ids = [x IN coalesce(e.doc_ids, []) WHERE x <> $doc_id]
+                    """,
+                    keys=touched_keys, doc_id=document_id,
+                )
+                # 5. Delete touched entities now orphaned (no document mentions
+                #    them anymore) — scoped, never touches other documents' entities.
+                session.run(
+                    """
+                    MATCH (e:Entity) WHERE e.key IN $keys
+                      AND NOT (e)-[:MENTIONED_IN]->(:Document)
+                    DETACH DELETE e
+                    """,
+                    keys=touched_keys,
+                )
+
+            # 6. Legacy cleanup: purge Chunk nodes from the pre-refactor schema
+            #    for THIS document only.
             session.run(
-                """
-                MATCH (c:Chunk {document_id: $doc_id})
-                DETACH DELETE c
-                """,
+                "MATCH (c:Chunk {document_id: $doc_id}) DETACH DELETE c",
                 doc_id=document_id,
             )
-        logger.debug("[%s] clear_document_graph done", document_id)
+        logger.debug("[%s] clear_document_graph done (%d entities touched)", document_id, len(touched_keys))
     except Exception as exc:
         logger.warning("[%s] clear_document_graph failed (non-fatal): %s", document_id, exc)
 
@@ -691,8 +821,9 @@ def get_graph_stats() -> dict:
                 result = session.run(f"MATCH (n:{label}) RETURN count(n) AS cnt")
                 record = result.single()
                 counts[label.lower() + "s"] = record["cnt"] if record else 0
-            # Count RELATES_TO edges
-            result = session.run("MATCH ()-[r:RELATES_TO]->() RETURN count(r) AS cnt")
+            # Count entity→entity knowledge edges (dynamic types; both ends Entity
+            # excludes MENTIONED_IN / IN_COMMUNITY).
+            result = session.run("MATCH (:Entity)-[r]->(:Entity) RETURN count(r) AS cnt")
             record = result.single()
             counts["relationships"] = record["cnt"] if record else 0
         return counts
@@ -713,7 +844,7 @@ def list_entities(limit: int = 50, offset: int = 0) -> list[dict]:
             result = session.run(
                 """
                 MATCH (e:Entity)
-                OPTIONAL MATCH (e)<-[:MENTIONS]-(d:Document)
+                OPTIONAL MATCH (e)-[:MENTIONED_IN]->(d:Document)
                 WITH e, count(DISTINCT d) AS doc_count
                 RETURN e.key AS key, e.name AS name, e.type AS type,
                        e.description AS description, doc_count

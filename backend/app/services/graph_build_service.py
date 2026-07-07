@@ -15,6 +15,14 @@ run_graph_stage():
     UNIFIED stage-6 helper called from BOTH ingestion_orchestrator (monolith) and
     ingestion_tasks.chunk_embed_store_task. Placed here to avoid circular imports
     (graph_build_service has no dependency on ingestion_orchestrator).
+
+rebuild_graph_for_document():
+    Recovery path — rebuilds the graph for an ALREADY-INGESTED document straight
+    from its stored Postgres chunks, with no re-parsing/re-embedding. Use when
+    the graph stage silently failed to persist (e.g. a dropped Neo4j connection
+    mid-ingestion) but the document's chunks already exist in vector_store/
+    clause_store/document_store. Verifies against Neo4j afterward so the
+    returned counts are never aspirational.
 """
 from __future__ import annotations
 
@@ -123,11 +131,13 @@ def build_document_graph(
     chunk_records: list of {store, chunk_index, pg_id, page_number, section_title, text}
     doc_meta: {filename, doc_type}
 
-    Returns counts {entities_total, relationships_total, chunks_processed}.
+    Returns counts {entities_total, relationships_total, chunks_processed,
+    chunks_failed_to_write} — entities/relationships/chunks_processed reflect
+    CONFIRMED Neo4j writes only, not extraction attempts.
     Non-fatal: any exception logs and returns zeroed counts.
     """
     if not chunk_records:
-        return {"entities_total": 0, "relationships_total": 0, "chunks_processed": 0}
+        return {"entities_total": 0, "relationships_total": 0, "chunks_processed": 0, "chunks_failed_to_write": 0}
 
     try:
         from app.services import graph_service
@@ -149,6 +159,7 @@ def build_document_graph(
         entities_total = 0
         relationships_total = 0
         chunks_processed = 0
+        chunks_failed_to_write = 0
         t0 = time.monotonic()
 
         if extract_per_chunk:
@@ -182,6 +193,7 @@ def build_document_graph(
                         "key": canonicalize(name),
                         "type": e.get("type", "misc"),
                         "description": e.get("description", ""),
+                        "confidence": e.get("confidence"),
                     })
 
                 canon_rels = []
@@ -194,23 +206,33 @@ def build_document_graph(
                             "target_key": tgt_key,
                             "type": r.get("type", "RELATES_TO"),
                             "description": r.get("description", ""),
+                            "confidence": r.get("confidence"),
                         })
 
-                graph_service.upsert_chunk_graph(
+                wrote_ok = graph_service.upsert_entity_graph(
                     document_id=document_id,
-                    store=rec["store"],
-                    chunk_index=rec["chunk_index"],
-                    pg_id=rec["pg_id"],
-                    page_number=rec.get("page_number"),
-                    section_title=rec.get("section_title"),
-                    text_preview=rec["text"][:200],
+                    filename=doc_meta.get("filename", ""),
+                    doc_type=doc_meta.get("doc_type", ""),
+                    chunk_meta={
+                        "pg_id": rec["pg_id"],
+                        "store": rec["store"],
+                        "chunk_index": rec["chunk_index"],
+                        "page_number": rec.get("page_number"),
+                    },
                     entities=canon_entities,
                     relationships=canon_rels,
                 )
 
-                entities_total += len(canon_entities)
-                relationships_total += len(canon_rels)
-                chunks_processed += 1
+                # Only count what was ACTUALLY persisted — previously these
+                # counters came from extraction results regardless of whether
+                # the Neo4j write succeeded, so a dropped connection mid-run
+                # could report "105 entities written" while zero landed.
+                if wrote_ok:
+                    entities_total += len(canon_entities)
+                    relationships_total += len(canon_rels)
+                    chunks_processed += 1
+                else:
+                    chunks_failed_to_write += 1
 
         else:
             # ── Doc-level fallback: extract once from full text ────────────────
@@ -234,6 +256,7 @@ def build_document_graph(
                     "key": canonicalize(name),
                     "type": e.get("type", "misc"),
                     "description": e.get("description", ""),
+                    "confidence": e.get("confidence"),
                 })
 
             canon_rels = []
@@ -246,27 +269,45 @@ def build_document_graph(
                         "target_key": tgt_key,
                         "type": r.get("type", "RELATES_TO"),
                         "description": r.get("description", ""),
+                        "confidence": r.get("confidence"),
                     })
 
-            # Upsert each chunk record (no per-chunk extraction — use doc-level entities)
+            # Upsert each chunk record (no per-chunk extraction — use doc-level
+            # entities, but still record per-chunk pg_id traceability on MENTIONED_IN)
+            any_write_succeeded = False
             for rec in chunk_records:
-                graph_service.upsert_chunk_graph(
+                wrote_ok = graph_service.upsert_entity_graph(
                     document_id=document_id,
-                    store=rec["store"],
-                    chunk_index=rec["chunk_index"],
-                    pg_id=rec["pg_id"],
-                    page_number=rec.get("page_number"),
-                    section_title=rec.get("section_title"),
-                    text_preview=rec["text"][:200],
+                    filename=doc_meta.get("filename", ""),
+                    doc_type=doc_meta.get("doc_type", ""),
+                    chunk_meta={
+                        "pg_id": rec["pg_id"],
+                        "store": rec["store"],
+                        "chunk_index": rec["chunk_index"],
+                        "page_number": rec.get("page_number"),
+                    },
                     entities=canon_entities,
                     relationships=canon_rels,
                 )
-                chunks_processed += 1
+                if wrote_ok:
+                    chunks_processed += 1
+                    any_write_succeeded = True
+                else:
+                    chunks_failed_to_write += 1
 
-            entities_total = len(canon_entities)
-            relationships_total = len(canon_rels)
+            # Doc-level entities were extracted once and reused for every chunk's
+            # traceability edge — only report them as "written" if at least one
+            # chunk's write actually landed.
+            entities_total = len(canon_entities) if any_write_succeeded else 0
+            relationships_total = len(canon_rels) if any_write_succeeded else 0
 
         elapsed = time.monotonic() - t0
+        if chunks_failed_to_write:
+            logger.error(
+                "[%s] Graph build INCOMPLETE: %d/%d chunks failed to persist to Neo4j "
+                "(entities/relationships below reflect confirmed writes only, not extraction attempts)",
+                document_id, chunks_failed_to_write, chunks_failed_to_write + chunks_processed,
+            )
         logger.info(
             "[%s] Graph build complete: %d chunks, %d entities, %d relationships in %.1fs",
             document_id, chunks_processed, entities_total, relationships_total, elapsed,
@@ -275,11 +316,12 @@ def build_document_graph(
             "entities_total": entities_total,
             "relationships_total": relationships_total,
             "chunks_processed": chunks_processed,
+            "chunks_failed_to_write": chunks_failed_to_write,
         }
 
     except Exception as exc:
         logger.warning("[%s] build_document_graph failed (non-fatal): %s", document_id, exc)
-        return {"entities_total": 0, "relationships_total": 0, "chunks_processed": 0}
+        return {"entities_total": 0, "relationships_total": 0, "chunks_processed": 0, "chunks_failed_to_write": 0}
 
 
 # ── run_graph_stage (UNIFIED stage-6 helper) ─────────────────────────────────
@@ -302,14 +344,15 @@ def run_graph_stage(
     When GRAPHRAG_ENABLED=True AND graph is available:
       1. ensure_schema() (idempotent)
       2. clear_document_graph() (re-ingest safety)
-      3. assemble_chunk_records()
-      4. build_document_graph()
-      5. legacy upsert_document + upsert_entities (for graph_expanded_chunks compatibility)
+      3. upsert_document() (Document traceability anchor)
+      4. assemble_chunk_records() (pg_id bridge)
+      5. build_document_graph() → entities + typed relationships + MENTIONED_IN
+         traceability edges (NO Chunk nodes)
       6. set Redis dirty flag + enqueue recompute_communities_task
 
     When GRAPHRAG_ENABLED=False:
-      Fall back to the existing lightweight _build_graph_inputs + upsert_entities path
-      so nothing regresses.
+      Fall back to the lightweight _build_graph_inputs + upsert_entities path
+      (entities + doc-level MENTIONED_IN, no relationship extraction).
 
     Non-fatal: any exception logs and continues.
     """
@@ -335,7 +378,7 @@ def run_graph_stage(
                 parsed_doc, document_id, graph_filename, doc_type,
             )
             graph_service.upsert_document(**doc_meta)
-            graph_service.upsert_entities(document_id, entities)
+            graph_service.upsert_entities(document_id, entities, filename=graph_filename)
             logger.info("[%s] Graph (legacy): linked %d entities", document_id, len(entities))
         except Exception as exc:
             logger.warning("[%s] Legacy graph stage failed (non-fatal): %s", document_id, exc)
@@ -362,31 +405,24 @@ def run_graph_stage(
         )
         logger.info("[%s] Graph: assembled %d chunk records", document_id, len(chunk_records))
 
-        # 5. Build full graph (chunk nodes + entity relations)
+        # 5. Build the knowledge graph: entities + typed relationships, with
+        #    per-chunk pg_id traceability on MENTIONED_IN. No Chunk nodes.
+        #    (Entities + MENTIONED_IN are written here, so no separate legacy
+        #    doc-level MENTIONS pass is needed — related_documents() reads
+        #    MENTIONED_IN directly.)
         doc_meta_graph = {"filename": graph_filename, "doc_type": doc_type}
         counts = build_document_graph(document_id, doc_meta_graph, chunk_records)
 
-        # 6. Also upsert doc-level entity MENTIONS for legacy expander compatibility
-        #    Extract entities from full text for the doc-level MENTIONS edge
-        try:
-            from app.services.ingestion_orchestrator import _build_graph_inputs
-            _, legacy_entities = _build_graph_inputs(
-                parsed_doc, document_id, graph_filename, doc_type,
-            )
-            if legacy_entities:
-                graph_service.upsert_entities(document_id, legacy_entities)
-        except Exception as _leg_exc:
-            logger.debug("[%s] Legacy entity upsert skipped: %s", document_id, _leg_exc)
-
-        # 7. Signal community recompute (debounced, async)
+        # 6. Signal community recompute (debounced, async)
         _signal_community_recompute(document_id)
 
         logger.info(
-            "[%s] Graph stage complete: chunks=%d entities=%d rels=%d",
+            "[%s] Graph stage complete: chunks=%d entities=%d rels=%d failed=%d",
             document_id,
             counts["chunks_processed"],
             counts["entities_total"],
             counts["relationships_total"],
+            counts.get("chunks_failed_to_write", 0),
         )
 
     except Exception as exc:
@@ -435,3 +471,131 @@ def _signal_community_recompute(document_id: str) -> None:
             )
     except Exception as exc:
         logger.debug("Community recompute signal failed (non-fatal): %s", exc)
+
+
+# ── rebuild_graph_for_document (recovery path) ───────────────────────────────
+
+# Mirrors assemble_chunk_records()'s store-selection rule (legal→clause_store,
+# research→document_store, else→vector_store) but reads straight from Postgres
+# instead of in-memory ingestion objects, since those don't exist outside a live
+# ingestion run.
+_STORE_TEXT_COLUMN = {
+    "clause_store": "clause_text",
+    "document_store": "chunk_text",
+    "vector_store": "chunk_text",
+}
+
+
+def _store_for_doc_type(doc_type: str) -> str:
+    if doc_type == "legal":
+        return "clause_store"
+    if doc_type == "research":
+        return "document_store"
+    return "vector_store"
+
+
+def _load_chunk_records_from_postgres(document_id: str, store: str) -> list[dict]:
+    """Read chunk_id/text/page_number for `document_id` directly from `store`.
+    Returns [] if the document has no rows there (wrong store guess or truly
+    no chunks)."""
+    from app.db.connection import get_db
+
+    text_col = _STORE_TEXT_COLUMN[store]
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT id, chunk_index, {text_col}, page_number
+                FROM manthan_rag_working.{store}
+                WHERE document_id = %s
+                ORDER BY chunk_index
+                """,
+                (document_id,),
+            )
+            rows = cur.fetchall()
+
+    return [
+        {
+            "store": store,
+            "chunk_index": r[1],
+            "pg_id": str(r[0]),
+            "page_number": r[3],
+            "section_title": None,
+            "text": (r[2] or "").strip(),
+        }
+        for r in rows
+    ]
+
+
+def rebuild_graph_for_document(document_id: str) -> dict:
+    """Rebuild the knowledge graph for an already-ingested document straight
+    from its stored Postgres chunks — no re-parsing/re-embedding needed.
+
+    Use this when the graph stage silently failed to persist during the
+    original ingestion (e.g. a dropped Neo4j connection mid-run left the
+    ingestion log reporting success while zero entities actually landed).
+
+    Returns build_document_graph's counts dict, PLUS "verified_entities" read
+    back directly from Neo4j after the rebuild, and "error" if it couldn't run
+    at all (Neo4j down, document not found, or no stored chunks).
+    """
+    from app.services import graph_service
+    from app.db.connection import get_db
+
+    if not graph_service.is_available():
+        return {"error": "Neo4j is unavailable", "verified_entities": 0}
+
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT original_filename, document_type FROM manthan_rag_working.document_registry "
+                "WHERE id = %s",
+                (document_id,),
+            )
+            row = cur.fetchone()
+    if not row:
+        return {"error": f"document {document_id} not found in document_registry", "verified_entities": 0}
+
+    filename, doc_type = row[0] or "", row[1] or ""
+
+    # Guess the store from doc_type first; if that store has no rows for this
+    # document (e.g. router disagreed with where chunks actually landed), try
+    # the other two stores rather than silently rebuilding nothing.
+    guessed_store = _store_for_doc_type(doc_type)
+    stores_to_try = [guessed_store] + [s for s in _STORE_TEXT_COLUMN if s != guessed_store]
+
+    chunk_records: list[dict] = []
+    for store in stores_to_try:
+        chunk_records = _load_chunk_records_from_postgres(document_id, store)
+        if chunk_records:
+            break
+
+    if not chunk_records:
+        return {"error": "no stored chunks found for this document in any store", "verified_entities": 0}
+
+    graph_service.ensure_schema()
+    graph_service.clear_document_graph(document_id)
+    graph_service.upsert_document(doc_id=document_id, filename=filename, doc_type=doc_type)
+
+    counts = build_document_graph(document_id, {"filename": filename, "doc_type": doc_type}, chunk_records)
+
+    # Verify against Neo4j directly rather than trust the (now-honest, but
+    # still worth double-checking) counters.
+    verified_entities = 0
+    try:
+        drv = graph_service._get_driver()
+        with graph_service._session(drv) as session:
+            rec = session.run(
+                "MATCH (e:Entity)-[:MENTIONED_IN]->(:Document {id: $id}) RETURN count(e) AS c",
+                id=document_id,
+            ).single()
+            verified_entities = rec["c"] if rec else 0
+    except Exception as exc:
+        logger.warning("[%s] rebuild verification query failed: %s", document_id, exc)
+
+    counts["verified_entities"] = verified_entities
+    logger.info(
+        "[%s] rebuild_graph_for_document: %d chunk records, %d written, %d verified in Neo4j",
+        document_id, len(chunk_records), counts.get("chunks_processed", 0), verified_entities,
+    )
+    return counts

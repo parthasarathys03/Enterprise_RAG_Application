@@ -748,7 +748,7 @@ async def query_documents_stream(req: QueryRequest):
         answer_parts: list[str] = []
         # Announce synthesis start so the frontend can display model metadata
         # before the first token arrives.
-        yield f"data: {_json.dumps({'type': 'synthesis_start', 'model': settings.GEMMA4_MODEL_NAME, 'max_tokens': settings.GEMMA4_MAX_TOKENS, 'chunks_used': len(final_chunks), 'stores_searched': stores_searched})}\n\n"
+        yield f"data: {_json.dumps({'type': 'synthesis_start', 'model': settings.GEMMA4_MODEL_NAME, 'max_tokens': settings.GEMMA4_MAX_TOKENS, 'chunks_used': len(final_chunks), 'stores_searched': stores_searched, 'graph_mode': stream_graph_mode, 'graph_expanded': stream_graph_expanded})}\n\n"
         try:
             async for token in synthesis_service.synthesize_stream(synthesis_query, final_chunks):
                 answer_parts.append(token)
@@ -792,6 +792,8 @@ async def query_documents_stream(req: QueryRequest):
                 "pool_size": pool_size,
                 "after_reranking": len(final_chunks),
                 "stores_searched": stores_searched,
+                "graph_mode": stream_graph_mode,
+                "graph_expanded": stream_graph_expanded,
             },
             "query": req.query,
             "processing_time_seconds": round(time.time() - start, 2),

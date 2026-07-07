@@ -22,12 +22,13 @@ _GRAPH_SYSTEM_PROMPT = """You are a knowledge-graph extractor. From the user tex
 Respond with ONLY valid JSON, no markdown fences:
 {
   "entities": [
-    {"name": "<exact surface form>", "type": "org|person|location|product|law|project|concept|misc", "description": "<one sentence>"}
+    {"name": "<exact surface form>", "type": "org|person|location|product|law|project|concept|misc", "description": "<one sentence>", "confidence": <0.0-1.0>}
   ],
   "relationships": [
-    {"source": "<entity name>", "target": "<entity name>", "type": "<verb phrase e.g. REGULATES|OWNS|PARTNERS_WITH|CONTAINS|REFERENCES|ISSUED_BY>", "description": "<one sentence>"}
+    {"source": "<entity name>", "target": "<entity name>", "type": "<verb phrase e.g. REGULATES|OWNS|PARTNERS_WITH|CONTAINS|REFERENCES|ISSUED_BY>", "description": "<one sentence>", "confidence": <0.0-1.0>}
   ]
 }
+confidence is your certainty the entity/relationship is genuinely grounded in the text (1.0 = explicit, lower = inferred). It is optional; omit if unsure.
 Return at most %d entities and %d relationships, most salient first. Omit entities/relationships with no clear grounding in the text."""
 
 
@@ -134,6 +135,7 @@ def _parse_graph_response(raw: str) -> dict | None:
             "name": name,
             "type": str(e.get("type", "misc")) or "misc",
             "description": str(e.get("description", "")).strip(),
+            "confidence": _coerce_confidence(e.get("confidence")),
         })
 
     # Parse relationships — only keep those whose source/target we recognised
@@ -149,6 +151,19 @@ def _parse_graph_response(raw: str) -> dict | None:
         if not src or not tgt:
             continue
         # Allow even if not strictly in entity list (Gemma may use slightly different surface form)
-        relationships.append({"source": src, "target": tgt, "type": rel_type, "description": desc})
+        relationships.append({
+            "source": src, "target": tgt, "type": rel_type, "description": desc,
+            "confidence": _coerce_confidence(r.get("confidence")),
+        })
 
     return {"entities": entities, "relationships": relationships}
+
+
+def _coerce_confidence(raw) -> float | None:
+    """Clamp an optional extraction confidence into [0,1]; None when absent/bad."""
+    if raw is None:
+        return None
+    try:
+        return max(0.0, min(1.0, float(raw)))
+    except (TypeError, ValueError):
+        return None
