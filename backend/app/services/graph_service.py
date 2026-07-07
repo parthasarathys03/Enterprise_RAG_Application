@@ -159,7 +159,16 @@ def upsert_entities(doc_id: str, entities: list[dict], filename: str = "") -> No
 def related_documents(entity_names: list[str], exclude_doc_id: str | None = None,
                       limit: int = 5) -> list[str]:
     """Document ids that MENTION any of `entity_names` (canonicalized), ranked by
-    shared-mention weight. Excludes `exclude_doc_id`. Returns [] when graph is down."""
+    shared-mention weight. Excludes `exclude_doc_id`. Returns [] when graph is down.
+
+    Matching is fuzzy (substring, either direction) rather than exact-key
+    equality: query-time NER and ingestion-time NER are two independent Gemma
+    calls and routinely phrase the SAME real-world entity slightly differently
+    ("EAM" at ingestion vs "EAM system" in a question, or "Element 8" vs the
+    full heading "Element 8. Identification of Resources (E8)"). Exact equality
+    silently missed these and made the entity graph invisible for exactly the
+    compound/cross-document questions it exists to answer.
+    """
     drv = _get_driver()
     if drv is None or not entity_names:
         return []
@@ -175,7 +184,8 @@ def related_documents(entity_names: list[str], exclude_doc_id: str | None = None
             result = session.run(
                 """
                 MATCH (e:Entity)-[:MENTIONED_IN]->(d:Document)
-                WHERE e.key IN $keys AND ($exclude IS NULL OR d.id <> $exclude)
+                WHERE any(k IN $keys WHERE e.key CONTAINS k OR k CONTAINS e.key)
+                  AND ($exclude IS NULL OR d.id <> $exclude)
                 WITH d, count(DISTINCT e) AS score
                 RETURN d.id AS id
                 ORDER BY score DESC
@@ -587,10 +597,13 @@ def local_neighborhood(
         with _session(drv) as session:
             # Hop 0: chunks that directly mention the seed entities. UNWIND the
             # index-aligned arrays so each (pg_id, store) pair becomes a row.
+            # Fuzzy (substring, either direction) match — see related_documents()
+            # docstring for why exact e.key IN $keys silently misses real entities.
             result = session.run(
                 """
                 MATCH (e:Entity)-[m:MENTIONED_IN]->(d:Document)
-                WHERE e.key IN $keys AND m.chunk_ids IS NOT NULL
+                WHERE any(k IN $keys WHERE e.key CONTAINS k OR k CONTAINS e.key)
+                  AND m.chunk_ids IS NOT NULL
                 UNWIND range(0, size(m.chunk_ids) - 1) AS i
                 RETURN m.chunk_ids[i] AS pg_id, d.id AS document_id,
                        CASE WHEN m.stores IS NULL OR i >= size(m.stores)
@@ -609,7 +622,9 @@ def local_neighborhood(
                 middle = "-[]-(:Entity)" * (hop - 1)
                 cypher = f"""
                 MATCH (e:Entity){middle}-[]-(nb:Entity)-[m:MENTIONED_IN]->(d:Document)
-                WHERE e.key IN $keys AND NOT nb.key IN $keys AND m.chunk_ids IS NOT NULL
+                WHERE any(k IN $keys WHERE e.key CONTAINS k OR k CONTAINS e.key)
+                  AND NOT any(k IN $keys WHERE nb.key CONTAINS k OR k CONTAINS nb.key)
+                  AND m.chunk_ids IS NOT NULL
                 UNWIND range(0, size(m.chunk_ids) - 1) AS i
                 RETURN m.chunk_ids[i] AS pg_id, d.id AS document_id,
                        CASE WHEN m.stores IS NULL OR i >= size(m.stores)

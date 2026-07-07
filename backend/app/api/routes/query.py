@@ -525,7 +525,7 @@ async def query_documents_stream(req: QueryRequest):
     if _is_conversational(req.query):
         conv_answer = await synthesis_service.synthesize_conversational(req.query)
         async def _conv_stream():
-            yield f"data: {_json.dumps({'type': 'token', 'token': conv_answer})}\n\n"
+            yield f"data: {_json.dumps({'type': 'token', 'text': conv_answer})}\n\n"
             yield f"data: {_json.dumps({'type': 'done', 'answer': conv_answer, 'confidence': 1.0, 'citations': [], 'retrieval_stats': {'total_retrieved': 0, 'after_reranking': 0, 'stores_searched': []}, 'query': req.query, 'processing_time_seconds': round(time.time() - start, 3)})}\n\n"
         return StreamingResponse(_conv_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
