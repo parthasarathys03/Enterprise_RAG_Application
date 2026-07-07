@@ -26,6 +26,7 @@ export function Header() {
             <StatusDot label="DB" status={health.database} />
             <StatusDot label="Redis" status={health.redis} />
             <StatusDot label="Gemma" status={health.gemma_endpoint} />
+            <StatusDot label="Neo4j" status={health.neo4j} />
           </>
         ) : isError ? (
           <span className="text-red-500">System offline</span>
@@ -39,13 +40,13 @@ export function Header() {
 
 function StatusDot({ label, status }: { label: string; status: string }) {
   const ok = status === "ok";
-  const notConfigured = status === "not_configured";
+  const inactive = status === "not_configured" || status === "disabled";
   return (
     <div className="flex items-center gap-1">
       <span
         className={cn(
           "h-1.5 w-1.5 rounded-full",
-          ok ? "bg-green-500" : notConfigured ? "bg-gray-300" : "bg-red-500"
+          ok ? "bg-green-500" : inactive ? "bg-gray-300 dark:bg-gray-600" : "bg-red-500"
         )}
       />
       <span>{label}</span>

@@ -224,57 +224,116 @@ def graph_expanded_chunks(
     query: str,
     primary_results: list,
     document_types: Optional[list] = None,
-    max_related_docs: int = 5,
-    per_doc_top_k: int = 5,
+    max_related_docs: Optional[int] = None,
+    per_doc_top_k: Optional[int] = None,
+    max_hops: Optional[int] = None,
 ) -> list:
-    """Expand retrieval to documents CONNECTED via the multi-PDF entity graph.
+    """Multi-hop expansion to documents CONNECTED via shared entities.
 
-    Extract the query's entities → ask the graph for documents that mention them →
-    pull those documents' top chunks (that aren't already in `primary_results`).
-    Returns the extra chunks for merging into the rerank pool.
+    Each hop mines entities from the query (hop 1 only) AND from the text of
+    chunks discovered so far (every hop) — so an entity that only appears in a
+    retrieved document's body (e.g. Document A: "Drug X contains Penicillin")
+    and never in the user's own question can still pull in a second document
+    that mentions it (e.g. Document B: "Penicillin may cause allergic
+    reactions"). Repeats until a hop finds no new entities/chunks or
+    settings.MULTI_HOP_MAX_HOPS is reached.
 
-    Degradation-safe: returns [] when Neo4j is disabled/unreachable, the query has
-    no entities, or anything errors — the caller then behaves exactly as Phase 3.
+    Uses the Neo4j entity graph (graph_service.related_documents) when
+    available. When Neo4j is disabled/unreachable, falls back to searching the
+    discovered entity names directly across all stores/documents via
+    retrieve(), so cross-document connection still works without graph infra.
+
+    Degradation-safe: returns [] when nothing is found or anything errors — the
+    caller then behaves as if expansion never ran.
     """
+    max_related_docs = settings.MULTI_HOP_MAX_RELATED_DOCS if max_related_docs is None else max_related_docs
+    per_doc_top_k = settings.MULTI_HOP_PER_DOC_TOP_K if per_doc_top_k is None else per_doc_top_k
+    max_hops = settings.MULTI_HOP_MAX_HOPS if max_hops is None else max_hops
+    if max_hops <= 0:
+        return []
+
+    from app.services.entity_service import extract_entities, canonicalize
     from app.services import graph_service
 
-    if not graph_service.is_available():
-        return []
+    present_docs = {c.document_id for c in primary_results}
+    seen_chunk_ids = {c.chunk_id for c in primary_results}
+    seen_entity_keys: set = set()
+    frontier = list(primary_results)
+    extra: list = []
+
+    def _mine_new_entities(texts: list) -> list:
+        names: list = []
+        for text in texts:
+            if not text:
+                continue
+            for e in extract_entities(text, max_entities=8):
+                key = canonicalize(e["name"])
+                if key and key not in seen_entity_keys:
+                    seen_entity_keys.add(key)
+                    names.append(e["name"])
+        return names
+
     try:
-        from app.services.entity_service import extract_entities
+        graph_up = graph_service.is_available()
+        for hop in range(max_hops):
+            texts = [query] if hop == 0 else []
+            texts += [c.text for c in frontier[:5]]
+            entity_names = _mine_new_entities(texts)
+            if not entity_names:
+                break
 
-        entity_names = [e["name"] for e in extract_entities(query, max_entities=10)]
-        if not entity_names:
-            return []
+            hop_chunks: list = []
 
-        present_docs = {c.document_id for c in primary_results}
-        related = [
-            d for d in graph_service.related_documents(entity_names, limit=max_related_docs)
-            if d not in present_docs
-        ]
-        if not related:
-            return []
+            if graph_up:
+                related = [
+                    d for d in graph_service.related_documents(entity_names, limit=max_related_docs)
+                    if d not in present_docs
+                ]
+                for doc_id in related:
+                    # use_intent=False: we already know which doc to pull from.
+                    doc_chunks = retrieve(
+                        query,
+                        document_types=document_types,
+                        document_id=doc_id,
+                        top_k_per_store=per_doc_top_k,
+                        use_intent=False,
+                    )
+                    for c in doc_chunks:
+                        if c.chunk_id not in seen_chunk_ids:
+                            seen_chunk_ids.add(c.chunk_id)
+                            present_docs.add(c.document_id)
+                            hop_chunks.append(c)
+            else:
+                # No graph — search directly on the discovered entity names so
+                # cross-document connections still surface even though the
+                # user's query never mentioned them.
+                entity_query = " ".join(entity_names[:5])
+                doc_chunks = retrieve(
+                    entity_query,
+                    document_types=document_types,
+                    top_k_per_store=per_doc_top_k,
+                    use_intent=False,
+                )
+                for c in doc_chunks:
+                    if c.chunk_id not in seen_chunk_ids and c.document_id not in present_docs:
+                        seen_chunk_ids.add(c.chunk_id)
+                        present_docs.add(c.document_id)
+                        hop_chunks.append(c)
 
-        seen_chunk_ids = {c.chunk_id for c in primary_results}
-        extra: list = []
-        for doc_id in related:
-            # use_intent=False: we already know which doc to pull from.
-            doc_chunks = retrieve(
-                query,
-                document_types=document_types,
-                document_id=doc_id,
-                top_k_per_store=per_doc_top_k,
-                use_intent=False,
+            if not hop_chunks:
+                break
+
+            extra.extend(hop_chunks)
+            frontier = hop_chunks
+            logger.info(
+                "graph expansion hop %d/%d: %d entities → %d new chunk(s) (graph=%s)",
+                hop + 1, max_hops, len(entity_names), len(hop_chunks), graph_up,
             )
-            for c in doc_chunks:
-                if c.chunk_id not in seen_chunk_ids:
-                    seen_chunk_ids.add(c.chunk_id)
-                    extra.append(c)
-        logger.info("graph expansion: %d related docs → %d extra chunks", len(related), len(extra))
+
         return extra
     except Exception as exc:
         logger.warning("graph expansion failed (non-fatal): %s", exc)
-        return []
+        return extra
 
 
 # Neo4j Chunk.store holds the Postgres table name (graph_build_service writes

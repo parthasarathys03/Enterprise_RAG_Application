@@ -222,6 +222,7 @@ export interface HealthResponse {
   database: string;
   redis: string;
   gemma_endpoint: string;
+  neo4j: string;
   timestamp: string;
 }
 

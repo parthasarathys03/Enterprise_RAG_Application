@@ -71,7 +71,15 @@ class Settings(BaseSettings):
     NEO4J_URI: str = "bolt://localhost:7687"
     NEO4J_USERNAME: str = "neo4j"
     NEO4J_PASSWORD: str = ""
-    NEO4J_DATABASE: str = ""  # Aura requires explicit DB name (= instance ID); empty = default db
+    NEO4J_DATABASE: str = "neo4j"
+
+    # ── Multi-hop retrieval (entity-chained cross-document expansion) ─
+    # Bounded hop count for retriever_service.graph_expanded_chunks(): each hop
+    # mines entities from the query + newly discovered chunk text, then pulls
+    # documents connected via those entities. 0 disables expansion entirely.
+    MULTI_HOP_MAX_HOPS: int = 2
+    MULTI_HOP_MAX_RELATED_DOCS: int = 5
+    MULTI_HOP_PER_DOC_TOP_K: int = 5
 
     # ── Agentic RAG (Feature 1.1) — all default OFF/conservative ─
     AGENTIC_RAG_ENABLED: bool = False
