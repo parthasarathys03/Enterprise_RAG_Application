@@ -23,7 +23,9 @@ def _mock_driver(run_return=None):
     driver = MagicMock()
 
     @contextmanager
-    def _session():
+    def _session(*args, **kwargs):
+        # Accept database=... (passed by graph_service._session when
+        # NEO4J_DATABASE is set) and any other session kwargs.
         yield session
 
     driver.session.side_effect = _session
@@ -75,7 +77,7 @@ def test_upsert_entities_canonicalizes_keys_and_merges_edges():
     cypher = session.run.call_args[0][0]
     kwargs = session.run.call_args.kwargs
     assert "MERGE (e:Entity {key: row.key})" in cypher
-    assert "MENTIONS" in cypher
+    assert "MENTIONED_IN" in cypher
     assert kwargs["doc_id"] == "doc1"
     # blank name dropped; key canonicalized
     assert kwargs["rows"] == [{"key": "acme corp", "name": "Acme Corp", "type": "org"}]

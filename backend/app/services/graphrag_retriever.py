@@ -58,17 +58,24 @@ def route_graphrag(query: str) -> str:
         if not entities:
             return "global" if has_global_cue else "none"
 
-        # Check if any extracted entities exist as nodes in Neo4j
+        # Check if any extracted entities exist as nodes in Neo4j. Fuzzy
+        # (substring, either direction) match — query-time NER and ingestion-time
+        # NER are independent Gemma calls that routinely phrase the same
+        # real-world entity slightly differently ("EAM" vs "EAM system"), so
+        # exact key equality silently missed real matches and fell through to
+        # "none"/"global" for exactly the entity-specific questions this local
+        # mode exists to answer.
         entity_keys = [canonicalize(e["name"]) for e in entities if e.get("name")]
         entity_keys = [k for k in entity_keys if k]
 
         if entity_keys:
-            from app.services.graph_service import _get_driver
+            from app.services.graph_service import _get_driver, _session
             drv = _get_driver()
             if drv:
-                with drv.session() as session:
+                with _session(drv) as session:
                     result = session.run(
-                        "MATCH (e:Entity) WHERE e.key IN $keys RETURN count(e) AS cnt",
+                        "MATCH (e:Entity) WHERE any(k IN $keys WHERE e.key CONTAINS k OR k CONTAINS e.key) "
+                        "RETURN count(e) AS cnt",
                         keys=entity_keys,
                     )
                     record = result.single()

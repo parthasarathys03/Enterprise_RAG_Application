@@ -46,6 +46,17 @@ interface SynthesisInfo {
   maxTokens: number;
   chunksUsed: number;
   storesSearched: string[];
+  // GraphRAG (Neo4j) involvement for this answer — "none" means the plain
+  // vector/store retrieval path answered it with no graph traversal at all;
+  // "local"/"global" mean the Neo4j entity graph was queried server-side.
+  // graphExpanded is how many extra chunks the graph search added to the pool
+  // beyond what plain vector search already found (0 = graph ran but found
+  // nothing new). Surfaced separately from storesSearched because a
+  // graph-sourced chunk still reports its underlying Postgres store type
+  // (e.g. "vector") — storesSearched alone can't tell you whether Neo4j
+  // contributed anything.
+  graphMode?: "none" | "local" | "global" | string;
+  graphExpanded?: number;
 }
 
 interface UserMessage {
@@ -1276,6 +1287,8 @@ function DocumentChat({
                 maxTokens: event.max_tokens ?? 0,
                 chunksUsed: event.chunks_used ?? 0,
                 storesSearched: event.stores_searched ?? [],
+                graphMode: event.graph_mode ?? "none",
+                graphExpanded: event.graph_expanded ?? 0,
               };
               setSynthesisInfo(localSynthesisInfo);
             } else if (event.type === "done") {
@@ -1589,6 +1602,19 @@ function DocumentChat({
                               </span>
                             </>
                           )}
+                          {msg.synthesisInfo.graphMode && msg.synthesisInfo.graphMode !== "none" && (
+                            <>
+                              <span className="text-[10px] text-gray-300 dark:text-gray-600 select-none">·</span>
+                              <span
+                                className="text-[10px] font-semibold text-cyan-400"
+                                title="This answer's retrieval queried the Neo4j knowledge graph, not just plain vector search"
+                              >
+                                Graph: {msg.synthesisInfo.graphMode}
+                                {typeof msg.synthesisInfo.graphExpanded === "number" &&
+                                  ` (+${msg.synthesisInfo.graphExpanded})`}
+                              </span>
+                            </>
+                          )}
                         </div>
                       )}
                       {/* Pipeline stages — always shown as completed */}
@@ -1757,6 +1783,18 @@ function DocumentChat({
                             <span className="text-[10px] text-gray-300 dark:text-gray-600 select-none">·</span>
                             <span className="text-[10px] text-gray-400 dark:text-gray-500">
                               {synthesisInfo.storesSearched.join(", ")}
+                            </span>
+                          </>
+                        )}
+                        {synthesisInfo.graphMode && synthesisInfo.graphMode !== "none" && (
+                          <>
+                            <span className="text-[10px] text-gray-300 dark:text-gray-600 select-none">·</span>
+                            <span
+                              className="text-[10px] font-semibold text-cyan-400"
+                              title="This answer's retrieval queried the Neo4j knowledge graph, not just plain vector search"
+                            >
+                              Graph: {synthesisInfo.graphMode}
+                              {typeof synthesisInfo.graphExpanded === "number" && ` (+${synthesisInfo.graphExpanded})`}
                             </span>
                           </>
                         )}

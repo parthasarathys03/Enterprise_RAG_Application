@@ -9,10 +9,19 @@ def _chunk(chunk_id, doc_id, dist=0.1):
                           store_type="vector", distance=dist)
 
 
-def test_no_op_when_graph_unavailable():
-    with patch("app.services.graph_service.is_available", return_value=False):
+def test_falls_back_to_entity_search_when_graph_unavailable():
+    # When Neo4j is down, graph_expanded_chunks no longer just gives up — it
+    # searches the discovered entity names directly via retrieve() so
+    # cross-document connection still works without graph infra.
+    with patch("app.services.graph_service.is_available", return_value=False), \
+         patch("app.services.entity_service.extract_entities",
+               return_value=[{"name": "Acme", "type": "org"}]), \
+         patch.object(rs, "retrieve", return_value=[_chunk("c9", "docB")]) as ret:
         out = rs.graph_expanded_chunks("q about Acme", [_chunk("c1", "docA")])
-    assert out == []
+    assert [c.chunk_id for c in out] == ["c9"]
+    ret.assert_called_once()
+    assert ret.call_args.kwargs["use_intent"] is False
+    assert ret.call_args.args[0] == "Acme"
 
 
 def test_no_op_when_no_query_entities():

@@ -1,18 +1,18 @@
 import logging
 from datetime import datetime, timezone
-
+ 
 import httpx
 import redis as redis_client
 from fastapi import APIRouter
-
+ 
 from app.config import settings
 from app.db.connection import check_db_health
 from app.models.responses import HealthResponse
-
+ 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-
-
+ 
+ 
 def _check_redis() -> str:
     try:
         r = redis_client.from_url(settings.REDIS_URL, socket_connect_timeout=2)
@@ -21,8 +21,8 @@ def _check_redis() -> str:
     except Exception as exc:
         logger.warning("Redis health check failed: %s", exc)
         return "unreachable"
-
-
+ 
+ 
 def _check_neo4j() -> str:
     """'disabled' when graph opted out, 'ok' when reachable, else 'unreachable'.
     Never raises — the graph is best-effort and must not break health."""
@@ -34,8 +34,8 @@ def _check_neo4j() -> str:
     except Exception as exc:
         logger.warning("Neo4j health check failed: %s", exc)
         return "unreachable"
-
-
+ 
+ 
 def _check_gemma() -> str:
     if not settings.GEMMA4_BASE_URL:
         return "not_configured"
@@ -48,22 +48,22 @@ def _check_gemma() -> str:
     except Exception as exc:
         logger.warning("Gemma health check failed: %s", exc)
         return "unreachable"
-
-
+ 
+ 
 @router.get("/health", response_model=HealthResponse, tags=["health"])
 def health_check():
     db_status = "ok" if check_db_health() else "unreachable"
     redis_status = _check_redis()
     gemma_status = _check_gemma()
     neo4j_status = _check_neo4j()
-
+ 
     # neo4j is best-effort (degradation-safe) so it never drags overall health down.
     overall = (
         "ok"
         if db_status == "ok" and redis_status == "ok"
         else "degraded"
     )
-
+ 
     return HealthResponse(
         status=overall,
         api="ok",

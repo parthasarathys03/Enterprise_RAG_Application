@@ -93,7 +93,8 @@ async def graph_status():
         com = node_counts.get("communities", 0)
         message = (
             f"Connected to Neo4j Aura. Graph contains {d} documents, "
-            f"{e} entities, {c} chunks, {r} relationships, {com} communities."
+            f"{e} entities, {r} relationships, {com} communities "
+            f"(legacy chunk nodes: {c})."
         )
 
     return GraphStatusResponse(
@@ -142,9 +143,10 @@ async def graph_search(
 ):
     """Run a multi-hop entity search against the Neo4j graph.
 
-    Extracts entities from the query, finds graph chunks that MENTION them,
-    then traverses RELATES_TO edges up to `hops` steps to find related chunks
-    in other documents. Returns raw graph hits with hop_distance for inspection.
+    Extracts entities from the query, finds the chunks (pg_ids) that mention them
+    via MENTIONED_IN, then traverses entity→entity relationship edges up to `hops`
+    steps to reach related entities in other documents and returns their chunks.
+    Returns raw graph hits with hop_distance for inspection.
 
     Useful for testing whether the graph store is populated and correctly
     connecting entities across documents.
@@ -205,13 +207,18 @@ async def graph_search(
     )
 
 
-@router.post("/rebuild/{document_id}", response_model=RebuildResponse, summary="Clear and stage graph rebuild for a document")
+@router.post("/rebuild/{document_id}", response_model=RebuildResponse, summary="Rebuild the entity graph for a document from its stored chunks")
 async def rebuild_document_graph(document_id: str):
-    """Clear the entity graph for a document so the next ingestion re-builds it.
+    """Rebuild this document's entity graph straight from its already-stored
+    Postgres chunks — no re-upload/re-parse needed.
 
-    Clears all Chunk nodes for the document in Neo4j and decrements
-    shared RELATES_TO edge weights. On next ingestion the graph stage
-    will repopulate the nodes with fresh entity extraction.
+    Use this when the graph stage silently failed to persist during the
+    original ingestion (e.g. a dropped Neo4j connection mid-run left the
+    ingestion log reporting success while nothing actually landed in Neo4j),
+    or after fixing a graph-building bug and wanting existing documents to
+    pick it up. Clears this document's prior graph contribution first (without
+    touching entities other documents still share), then re-extracts and
+    re-writes, then verifies the write against Neo4j directly.
     """
     if not settings.NEO4J_ENABLED:
         raise HTTPException(
@@ -232,16 +239,26 @@ async def rebuild_document_graph(document_id: str):
         )
 
     try:
-        await asyncio.to_thread(graph_service.clear_document_graph, document_id)
-        await asyncio.to_thread(graph_service.ensure_schema)
+        from app.services.graph_build_service import rebuild_graph_for_document
+        counts = await asyncio.to_thread(rebuild_graph_for_document, document_id)
+
+        if counts.get("error"):
+            raise HTTPException(status_code=404, detail=counts["error"])
+
         return RebuildResponse(
             document_id=document_id,
-            status="cleared",
+            status="rebuilt",
             message=(
-                f"Graph nodes for document '{document_id}' cleared. "
-                "Re-ingest the document via the ingestion API to rebuild the graph."
+                f"Graph rebuilt for document '{document_id}': "
+                f"{counts.get('chunks_processed', 0)} chunks written, "
+                f"{counts.get('entities_total', 0)} entities, "
+                f"{counts.get('relationships_total', 0)} relationships, "
+                f"{counts.get('chunks_failed_to_write', 0)} chunks failed to write, "
+                f"{counts.get('verified_entities', 0)} entities verified present in Neo4j."
             ),
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.error("Graph rebuild failed for %s: %s", document_id, exc)
         raise HTTPException(status_code=500, detail=f"Graph rebuild failed: {exc}")

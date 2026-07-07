@@ -80,6 +80,14 @@ class RetrievedChunk:
     # _query_table_store(). Synthesis uses this to render the matched rows
     # instead of a generic head-of-table slice.
     is_child_match: bool = False
+    # True when this chunk was found via entity-graph reasoning (GraphRAG local
+    # search / graph_expanded_chunks), not plain ANN. balanced_pool() exempts
+    # these from its per-store raw-cosine-distance cap — a chunk the graph
+    # correctly identified as relevant via a shared entity can have arbitrarily
+    # poor embedding similarity to the query text (e.g. a transcript aside that
+    # never restates the query's wording) and would otherwise be silently
+    # dropped before the reranker ever saw it.
+    from_graph: bool = False
 
 
 def retrieve(
@@ -189,7 +197,15 @@ def _run_store_query(store_key, query_fn, query_embedding, document_types, docum
 def balanced_pool(results: list, per_store_cap: int = 8) -> list:
     """Take the closest `per_store_cap` chunks from EACH store_type so no store
     is starved by another store's (incomparable) raw cosine distances. Dedups
-    by chunk_id; returns the union sorted by distance ascending."""
+    by chunk_id; returns the union sorted by distance ascending.
+
+    Chunks with `from_graph=True` are exempt from the cap — they were surfaced
+    by entity-graph reasoning (a shared entity/relationship connects them to
+    the query), which is an independent, often more precise signal than raw
+    embedding similarity. Capping purely by cosine distance could silently drop
+    a graph-identified chunk before the reranker ever sees it, defeating the
+    reason the graph search ran in the first place.
+    """
     by_store: dict[str, list] = {}
     for c in results:
         by_store.setdefault(c.store_type, []).append(c)
@@ -197,7 +213,10 @@ def balanced_pool(results: list, per_store_cap: int = 8) -> list:
     pool: list = []
     seen: set = set()
     for chunks in by_store.values():
-        for c in sorted(chunks, key=lambda x: x.distance)[:per_store_cap]:
+        graph_chunks = [c for c in chunks if getattr(c, "from_graph", False)]
+        ann_chunks = [c for c in chunks if not getattr(c, "from_graph", False)]
+        capped = sorted(ann_chunks, key=lambda x: x.distance)[:per_store_cap] + graph_chunks
+        for c in sorted(capped, key=lambda x: x.distance):
             if c.chunk_id in seen:
                 continue
             seen.add(c.chunk_id)
@@ -300,6 +319,7 @@ def graph_expanded_chunks(
                     )
                     for c in doc_chunks:
                         if c.chunk_id not in seen_chunk_ids:
+                            c.from_graph = True
                             seen_chunk_ids.add(c.chunk_id)
                             present_docs.add(c.document_id)
                             hop_chunks.append(c)
@@ -316,6 +336,7 @@ def graph_expanded_chunks(
                 )
                 for c in doc_chunks:
                     if c.chunk_id not in seen_chunk_ids and c.document_id not in present_docs:
+                        c.from_graph = True
                         seen_chunk_ids.add(c.chunk_id)
                         present_docs.add(c.document_id)
                         hop_chunks.append(c)
@@ -405,6 +426,7 @@ def graphrag_local_chunks(
                 continue
             for c in rows:
                 c.distance = 1.0 - scores.get(c.chunk_id, 0.5)
+                c.from_graph = True
                 chunks.append(c)
 
         logger.info("graphrag local: %d graph hits → %d hydrated chunks", len(hits), len(chunks))
