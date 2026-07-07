@@ -303,8 +303,10 @@ def delete_document(document_id: str):
     Cascade deletes all store records (FK ON DELETE CASCADE handles child rows).
     Also removes ALL files for this document from Supabase Storage:
     the original PDF and every image/table-crop asset stored in image_store.
+    Also clears Neo4j graph data.
     """
     from app.services.supabase_storage import delete_files
+    from app.services import graph_service
 
     with get_db() as conn:
         with conn.cursor() as cur:
@@ -345,6 +347,14 @@ def delete_document(document_id: str):
                     "Could not delete asset files from bucket %s for document %s: %s",
                     bucket, document_id, exc,
                 )
+
+    # Clear Neo4j graph data for this document
+    graph_service.clear_document_graph(document_id)
+    try:
+        from app.services.graph_build_service import _signal_community_recompute
+        _signal_community_recompute(document_id)
+    except Exception as exc:
+        logger.warning("Failed to signal community recompute for %s: %s", document_id, exc)
 
     # Delete DB row — FK ON DELETE CASCADE cleans all child tables
     with get_db() as conn:

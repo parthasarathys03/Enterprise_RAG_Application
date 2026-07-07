@@ -817,6 +817,11 @@ def clear_document_graph(document_id: str) -> None:
                 "MATCH (c:Chunk {document_id: $doc_id}) DETACH DELETE c",
                 doc_id=document_id,
             )
+            # 7. Delete the Document node itself.
+            session.run(
+                "MATCH (d:Document {id: $doc_id}) DETACH DELETE d",
+                doc_id=document_id,
+            )
         logger.debug("[%s] clear_document_graph done (%d entities touched)", document_id, len(touched_keys))
     except Exception as exc:
         logger.warning("[%s] clear_document_graph failed (non-fatal): %s", document_id, exc)
