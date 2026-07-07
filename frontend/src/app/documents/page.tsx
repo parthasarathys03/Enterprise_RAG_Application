@@ -13,7 +13,6 @@ const TYPE_FILTERS = [
   { value: "policy", label: "Policy" },
   { value: "financial", label: "Financial" },
   { value: "legal", label: "Legal" },
-  { value: "entity", label: "Entity" },
   { value: "research", label: "Research" },
 ];
 

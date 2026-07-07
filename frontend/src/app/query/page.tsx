@@ -893,70 +893,6 @@ function QueryTimeline({ synthesisInfo, embeddingModel, rerankerName }: {
   );
 }
 
-// ── Static pipeline (shown in every completed answer) ─────────────────────────
-
-const STAGE_STYLE: Record<string, { bg: string; border: string; numBg: string; label: string; dot: string; short: string }> = {
-  embed:     { bg: "bg-blue-500/10",   border: "border-blue-500/30",   numBg: "bg-blue-500/20",   label: "text-blue-400",   dot: "bg-blue-500",   short: "Embedding"  },
-  retrieve:  { bg: "bg-cyan-500/10",   border: "border-cyan-500/30",   numBg: "bg-cyan-500/20",   label: "text-cyan-400",   dot: "bg-cyan-500",   short: "Retrieval"  },
-  rerank:    { bg: "bg-amber-500/10",  border: "border-amber-500/30",  numBg: "bg-amber-500/20",  label: "text-amber-400",  dot: "bg-amber-500",  short: "Re-ranking" },
-  synthesize:{ bg: "bg-violet-500/10", border: "border-violet-500/30", numBg: "bg-violet-500/20", label: "text-violet-400", dot: "bg-violet-500", short: "Synthesis"  },
-};
-
-function StaticPipeline({ synthesisInfo, embeddingModel, rerankerName }: {
-  synthesisInfo?: SynthesisInfo | null;
-  embeddingModel: string;
-  rerankerName: string;
-}) {
-  const PIPELINE_STAGES = buildPipelineStages(embeddingModel, rerankerName);
-  return (
-    <div className="py-3 border-b border-gray-200/70 dark:border-gray-700/30">
-      <p className="text-[11px] font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-3">
-        Processing pipeline
-      </p>
-      <div className="flex items-stretch overflow-x-auto pb-1 gap-0">
-        {PIPELINE_STAGES.map((stage, idx) => {
-          const s = STAGE_STYLE[stage.id];
-          const model = stage.id === "synthesize"
-            ? (synthesisInfo?.model || stage.model)
-            : stage.model;
-          return (
-            <div key={stage.id} className="flex items-center flex-shrink-0">
-              {/* Stage card */}
-              <div className={cn("flex flex-col gap-2 px-4 py-3 rounded-xl border-2 w-[155px]", s.bg, s.border)}>
-                {/* Number badge */}
-                <span className={cn(
-                  "inline-flex items-center justify-center w-6 h-6 rounded-full text-[10px] font-bold self-start",
-                  s.numBg, s.label
-                )}>
-                  {idx + 1}
-                </span>
-                {/* Stage label */}
-                <span className={cn("text-[13px] font-bold leading-tight", s.label)}>{s.short}</span>
-                {/* Model name */}
-                {model && (
-                  <div className={cn("flex items-center gap-1.5 px-2 py-1 rounded-md", s.numBg)}>
-                    <div className={cn("w-1.5 h-1.5 rounded-full flex-shrink-0", s.dot)} />
-                    <span className={cn("text-[10px] font-mono font-medium truncate", s.label)}>
-                      {model}
-                    </span>
-                  </div>
-                )}
-              </div>
-              {/* Arrow connector */}
-              {idx < PIPELINE_STAGES.length - 1 && (
-                <div className="flex items-center flex-shrink-0 px-1.5 self-center">
-                  <div className="w-4 h-0.5 bg-gray-300 dark:bg-gray-600 rounded-full" />
-                  <ChevronRight className="h-4 w-4 text-gray-400 dark:text-gray-500 -ml-1" />
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
 // ── Confidence badge (click to expand full weighted breakdown) ──────────────────
 
 function ConfidenceBadge({
@@ -1617,8 +1553,6 @@ function DocumentChat({
                           )}
                         </div>
                       )}
-                      {/* Pipeline stages — always shown as completed */}
-                      <StaticPipeline synthesisInfo={msg.synthesisInfo} embeddingModel={embeddingModel} rerankerName={rerankerName} />
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex items-start gap-3">
                           <ConfidenceBadge confidence={msg.confidence} breakdown={msg.confidenceBreakdown} />
