@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.core.logging import setup_logging
-from app.api.routes import health, ingestion, documents, query, chats
+from app.api.routes import health, ingestion, documents, query, chats, graph as graph_routes
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -44,9 +44,26 @@ async def lifespan(app: FastAPI):
     loop.set_default_executor(pool)
     logger.info("Query thread pool ready (%d threads pre-created)", _QUERY_THREAD_POOL_SIZE)
 
+    # Ensure Neo4j GraphRAG schema (constraints + indexes) on startup.
+    # Idempotent: no-op when graph is disabled or unavailable.
+    if settings.NEO4J_ENABLED:
+        try:
+            from app.services import graph_service
+            graph_service.ensure_schema()
+            logger.info("Neo4j GraphRAG schema initialization attempted")
+        except Exception as _schema_exc:
+            logger.warning("Neo4j schema init failed (non-fatal): %s", _schema_exc)
+
     yield
 
     pool.shutdown(wait=False)
+
+    # Close Neo4j driver on shutdown
+    try:
+        from app.services import graph_service
+        graph_service.close()
+    except Exception:
+        pass
 
 
 app = FastAPI(
@@ -71,6 +88,7 @@ app.include_router(ingestion.router, prefix="/api/v1/ingest", tags=["ingestion"]
 app.include_router(documents.router, prefix="/api/v1/documents", tags=["documents"])
 app.include_router(query.router, prefix="/api/v1", tags=["query"])
 app.include_router(chats.router, prefix="/api/v1/chats", tags=["chats"])
+app.include_router(graph_routes.router, prefix="/api/v1/graph", tags=["graph"])
 
 
 @app.get("/", include_in_schema=False)

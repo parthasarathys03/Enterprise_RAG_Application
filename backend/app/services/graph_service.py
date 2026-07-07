@@ -44,13 +44,20 @@ def _get_driver():
         from neo4j import GraphDatabase
         _driver = GraphDatabase.driver(
             settings.NEO4J_URI,
-            auth=(settings.NEO4J_USER, settings.NEO4J_PASSWORD),
+            auth=(settings.NEO4J_USERNAME, settings.NEO4J_PASSWORD),
         )
         return _driver
     except Exception as exc:
         logger.warning("Neo4j driver init failed (%s) — graph features disabled", exc)
         _driver_failed = True
         return None
+
+
+def _session(drv):
+    """Open a session, specifying database when NEO4J_DATABASE is set (required for Aura)."""
+    if settings.NEO4J_DATABASE:
+        return drv.session(database=settings.NEO4J_DATABASE)
+    return drv.session()
 
 
 def is_available() -> bool:
@@ -72,7 +79,7 @@ def upsert_document(doc_id: str, filename: str, doc_type: str) -> None:
     if drv is None or not doc_id:
         return
     try:
-        with drv.session() as session:
+        with _session(drv) as session:
             session.run(
                 "MERGE (d:Document {id: $id}) "
                 "SET d.filename = $filename, d.doc_type = $doc_type",
@@ -98,7 +105,7 @@ def upsert_entities(doc_id: str, entities: list[dict]) -> None:
     if not rows:
         return
     try:
-        with drv.session() as session:
+        with _session(drv) as session:
             session.run(
                 """
                 MERGE (d:Document {id: $doc_id})
@@ -130,7 +137,7 @@ def related_documents(entity_names: list[str], exclude_doc_id: str | None = None
     if not keys:
         return []
     try:
-        with drv.session() as session:
+        with _session(drv) as session:
             result = session.run(
                 """
                 MATCH (e:Entity)<-[m:MENTIONS]-(d:Document)
@@ -171,7 +178,7 @@ def ensure_schema() -> None:
     if drv is None:
         return
     try:
-        with drv.session() as session:
+        with _session(drv) as session:
             # Entity uniqueness (already used by legacy upsert_entities)
             session.run(
                 "CREATE CONSTRAINT entity_key_unique IF NOT EXISTS "
@@ -229,7 +236,7 @@ def upsert_chunk_graph(
     chunk_node_id = f"{document_id}:{store}:{chunk_index}"
 
     try:
-        with drv.session() as session:
+        with _session(drv) as session:
             # 1. MERGE Chunk node + link Document → Chunk
             session.run(
                 """
@@ -351,7 +358,7 @@ def fetch_entity_graph() -> tuple[list, list]:
     try:
         nodes: list[str] = []
         edges: list[tuple] = []
-        with drv.session() as session:
+        with _session(drv) as session:
             # All entity keys
             result = session.run("MATCH (e:Entity) RETURN e.key AS key")
             for record in result:
@@ -397,7 +404,7 @@ def write_communities(
         return
 
     try:
-        with drv.session() as session:
+        with _session(drv) as session:
             # Collect unique community ids
             community_ids = set(assignments.values())
 
@@ -467,33 +474,35 @@ def write_communities(
 
 def local_neighborhood(
     entity_keys: list[str],
-    hops: int = 1,
-    limit: int = 20,
+    hops: int = 2,
+    limit: int = 40,
 ) -> list[dict]:
-    """Return chunks that MENTION seed entities + 1-hop RELATES_TO neighbours.
+    """Return chunks that MENTION seed entities + N-hop RELATES_TO neighbours.
 
-    Returns list of {pg_id, document_id, store, score} where score is
-    1/(1+hop_distance) — closer chunks score higher. Returns [] on failure.
+    Supports up to 3 hops. Returns list of {pg_id, document_id, store, score,
+    hop_distance} where score = 1/(1+hop_distance) — closer chunks score higher.
+    Returns [] on failure.
     """
     drv = _get_driver()
     if drv is None or not entity_keys:
         return []
     try:
         results: list[dict] = []
-        with drv.session() as session:
-            # Seed entity chunks (hop 0)
+        seen_pg_ids: set[str] = set()
+
+        with _session(drv) as session:
+            # Hop 0: seed entity chunks
             result = session.run(
                 """
                 MATCH (e:Entity)<-[:MENTIONS]-(c:Chunk)
                 WHERE e.key IN $keys
                 RETURN c.pg_id AS pg_id, c.document_id AS document_id,
-                       c.store AS store, 1.0 AS score
+                       c.store AS store, 0 AS hop_distance
                 LIMIT $limit
                 """,
                 keys=entity_keys,
                 limit=limit,
             )
-            seen_pg_ids: set[str] = set()
             for record in result:
                 pg_id = record["pg_id"]
                 if not pg_id or pg_id in seen_pg_ids:
@@ -503,22 +512,22 @@ def local_neighborhood(
                     "pg_id": pg_id,
                     "document_id": record["document_id"],
                     "store": record["store"],
-                    "score": float(record["score"] or 1.0),
+                    "score": 1.0,
+                    "hop_distance": 0,
                 })
 
-            if hops >= 1:
-                # 1-hop: entities connected via RELATES_TO to seed entities
-                result = session.run(
-                    """
-                    MATCH (e:Entity)-[:RELATES_TO]-(neighbour:Entity)<-[:MENTIONS]-(c:Chunk)
-                    WHERE e.key IN $keys
-                    RETURN c.pg_id AS pg_id, c.document_id AS document_id,
-                           c.store AS store, 0.5 AS score
-                    LIMIT $limit
-                    """,
-                    keys=entity_keys,
-                    limit=limit,
-                )
+            # Hops 1..N: traverse RELATES_TO edges to neighbour entities
+            for hop in range(1, min(hops, 3) + 1):
+                rel_pattern = "-[:RELATES_TO]-" * hop
+                cypher = f"""
+                MATCH (e:Entity){rel_pattern}(neighbour:Entity)<-[:MENTIONS]-(c:Chunk)
+                WHERE e.key IN $keys
+                RETURN c.pg_id AS pg_id, c.document_id AS document_id,
+                       c.store AS store, {hop} AS hop_distance
+                LIMIT $limit
+                """
+                result = session.run(cypher, keys=entity_keys, limit=limit)
+                hop_score = 1.0 / (1.0 + hop)
                 for record in result:
                     pg_id = record["pg_id"]
                     if not pg_id or pg_id in seen_pg_ids:
@@ -528,7 +537,8 @@ def local_neighborhood(
                         "pg_id": pg_id,
                         "document_id": record["document_id"],
                         "store": record["store"],
-                        "score": float(record["score"] or 0.5),
+                        "score": hop_score,
+                        "hop_distance": hop,
                     })
 
         results.sort(key=lambda x: x["score"], reverse=True)
@@ -548,7 +558,7 @@ def top_communities(limit: int = 10) -> list[dict]:
     if drv is None:
         return []
     try:
-        with drv.session() as session:
+        with _session(drv) as session:
             result = session.run(
                 """
                 MATCH (com:Community)
@@ -582,7 +592,7 @@ def communities_by_embedding(query_emb: list, limit: int = 8) -> list[dict]:
     if drv is None:
         return []
     try:
-        with drv.session() as session:
+        with _session(drv) as session:
             result = session.run(
                 """
                 MATCH (com:Community)
@@ -643,7 +653,7 @@ def clear_document_graph(document_id: str) -> None:
     if drv is None or not document_id:
         return
     try:
-        with drv.session() as session:
+        with _session(drv) as session:
             # Decrement RELATES_TO weight for edges sourced from this doc
             session.run(
                 """
@@ -665,3 +675,63 @@ def clear_document_graph(document_id: str) -> None:
         logger.debug("[%s] clear_document_graph done", document_id)
     except Exception as exc:
         logger.warning("[%s] clear_document_graph failed (non-fatal): %s", document_id, exc)
+
+
+def get_graph_stats() -> dict:
+    """Return counts of Entity, Chunk, Document, and Community nodes.
+    Used by the /graph/status endpoint. Returns zeroed dict on failure.
+    """
+    drv = _get_driver()
+    if drv is None:
+        return {"entities": 0, "chunks": 0, "documents": 0, "communities": 0, "relationships": 0}
+    try:
+        with _session(drv) as session:
+            counts = {}
+            for label in ["Entity", "Chunk", "Document", "Community"]:
+                result = session.run(f"MATCH (n:{label}) RETURN count(n) AS cnt")
+                record = result.single()
+                counts[label.lower() + "s"] = record["cnt"] if record else 0
+            # Count RELATES_TO edges
+            result = session.run("MATCH ()-[r:RELATES_TO]->() RETURN count(r) AS cnt")
+            record = result.single()
+            counts["relationships"] = record["cnt"] if record else 0
+        return counts
+    except Exception as exc:
+        logger.warning("get_graph_stats failed (non-fatal): %s", exc)
+        return {"entities": 0, "chunks": 0, "documents": 0, "communities": 0, "relationships": 0}
+
+
+def list_entities(limit: int = 50, offset: int = 0) -> list[dict]:
+    """Return a page of Entity nodes for graph inspection.
+    Returns [] on failure.
+    """
+    drv = _get_driver()
+    if drv is None:
+        return []
+    try:
+        with _session(drv) as session:
+            result = session.run(
+                """
+                MATCH (e:Entity)
+                OPTIONAL MATCH (e)<-[:MENTIONS]-(d:Document)
+                WITH e, count(DISTINCT d) AS doc_count
+                RETURN e.key AS key, e.name AS name, e.type AS type,
+                       e.description AS description, doc_count
+                ORDER BY doc_count DESC, e.key
+                SKIP $offset LIMIT $limit
+                """,
+                limit=limit, offset=offset,
+            )
+            return [
+                {
+                    "key": r["key"],
+                    "name": r["name"],
+                    "type": r["type"],
+                    "description": r["description"] or "",
+                    "doc_count": r["doc_count"],
+                }
+                for r in result
+            ]
+    except Exception as exc:
+        logger.warning("list_entities failed (non-fatal): %s", exc)
+        return []
