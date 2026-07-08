@@ -518,6 +518,13 @@ async def query_documents_stream(req: QueryRequest):
     """SSE streaming variant — emits token deltas then a final metadata event.
     The frontend uses this for real-time display; /query returns a full JSON object.
 
+    IMPORTANT: ALL blocking work (retrieval, graph expansion, reranking) is now
+    performed INSIDE the async generator body, after an initial heartbeat event is
+    yielded.  This causes FastAPI to flush HTTP 200 headers to the client on the
+    very first yield, establishing the SSE connection before any slow work begins.
+    Without this, headers were only sent after all pre-stream work completed (~30 s),
+    causing the Next.js proxy's AbortController to fire before the backend responded.
+
     When AGENTIC_RAG_ENABLED=True:
     - Before token streaming, stage events are emitted:
       {"type":"stage","stage":"raven"|"hybrid"|"spyder","loop":n,"detail":{...}}
@@ -539,53 +546,57 @@ async def query_documents_stream(req: QueryRequest):
         if invalid:
             raise HTTPException(status_code=400, detail=f"Invalid document_types: {sorted(invalid)}")
 
-    agentic_stats: Optional[dict] = None
-
     if settings.AGENTIC_RAG_ENABLED:
         # ── Agentic path ──────────────────────────────────────────────────────
         from app.services.agents import agentic_pipeline
 
-        # Stage events queue: on_stage callback deposits events here;
-        # the SSE generator drains them before streaming tokens.
-        stage_events: list = []
+        async def _stream_agentic_full():
+            # Emit heartbeat immediately so HTTP headers are flushed to the
+            # client before the pipeline blocks on retrieval.
+            yield f"data: {_json.dumps({'type': 'status', 'stage': 'retrieving', 'message': 'Searching documents...'})}\n\n"
 
-        async def on_stage(stage_name: str, detail: dict) -> None:
-            loop_n = detail.get("loop", 0)
-            stage_events.append({"type": "stage", "stage": stage_name, "loop": loop_n, "detail": detail})
+            # Stage events queue: on_stage callback deposits events here;
+            # the SSE generator drains them before streaming tokens.
+            stage_events: list = []
 
-        try:
-            final_chunks, agentic_stats = await agentic_pipeline.run(
-                query=req.query,
-                document_types=req.document_types,
-                document_id=req.document_id,
-                top_k=req.top_k,
-                use_reranker=req.use_reranker,
-                on_stage=on_stage,
-                table_filters=_to_table_filters(req.table_filters),
-                enable_hybrid=req.enable_hybrid,
-                enable_graphrag=req.enable_graphrag,
-            )
-        except Exception as e:
-            logger.exception("Agentic pipeline failed (stream)")
-            raise HTTPException(status_code=500, detail=f"Agentic pipeline failed: {e}")
+            async def on_stage(stage_name: str, detail: dict) -> None:
+                loop_n = detail.get("loop", 0)
+                ev = {"type": "stage", "stage": stage_name, "loop": loop_n, "detail": detail}
+                stage_events.append(ev)
 
-        if not final_chunks:
-            async def _no_docs_agentic():
+            try:
+                final_chunks, agentic_stats = await agentic_pipeline.run(
+                    query=req.query,
+                    document_types=req.document_types,
+                    document_id=req.document_id,
+                    top_k=req.top_k,
+                    use_reranker=req.use_reranker,
+                    on_stage=on_stage,
+                    table_filters=_to_table_filters(req.table_filters),
+                    enable_hybrid=req.enable_hybrid,
+                    enable_graphrag=req.enable_graphrag,
+                )
+            except Exception as e:
+                logger.exception("Agentic pipeline failed (stream)")
+                yield f"data: {_json.dumps({'type': 'error', 'message': f'Agentic pipeline failed: {e}'})}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+            # Flush any queued stage events
+            for ev in stage_events:
+                yield f"data: {_json.dumps(ev)}\n\n"
+
+            if not final_chunks:
                 yield f"data: {_json.dumps({'type': 'token', 'text': 'No relevant documents found. Please upload relevant documents or try a broader query.'})}\n\n"
                 yield f"data: {_json.dumps({'type': 'done', 'citations': [], 'confidence': 0.0, 'retrieval_stats': {'total_retrieved': 0, 'after_reranking': 0, 'stores_searched': []}, 'query': req.query, 'processing_time_seconds': round(time.time() - start, 2), 'agentic_stats': agentic_stats})}\n\n"
                 yield "data: [DONE]\n\n"
-            return StreamingResponse(_no_docs_agentic(), media_type="text/event-stream", headers=_SSE_HEADERS)
+                return
 
-        stores_searched = list({c.store_type for c in final_chunks})
-        pool_size = len(final_chunks)
-        total_retrieved = len(final_chunks)
-        bucket = settings.SUPABASE_STORAGE_BUCKET
-        citations = [_citation_from_chunk(c, bucket) for c in final_chunks]
-
-        async def _stream_agentic():
-            # Emit all queued stage events first (pre-synthesis progress)
-            for ev in stage_events:
-                yield f"data: {_json.dumps(ev)}\n\n"
+            stores_searched = list({c.store_type for c in final_chunks})
+            pool_size = len(final_chunks)
+            total_retrieved = len(final_chunks)
+            bucket = settings.SUPABASE_STORAGE_BUCKET
+            citations = [_citation_from_chunk(c, bucket) for c in final_chunks]
 
             synthesis_ok = True
             try:
@@ -631,49 +642,60 @@ async def query_documents_stream(req: QueryRequest):
             yield f"data: {_json.dumps(done_payload)}\n\n"
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(_stream_agentic(), media_type="text/event-stream", headers=_SSE_HEADERS)
+        return StreamingResponse(_stream_agentic_full(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
     else:
-        # ── Classic path (unchanged) ──────────────────────────────────────────
-        try:
-            retrieved = await asyncio.to_thread(
-                _classic_retrieve_fn(),
-                query=req.query,
-                document_types=req.document_types,
-                document_id=req.document_id,
-                top_k_per_store=10,
-                table_filters=_to_table_filters(req.table_filters),
-            )
-        except Exception as e:
-            logger.exception("Retrieval failed (stream)")
-            raise HTTPException(status_code=500, detail=f"Retrieval failed: {e}")
+        # ── Classic path ──────────────────────────────────────────────────────
+        # ALL blocking work (retrieve, graph-expand, rerank, structured query)
+        # is performed INSIDE the generator, after the initial heartbeat yield.
+        # This lets FastAPI flush HTTP 200 + SSE headers to the client immediately,
+        # preventing the Next.js proxy's 180 s AbortController from firing while
+        # the backend is still in the pipeline.
 
-        if not retrieved:
-            async def _no_docs():
+        async def _stream():
+            # ── 1. Heartbeat — establish the SSE connection before any blocking work ──
+            yield f"data: {_json.dumps({'type': 'status', 'stage': 'retrieving', 'message': 'Searching documents...'})}\n\n"
+
+            # ── 2. Retrieval ──────────────────────────────────────────────────
+            try:
+                _t = time.time()
+                retrieved = await asyncio.to_thread(
+                    _classic_retrieve_fn(),
+                    query=req.query,
+                    document_types=req.document_types,
+                    document_id=req.document_id,
+                    top_k_per_store=10,
+                    table_filters=_to_table_filters(req.table_filters),
+                )
+                logger.info("STAGE retrieve (stream): %.2fs (%d chunks)", time.time() - _t, len(retrieved))
+            except Exception as e:
+                logger.exception("Retrieval failed (stream)")
+                yield f"data: {_json.dumps({'type': 'error', 'message': f'Retrieval failed: {e}'})}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+            if not retrieved:
                 yield f"data: {_json.dumps({'type': 'token', 'text': 'No relevant documents found. Please upload relevant documents or try a broader query.'})}\n\n"
                 yield f"data: {_json.dumps({'type': 'done', 'citations': [], 'confidence': 0.0, 'retrieval_stats': {'total_retrieved': 0, 'after_reranking': 0, 'stores_searched': []}, 'query': req.query, 'processing_time_seconds': round(time.time() - start, 2)})}\n\n"
                 yield "data: [DONE]\n\n"
-            return StreamingResponse(_no_docs(), media_type="text/event-stream", headers=_SSE_HEADERS)
+                return
 
-        # ── GraphRAG routing (stream path) ────────────────────────────────────
-        stream_graph_mode = "none"
-        stream_graph_expanded = 0
-        stream_global_answer: Optional[dict] = None
+            # ── 3. GraphRAG routing ───────────────────────────────────────────
+            stream_graph_mode = "none"
+            stream_graph_expanded = 0
 
-        if settings.GRAPHRAG_ENABLED and not req.document_id:
-            try:
-                from app.services import graph_service as _gs_stream
-                if _gs_stream.is_available():
-                    from app.services.graphrag_retriever import route_graphrag as _rg
-                    stream_graph_mode = await asyncio.to_thread(_rg, req.query)
-            except Exception as _sgr_exc:
-                logger.warning("GraphRAG routing (stream) failed: %s", _sgr_exc)
+            if settings.GRAPHRAG_ENABLED and not req.document_id:
+                try:
+                    from app.services import graph_service as _gs_stream
+                    if _gs_stream.is_available():
+                        from app.services.graphrag_retriever import route_graphrag as _rg
+                        stream_graph_mode = await asyncio.to_thread(_rg, req.query)
+                except Exception as _sgr_exc:
+                    logger.warning("GraphRAG routing (stream) failed: %s", _sgr_exc)
 
-        if stream_graph_mode == "global":
-            try:
-                from app.services.graphrag_retriever import global_search as _global_s
-
-                async def _stream_global():
+            if stream_graph_mode == "global":
+                try:
+                    from app.services.graphrag_retriever import global_search as _global_s
                     try:
                         _ga = await _global_s(req.query, max_communities=settings.GRAPHRAG_GLOBAL_MAX_COMMUNITIES)
                         answer_text = _ga.get("answer", "") if _ga else ""
@@ -703,112 +725,105 @@ async def query_documents_stream(req: QueryRequest):
                         yield f"data: {_json.dumps({'type': 'token', 'text': 'Global graph search failed — please try again.'})}\n\n"
                         yield f"data: {_json.dumps({'type': 'done', 'citations': [], 'confidence': 0.0, 'retrieval_stats': {}, 'query': req.query, 'processing_time_seconds': round(time.time() - start, 2)})}\n\n"
                         yield "data: [DONE]\n\n"
+                    return
+                except Exception as _g_imp_exc:
+                    logger.warning("GraphRAG global stream import failed: %s", _g_imp_exc)
 
-                return StreamingResponse(_stream_global(), media_type="text/event-stream", headers=_SSE_HEADERS)
+            elif stream_graph_mode == "local":
+                try:
+                    graph_chunks_s = await asyncio.to_thread(
+                        retriever_service.graphrag_local_chunks,
+                        req.query, req.document_types,
+                    )
+                    if graph_chunks_s:
+                        existing_ids_s = {c.chunk_id for c in retrieved}
+                        new_s = [c for c in graph_chunks_s if c.chunk_id not in existing_ids_s]
+                        retrieved.extend(new_s)
+                        stream_graph_expanded = len(new_s)
+                except Exception as _sl_exc:
+                    logger.warning("GraphRAG local (stream) failed: %s", _sl_exc)
 
-            except Exception as _g_imp_exc:
-                logger.warning("GraphRAG global stream import failed: %s", _g_imp_exc)
+            if stream_graph_mode == "none" and not req.document_id:
+                try:
+                    extra = await asyncio.to_thread(
+                        retriever_service.graph_expanded_chunks,
+                        req.query, retrieved,
+                        document_types=req.document_types,
+                    )
+                    if extra:
+                        retrieved.extend(extra)
+                        stream_graph_expanded = len(extra)
+                except Exception as e:
+                    logger.warning("Graph expansion skipped: %s", e)
 
-        elif stream_graph_mode == "local":
-            try:
-                graph_chunks_s = await asyncio.to_thread(
-                    retriever_service.graphrag_local_chunks,
-                    req.query, req.document_types,
-                )
-                if graph_chunks_s:
-                    existing_ids_s = {c.chunk_id for c in retrieved}
-                    new_s = [c for c in graph_chunks_s if c.chunk_id not in existing_ids_s]
-                    retrieved.extend(new_s)
-                    stream_graph_expanded = len(new_s)
-            except Exception as _sl_exc:
-                logger.warning("GraphRAG local (stream) failed: %s", _sl_exc)
-
-        if stream_graph_mode == "none" and not req.document_id:
-            try:
-                extra = await asyncio.to_thread(
-                    retriever_service.graph_expanded_chunks,
-                    req.query, retrieved,
-                    document_types=req.document_types,
-                )
-                if extra:
-                    retrieved.extend(extra)
-                    stream_graph_expanded = len(extra)
-            except Exception as e:
-                logger.warning("Graph expansion skipped: %s", e)
-
-        final_chunks, pool_size = await asyncio.to_thread(
-            _rank_chunks, req.query, retrieved, req.top_k, req.use_reranker
-        )
-        stores_searched = list({c.store_type for c in retrieved})
-        bucket = settings.SUPABASE_STORAGE_BUCKET
-        citations = [_citation_from_chunk(c, bucket) for c in final_chunks]
-
-    # ── Structured table query (Phase 2, additive) — same as /query ─────────
-    structured_result = await asyncio.to_thread(_try_structured_query, req)
-    synthesis_query = req.query
-    if structured_result is not None:
-        synthesis_query = f"{_format_structured_fact(structured_result)}\n\n{req.query}"
-
-    async def _stream():
-        # Python async generators forbid `yield` inside `finally` (SyntaxError).
-        # Use a flag instead so the done event is always sent after try/except.
-        synthesis_ok = True
-        answer_parts: list[str] = []
-        # Announce synthesis start so the frontend can display model metadata
-        # before the first token arrives.
-        yield f"data: {_json.dumps({'type': 'synthesis_start', 'model': settings.GEMMA4_MODEL_NAME, 'max_tokens': settings.GEMMA4_MAX_TOKENS, 'chunks_used': len(final_chunks), 'stores_searched': stores_searched, 'graph_mode': stream_graph_mode, 'graph_expanded': stream_graph_expanded})}\n\n"
-        try:
-            async for token in synthesis_service.synthesize_stream(synthesis_query, final_chunks):
-                answer_parts.append(token)
-                yield f"data: {_json.dumps({'type': 'token', 'text': token})}\n\n"
-        except Exception:
-            logger.exception("Streaming synthesis error")
-            synthesis_ok = False
-            yield f"data: {_json.dumps({'type': 'token', 'text': 'Answer synthesis failed. Please review the citations below.'})}\n\n"
-
-        # Confidence: synthesize_stream() has no JSON envelope to carry Gemma's
-        # own confidence, so ask for one in a small follow-up call against the
-        # answer that was just streamed (blended_confidence_for_stream falls
-        # back to retrieval-only if that call fails/times out). The visible
-        # answer has already fully streamed by this point — this only delays
-        # the trailing "done" event, not the perceived response time.
-        if synthesis_ok and answer_parts:
-            conf_result = await _blended_confidence_for_stream(
-                synthesis_query, "".join(answer_parts), final_chunks,
+            # ── 4. Rerank ─────────────────────────────────────────────────────
+            yield f"data: {_json.dumps({'type': 'status', 'stage': 'ranking', 'message': 'Ranking results...'})}\n\n"
+            final_chunks, pool_size = await asyncio.to_thread(
+                _rank_chunks, req.query, retrieved, req.top_k, req.use_reranker
             )
-        else:
-            ret_breakdown = _retrieval_confidence_breakdown(final_chunks)
-            conf_result = {
-                "confidence": ret_breakdown["score"],
-                "confidence_breakdown": {
-                    "method": "retrieval_only",
-                    "final": ret_breakdown["score"],
-                    "components": [
-                        {"label": "Retrieval confidence", "score": ret_breakdown["score"], "weight": 1.0, "detail": ret_breakdown},
-                    ],
+            stores_searched = list({c.store_type for c in retrieved})
+            bucket = settings.SUPABASE_STORAGE_BUCKET
+            citations = [_citation_from_chunk(c, bucket) for c in final_chunks]
+
+            # ── 5. Structured table query (additive) ─────────────────────────
+            structured_result = await asyncio.to_thread(_try_structured_query, req)
+            synthesis_query = req.query
+            if structured_result is not None:
+                synthesis_query = f"{_format_structured_fact(structured_result)}\n\n{req.query}"
+
+            # ── 6. Announce synthesis start ───────────────────────────────────
+            yield f"data: {_json.dumps({'type': 'synthesis_start', 'model': settings.GEMMA4_MODEL_NAME, 'max_tokens': settings.GEMMA4_MAX_TOKENS, 'chunks_used': len(final_chunks), 'stores_searched': stores_searched, 'graph_mode': stream_graph_mode, 'graph_expanded': stream_graph_expanded})}\n\n"
+
+            # ── 7. Stream synthesis tokens ────────────────────────────────────
+            synthesis_ok = True
+            answer_parts: list[str] = []
+            try:
+                async for token in synthesis_service.synthesize_stream(synthesis_query, final_chunks):
+                    answer_parts.append(token)
+                    yield f"data: {_json.dumps({'type': 'token', 'text': token})}\n\n"
+            except Exception:
+                logger.exception("Streaming synthesis error")
+                synthesis_ok = False
+                yield f"data: {_json.dumps({'type': 'token', 'text': 'Answer synthesis failed. Please review the citations below.'})}\n\n"
+
+            # ── 8. Confidence (post-hoc LLM rating) ──────────────────────────
+            if synthesis_ok and answer_parts:
+                conf_result = await _blended_confidence_for_stream(
+                    synthesis_query, "".join(answer_parts), final_chunks,
+                )
+            else:
+                ret_breakdown = _retrieval_confidence_breakdown(final_chunks)
+                conf_result = {
+                    "confidence": ret_breakdown["score"],
+                    "confidence_breakdown": {
+                        "method": "retrieval_only",
+                        "final": ret_breakdown["score"],
+                        "components": [
+                            {"label": "Retrieval confidence", "score": ret_breakdown["score"], "weight": 1.0, "detail": ret_breakdown},
+                        ],
+                    },
+                }
+
+            # ── 9. Done event ─────────────────────────────────────────────────
+            done_payload = {
+                "type": "done",
+                "citations": [c.model_dump() for c in citations],
+                "confidence": conf_result["confidence"],
+                "confidence_breakdown": conf_result["confidence_breakdown"],
+                "retrieval_stats": {
+                    "total_retrieved": len(retrieved),
+                    "pool_size": pool_size,
+                    "after_reranking": len(final_chunks),
+                    "stores_searched": stores_searched,
+                    "graph_mode": stream_graph_mode,
+                    "graph_expanded": stream_graph_expanded,
                 },
+                "query": req.query,
+                "processing_time_seconds": round(time.time() - start, 2),
+                "notes": None if synthesis_ok else "Synthesis error — citations shown below.",
+                "structured_result": structured_result,
             }
+            yield f"data: {_json.dumps(done_payload)}\n\n"
+            yield "data: [DONE]\n\n"
 
-        # Always send the done event — whether synthesis succeeded or not.
-        done_payload = {
-            "type": "done",
-            "citations": [c.model_dump() for c in citations],
-            "confidence": conf_result["confidence"],
-            "confidence_breakdown": conf_result["confidence_breakdown"],
-            "retrieval_stats": {
-                "total_retrieved": len(retrieved),
-                "pool_size": pool_size,
-                "after_reranking": len(final_chunks),
-                "stores_searched": stores_searched,
-                "graph_mode": stream_graph_mode,
-                "graph_expanded": stream_graph_expanded,
-            },
-            "query": req.query,
-            "processing_time_seconds": round(time.time() - start, 2),
-            "notes": None if synthesis_ok else "Synthesis error — citations shown below.",
-            "structured_result": structured_result,
-        }
-        yield f"data: {_json.dumps(done_payload)}\n\n"
-        yield "data: [DONE]\n\n"
-
-    return StreamingResponse(_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+        return StreamingResponse(_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
