@@ -347,8 +347,15 @@ def run_graph_stage(
       3. upsert_document() (Document traceability anchor)
       4. assemble_chunk_records() (pg_id bridge)
       5. build_document_graph() → entities + typed relationships + MENTIONED_IN
-         traceability edges (NO Chunk nodes)
-      6. set Redis dirty flag + enqueue recompute_communities_task
+         traceability edges from text chunks (NO Chunk nodes)
+      6d. extract_stores_for_document(["table_store"]) — additive entity
+          extraction from table_store rows (markdown/raw text).
+          Respects GRAPHRAG_TABLE_STORE_ENABLED; no-op when disabled.
+      6e. extract_stores_for_document(["image_store"]) — additive entity
+          extraction from image_store rows (structured_content/ocr_text).
+          Respects GRAPHRAG_IMAGE_STORE_ENABLED; skips SKIPPED images and
+          rows whose text is shorter than GRAPHRAG_IMAGE_MIN_TEXT_LEN.
+      7. set Redis dirty flag + enqueue recompute_communities_task
 
     When GRAPHRAG_ENABLED=False:
       Fall back to the lightweight _build_graph_inputs + upsert_entities path
@@ -413,7 +420,33 @@ def run_graph_stage(
         doc_meta_graph = {"filename": graph_filename, "doc_type": doc_type}
         counts = build_document_graph(document_id, doc_meta_graph, chunk_records)
 
-        # 6. Signal community recompute (debounced, async)
+        # 6d. Additive entity extraction from table_store (any document with
+        #     tables gets table-level entities merged into the same graph).
+        # 6e. Additive entity extraction from image_store (VLM structured
+        #     content / OCR text for images that survived the pre-filter).
+        # Both use MERGE-based upserts — safe to run even when entities from
+        # step 5 already exist; no clear needed.
+        try:
+            from app.services.store_entity_extractor import extract_stores_for_document
+            store_counts = extract_stores_for_document(
+                document_id=document_id,
+                filename=graph_filename,
+                doc_type=doc_type,
+                stores=["table_store", "image_store"],
+            )
+            logger.info(
+                "[%s] Table/Image graph stage: stores=%d records=%d entities=%d rels=%d failed=%d",
+                document_id,
+                store_counts["stores_processed"],
+                store_counts["records_total"],
+                store_counts["entities_total"],
+                store_counts["relationships_total"],
+                store_counts["failed"],
+            )
+        except Exception as exc:
+            logger.warning("[%s] Table/Image graph stage failed (non-fatal): %s", document_id, exc)
+
+        # 7. Signal community recompute (debounced, async)
         _signal_community_recompute(document_id)
 
         logger.info(
@@ -538,6 +571,8 @@ def rebuild_graph_for_document(document_id: str) -> dict:
     Returns build_document_graph's counts dict, PLUS "verified_entities" read
     back directly from Neo4j after the rebuild, and "error" if it couldn't run
     at all (Neo4j down, document not found, or no stored chunks).
+    Also includes "table_image_entities" / "table_image_records" counts from
+    the additive table_store + image_store extraction pass.
     """
     from app.services import graph_service
     from app.db.connection import get_db
@@ -578,6 +613,26 @@ def rebuild_graph_for_document(document_id: str) -> dict:
     graph_service.upsert_document(doc_id=document_id, filename=filename, doc_type=doc_type)
 
     counts = build_document_graph(document_id, {"filename": filename, "doc_type": doc_type}, chunk_records)
+
+    # Also extract entities from table_store + image_store (additive, same
+    # MERGE-based upserts as used during live ingestion).
+    try:
+        from app.services.store_entity_extractor import extract_stores_for_document
+        store_counts = extract_stores_for_document(
+            document_id=document_id,
+            filename=filename,
+            doc_type=doc_type,
+            stores=["table_store", "image_store"],
+        )
+        counts["table_image_entities"] = store_counts["entities_total"]
+        counts["table_image_relationships"] = store_counts["relationships_total"]
+        counts["table_image_records"] = store_counts["records_total"]
+        logger.info(
+            "[%s] rebuild: table/image store extraction added %d entities from %d records",
+            document_id, store_counts["entities_total"], store_counts["records_total"],
+        )
+    except Exception as exc:
+        logger.warning("[%s] rebuild: table/image store extraction failed (non-fatal): %s", document_id, exc)
 
     # Verify against Neo4j directly rather than trust the (now-honest, but
     # still worth double-checking) counters.
