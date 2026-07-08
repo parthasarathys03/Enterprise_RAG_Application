@@ -11,19 +11,20 @@ from pptx.enum.shapes import MSO_SHAPE
 from pptx.oxml.ns import qn
 import os
 
-# ── Color Palette ──────────────────────────────────────────────────────────
-DARK_BG = RGBColor(0x0F, 0x10, 0x1A)        # Deep dark navy
-CARD_BG = RGBColor(0x1B, 0x1D, 0x29)        # Slightly lighter card
-ACCENT = RGBColor(0x5B, 0x5C, 0xE0)         # Indigo/violet accent
-ACCENT_LIGHT = RGBColor(0x8B, 0x8C, 0xF5)   # Light accent
-WHITE = RGBColor(0xFF, 0xFF, 0xFF)
-LIGHT_GRAY = RGBColor(0xA3, 0xA6, 0xBD)     # Soft text
-MEDIUM_GRAY = RGBColor(0x6B, 0x6E, 0x85)
-GREEN = RGBColor(0x4F, 0xD3, 0x9A)          # Success green
-ORANGE = RGBColor(0xE3, 0xAC, 0x4C)         # Warning/highlight
-TEAL = RGBColor(0x38, 0xB2, 0xAC)           # Teal accent
-RED_SOFT = RGBColor(0xF2, 0x89, 0x7D)       # Soft red
-SLIDE_BG = RGBColor(0x11, 0x12, 0x1E)       # Slide background
+# ── Color Palette (Light Mode) ─────────────────────────────────────────────
+DARK_BG = RGBColor(0x1A, 0x1D, 0x29)        # Dark navy (for header bars)
+CARD_BG = RGBColor(0xF5, 0xF6, 0xFA)        # Light card background
+ACCENT = RGBColor(0x4A, 0x4B, 0xC9)         # Indigo/violet accent (deeper)
+ACCENT_LIGHT = RGBColor(0x4A, 0x4B, 0xC9)   # Accent for text on light bg
+WHITE = RGBColor(0x1A, 0x1D, 0x29)          # Primary text (dark navy)
+LIGHT_GRAY = RGBColor(0x56, 0x5B, 0x6E)     # Secondary text
+MEDIUM_GRAY = RGBColor(0x8A, 0x8D, 0x9F)    # Tertiary text
+GREEN = RGBColor(0x15, 0x7A, 0x50)          # Success green (darker)
+ORANGE = RGBColor(0xB4, 0x75, 0x0A)         # Warning/highlight (darker)
+TEAL = RGBColor(0x1A, 0x7F, 0x7A)           # Teal accent (darker)
+RED_SOFT = RGBColor(0xC0, 0x39, 0x2F)       # Soft red (darker)
+SLIDE_BG = RGBColor(0xFF, 0xFF, 0xFF)       # White slide background
+TRUE_WHITE = RGBColor(0xFF, 0xFF, 0xFF)     # Actual white for badges/pills
 
 
 def set_slide_bg(slide, color=SLIDE_BG):
@@ -111,6 +112,8 @@ def add_card(slide, left, top, width, height, title, bullets, title_color=ACCENT
     """Add a card-style content block."""
     # Card background
     card = add_shape_with_fill(slide, left, top, width, height, CARD_BG)
+    card.line.color.rgb = RGBColor(0xE2, 0xE4, 0xEC)
+    card.line.width = Pt(1)
 
     # Title
     txBox = slide.shapes.add_textbox(left + Inches(0.2), top + Inches(0.15), width - Inches(0.4), Inches(0.4))
@@ -153,7 +156,7 @@ def create_section_header(slide, number, title, subtitle=""):
     badge_tf = badge.text_frame
     badge_tf.paragraphs[0].text = number
     badge_tf.paragraphs[0].font.size = Pt(16)
-    badge_tf.paragraphs[0].font.color.rgb = WHITE
+    badge_tf.paragraphs[0].font.color.rgb = TRUE_WHITE
     badge_tf.paragraphs[0].font.bold = True
     badge_tf.paragraphs[0].font.name = "Consolas"
     badge_tf.paragraphs[0].alignment = PP_ALIGN.CENTER
@@ -186,7 +189,7 @@ def build_presentation():
     # Large accent shape (decorative)
     deco = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(2.8))
     deco.fill.solid()
-    deco.fill.fore_color.rgb = RGBColor(0x16, 0x17, 0x25)
+    deco.fill.fore_color.rgb = RGBColor(0x1A, 0x1D, 0x29)
     deco.line.fill.background()
 
     # Accent line
@@ -197,17 +200,17 @@ def build_presentation():
 
     # Company branding
     add_text_box(slide, Inches(0.8), Inches(0.5), Inches(5), Inches(0.5),
-                 "DECISION MINDS", font_size=14, color=ACCENT_LIGHT, bold=True,
+                 "DECISION MINDS", font_size=14, color=RGBColor(0xB3, 0xB4, 0xFB), bold=True,
                  font_name="Calibri")
 
     # Main title
     add_text_box(slide, Inches(0.8), Inches(1.2), Inches(10), Inches(1.0),
-                 "MANTHAN RAG", font_size=48, color=WHITE, bold=True)
+                 "MANTHAN RAG", font_size=48, color=TRUE_WHITE, bold=True)
 
     # Subtitle
     add_text_box(slide, Inches(0.8), Inches(2.1), Inches(10), Inches(0.6),
                  "Enterprise Multi-Store Retrieval-Augmented Generation System",
-                 font_size=20, color=LIGHT_GRAY)
+                 font_size=20, color=RGBColor(0xA3, 0xA6, 0xBD))
 
     # Description below accent line
     add_text_box(slide, Inches(0.8), Inches(3.3), Inches(11), Inches(1.0),
@@ -226,13 +229,13 @@ def build_presentation():
             MSO_SHAPE.ROUNDED_RECTANGLE, x_pos, Inches(4.8), w, Inches(0.38)
         )
         badge_shape.fill.solid()
-        badge_shape.fill.fore_color.rgb = RGBColor(0x26, 0x28, 0x48)
-        badge_shape.line.color.rgb = ACCENT
+        badge_shape.fill.fore_color.rgb = RGBColor(0xED, 0xEC, 0xFE)
+        badge_shape.line.color.rgb = RGBColor(0xC5, 0xC5, 0xEE)
         badge_shape.line.width = Pt(1)
         tf = badge_shape.text_frame
         tf.paragraphs[0].text = badge_text
         tf.paragraphs[0].font.size = Pt(10)
-        tf.paragraphs[0].font.color.rgb = ACCENT_LIGHT
+        tf.paragraphs[0].font.color.rgb = ACCENT
         tf.paragraphs[0].font.name = "Consolas"
         tf.paragraphs[0].alignment = PP_ALIGN.CENTER
         tf.vertical_anchor = MSO_ANCHOR.MIDDLE
@@ -458,7 +461,7 @@ def build_presentation():
         ntf = nbadge.text_frame
         ntf.paragraphs[0].text = num
         ntf.paragraphs[0].font.size = Pt(10)
-        ntf.paragraphs[0].font.color.rgb = WHITE
+        ntf.paragraphs[0].font.color.rgb = TRUE_WHITE
         ntf.paragraphs[0].font.bold = True
         ntf.paragraphs[0].font.name = "Consolas"
         ntf.paragraphs[0].alignment = PP_ALIGN.CENTER
@@ -538,11 +541,11 @@ def build_presentation():
                ("Notes", Inches(7.0), Inches(5.5))]
     for text, left, width in headers:
         add_text_box(slide, left, Inches(1.9), width, Inches(0.4),
-                     text, font_size=11, color=WHITE, bold=True)
+                     text, font_size=11, color=TRUE_WHITE, bold=True)
 
     y = Inches(2.35)
     for i, (dtype, store, notes) in enumerate(routes):
-        bg_color = CARD_BG if i % 2 == 0 else RGBColor(0x1F, 0x21, 0x30)
+        bg_color = CARD_BG if i % 2 == 0 else RGBColor(0xEB, 0xEC, 0xF3)
         row_bg = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE,
                                         Inches(0.6), y, Inches(12.0), Inches(0.4))
         row_bg.fill.solid()
@@ -623,7 +626,7 @@ def build_presentation():
         ntf = nbadge.text_frame
         ntf.paragraphs[0].text = num
         ntf.paragraphs[0].font.size = Pt(12)
-        ntf.paragraphs[0].font.color.rgb = WHITE if color != ORANGE else DARK_BG
+        ntf.paragraphs[0].font.color.rgb = TRUE_WHITE
         ntf.paragraphs[0].font.bold = True
         ntf.paragraphs[0].alignment = PP_ALIGN.CENTER
         ntf.vertical_anchor = MSO_ANCHOR.MIDDLE
@@ -858,7 +861,7 @@ def build_presentation():
                                             x, y, Inches(0.6), Inches(0.28))
             mbadge.fill.solid()
             mbadge.fill.fore_color.rgb = RGBColor(
-                min(255, mc[0] // 4), min(255, mc[1] // 4), min(255, mc[2] // 4)
+                min(255, mc[0] + (255 - mc[0]) * 3 // 4), min(255, mc[1] + (255 - mc[1]) * 3 // 4), min(255, mc[2] + (255 - mc[2]) * 3 // 4)
             )
             mbadge.line.fill.background()
             mtf = mbadge.text_frame
@@ -997,7 +1000,7 @@ def build_presentation():
         box = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, fx, fy, Inches(2.85), Inches(0.42))
         box.fill.solid()
         box.fill.fore_color.rgb = CARD_BG
-        box.line.color.rgb = RGBColor(0x2C, 0x2F, 0x42)
+        box.line.color.rgb = RGBColor(0xD8, 0xDA, 0xE5)
         box.line.width = Pt(1)
 
         add_text_box(slide, fx + Inches(0.1), fy + Inches(0.05), Inches(2.0), Inches(0.32),
@@ -1007,7 +1010,7 @@ def build_presentation():
         pill = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE,
                                       fx + Inches(2.2), fy + Inches(0.08), Inches(0.5), Inches(0.25))
         pill.fill.solid()
-        pill.fill.fore_color.rgb = RGBColor(0x12, 0x30, 0x1F)
+        pill.fill.fore_color.rgb = RGBColor(0xE4, 0xF7, 0xEE)
         pill.line.fill.background()
         ptf = pill.text_frame
         ptf.paragraphs[0].text = "ON"
@@ -1024,7 +1027,7 @@ def build_presentation():
         box = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x, fy, Inches(3.5), Inches(0.42))
         box.fill.solid()
         box.fill.fore_color.rgb = CARD_BG
-        box.line.color.rgb = RGBColor(0x3A, 0x1A, 0x16)
+        box.line.color.rgb = RGBColor(0xF5, 0xD5, 0xD0)
         box.line.width = Pt(1)
 
         add_text_box(slide, x + Inches(0.1), fy + Inches(0.05), Inches(2.6), Inches(0.32),
@@ -1033,7 +1036,7 @@ def build_presentation():
         pill = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE,
                                       x + Inches(2.8), fy + Inches(0.08), Inches(0.5), Inches(0.25))
         pill.fill.solid()
-        pill.fill.fore_color.rgb = RGBColor(0x3A, 0x1A, 0x16)
+        pill.fill.fore_color.rgb = RGBColor(0xFB, 0xE9, 0xE7)
         pill.line.fill.background()
         ptf = pill.text_frame
         ptf.paragraphs[0].text = "OFF"
@@ -1084,7 +1087,7 @@ def build_presentation():
                                      Inches(0.6), y, Inches(5.5), Inches(0.55))
         box.fill.solid()
         box.fill.fore_color.rgb = CARD_BG
-        box.line.color.rgb = RGBColor(0x2C, 0x2F, 0x42)
+        box.line.color.rgb = RGBColor(0xD8, 0xDA, 0xE5)
         box.line.width = Pt(1)
 
         add_text_box(slide, Inches(0.8), y + Inches(0.05), Inches(1.5), Inches(0.25),
@@ -1128,7 +1131,7 @@ def build_presentation():
                  "DECISION MINDS", font_size=14, color=ACCENT_LIGHT, bold=True)
 
     add_text_box(slide, Inches(0.8), Inches(1.5), Inches(10), Inches(1.0),
-                 "MANTHAN RAG", font_size=44, color=WHITE, bold=True)
+                 "MANTHAN RAG", font_size=44, color=DARK_BG, bold=True)
 
     add_text_box(slide, Inches(0.8), Inches(2.5), Inches(10), Inches(0.5),
                  "System Architecture Summary", font_size=20, color=LIGHT_GRAY)
