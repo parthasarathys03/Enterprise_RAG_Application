@@ -281,6 +281,18 @@ class Settings(BaseSettings):
     GRAPHRAG_LOCAL_TOP_ENTITIES: int = 10
     # Max communities to consider in global map-reduce search.
     GRAPHRAG_GLOBAL_MAX_COMMUNITIES: int = 8
+    # ── Store-level entity extraction (extends GraphRAG to table/image stores) ─
+    # When GRAPHRAG_ENABLED=True, also extract entities from table_store rows.
+    # Uses markdown_text if available (GRAPHRAG_TABLE_PREFER_MARKDOWN=True),
+    # otherwise falls back to raw_text.
+    GRAPHRAG_TABLE_STORE_ENABLED: bool = True
+    GRAPHRAG_TABLE_PREFER_MARKDOWN: bool = True
+    # When GRAPHRAG_ENABLED=True, also extract entities from image_store rows.
+    # Uses structured_content (VLM output) first, then ocr_text.
+    # Images with processing_status='SKIPPED' or text shorter than
+    # GRAPHRAG_IMAGE_MIN_TEXT_LEN are skipped (no useful signal).
+    GRAPHRAG_IMAGE_STORE_ENABLED: bool = True
+    GRAPHRAG_IMAGE_MIN_TEXT_LEN: int = 30
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
