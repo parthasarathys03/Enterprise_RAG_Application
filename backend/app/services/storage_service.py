@@ -75,6 +75,8 @@ def store_chunks(
     table_source_image_ids: dict | None = None,
     table_extraction: dict | None = None,
     table_enrichment: dict | None = None,
+    table_structured_content: dict | None = None,
+    table_sc_embeddings: np.ndarray | None = None,
 ) -> dict[str, list[str]]:
     """Route content to stores by *content type*, not by document_type alone.
 
@@ -127,6 +129,8 @@ def store_chunks(
             table_source_image_ids=table_source_image_ids,
             table_extraction=table_extraction,
             table_enrichment=table_enrichment,
+            table_structured_content=table_structured_content,
+            table_sc_embeddings=table_sc_embeddings,
         )
         if ids:
             stored_ids["table_store"] = ids
@@ -213,15 +217,20 @@ def _store_tables(
     table_source_image_ids: dict | None = None,
     table_extraction: dict | None = None,
     table_enrichment: dict | None = None,
+    table_structured_content: dict | None = None,
+    table_sc_embeddings: np.ndarray | None = None,
 ) -> list[str]:
     image_paths = image_paths or {}
     table_source_image_ids = table_source_image_ids or {}
     table_extraction = table_extraction or {}
     table_enrichment = table_enrichment or {}
+    table_structured_content = table_structured_content or {}
     # Embeddings are positional, aligned with parsed_doc.tables order (same order
     # the orchestrator embeds them in). Missing/short → NULL embedding (defensive).
     # Embeddings are written for ALL document types (not financial-only).
     have_embeddings = table_embeddings is not None and len(table_embeddings) >= len(parsed_doc.tables)
+    # structured_content_embedding (universal VLM pipeline): positional too.
+    have_sc_embeddings = table_sc_embeddings is not None and len(table_sc_embeddings) >= len(parsed_doc.tables)
     rows = []
     for i, table in enumerate(parsed_doc.tables):
         json_data = json.dumps({"headers": table.headers, "rows": table.rows})
@@ -243,6 +252,14 @@ def _store_tables(
         )
 
         embedding = table_embeddings[i].tolist() if have_embeddings else None
+        # structured_content: the VLM's clean, retrieval-ready extraction (keyed
+        # by table_index), falling back to markdown_text/raw_text so the column
+        # is populated for every table. Its own embedding is positional.
+        structured_content = (
+            table_structured_content.get(table.table_index)
+            or table.markdown_text or table.raw_text or ""
+        )
+        sc_embedding = table_sc_embeddings[i].tolist() if have_sc_embeddings else None
 
         # ── Write-time lineage (migration 014, Slice 2a) — fail-open: a missing
         # table_index entry yields NULL source_image_id / 'pdf_grid' method / no
@@ -321,6 +338,8 @@ def _store_tables(
             enrichment.get("detected_units"),
             enrichment.get("table_summary"),
             table_metadata_json,
+            structured_content,
+            sc_embedding,
         ))
 
     with get_db() as conn:
@@ -336,7 +355,8 @@ def _store_tables(
                      source_image_id, extraction_method, extraction_quality,
                      source_confidence, provenance,
                      fiscal_year, reporting_period, currency, table_category,
-                     detected_units, table_summary, table_metadata)
+                     detected_units, table_summary, table_metadata,
+                     structured_content, structured_content_embedding)
                 VALUES %s
                 RETURNING id
                 """,
@@ -344,7 +364,8 @@ def _store_tables(
                 template=(
                     "(%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s::vector,"
                     " %s::uuid, %s, %s, %s, %s::jsonb,"
-                    " %s, %s, %s, %s, %s::text[], %s, %s::jsonb)"
+                    " %s, %s, %s, %s, %s::text[], %s, %s::jsonb,"
+                    " %s, %s::vector)"
                 ),
                 page_size=200,
                 fetch=True,

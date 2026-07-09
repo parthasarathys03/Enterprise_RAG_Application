@@ -185,7 +185,11 @@ export interface DocumentImage {
   width: number | null;
   height: number | null;
   caption: string;
+  /** VLM structured extraction (primary knowledge column). Backend also aliases
+   *  this to `caption` for backward compat with the existing image card. */
+  structured_content: string;
   ocr_text: string;
+  vlm_ocr_text: string;
   image_url: string | null;
   processing_status: "SKIPPED" | "OCR_ONLY" | "VLM_PROCESSED";
   skip_reason: string | null;

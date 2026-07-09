@@ -485,6 +485,23 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
                 t.headers, t.rows, t.caption, vlm_meta=vlm_meta,
             )
 
+        # Universal VLM pipeline: persist the VLM structured_content (the clean,
+        # retrieval-ready extraction) per table and embed it into a dedicated
+        # structured_content_embedding column. Fall back to markdown_text/raw_text
+        # so the column + embedding are populated for EVERY table even when the
+        # VLM produced nothing (crop render or VLM call failed). Positional
+        # embeddings align with parsed_doc.tables order (same contract as
+        # table_embeddings and _store_tables).
+        table_structured_content: dict[int, str] = {}
+        for t in parsed_doc.tables:
+            analysis = table_vlm_analyses.get(t.table_index) or {}
+            sc = (analysis.get("structured_content") or "").strip()
+            table_structured_content[t.table_index] = sc or (t.markdown_text or t.raw_text or "")
+        _sc_texts = [table_structured_content[t.table_index] for t in parsed_doc.tables]
+        table_sc_embeddings = (
+            embed_passages(_sc_texts) if _sc_texts else np.empty((0, 1024), dtype="float32")
+        )
+
         stored_ids = store_chunks(
             document_id=document_id,
             document_type=router_result.document_type,
@@ -498,6 +515,8 @@ def ingest_document(self, document_id: str, storage_path: str, job_id: str) -> d
             table_source_image_ids=table_source_image_ids,
             table_extraction=table_extraction,
             table_enrichment=table_enrichment,
+            table_structured_content=table_structured_content,
+            table_sc_embeddings=table_sc_embeddings,
         )
 
         # Stage 5a-ext: insert table child row-windows into table_chunk_store.

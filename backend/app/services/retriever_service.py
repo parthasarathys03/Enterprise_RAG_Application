@@ -946,19 +946,25 @@ def _query_table_store_parent_only(
     filter_sql, filter_params = _table_filter_sql(table_filters, alias="ts")
     emb = _emb_str(embedding)
 
+    # Universal VLM pipeline: prefer the structured_content embedding (the VLM's
+    # clean, retrieval-ready extraction) when present, falling back to the legacy
+    # table_summary-based embedding so pre-migration rows still match. Both are
+    # 1024-dim BGE vectors in the same space, so a single query embedding compares
+    # against either via COALESCE.
+    vexpr = "COALESCE(ts.structured_content_embedding, ts.embedding)"
     sql = f"""
         SELECT
             ts.id::text, ts.document_id::text,
-            COALESCE(ts.table_summary, ts.raw_text, '') AS text,
+            COALESCE(ts.structured_content, ts.table_summary, ts.raw_text, '') AS text,
             ts.page_number, ts.markdown_text,
-            (ts.embedding <=> %s::vector) AS distance,
+            ({vexpr} <=> %s::vector) AS distance,
             dr.original_filename, dr.document_type,
             dr.storage_path, dr.storage_bucket, ts.bbox
         FROM manthan_rag_working.table_store ts
         JOIN manthan_rag_working.document_registry dr ON dr.id = ts.document_id
-        WHERE dr.status = 'completed' AND ts.embedding IS NOT NULL
+        WHERE dr.status = 'completed' AND {vexpr} IS NOT NULL
         {type_sql} {doc_sql} {filter_sql}
-        ORDER BY ts.embedding <=> %s::vector
+        ORDER BY {vexpr} <=> %s::vector
         LIMIT %s
     """
     params = [emb] + type_params + doc_params + filter_params + [emb, top_k]

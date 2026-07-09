@@ -470,7 +470,58 @@ def _extract_items(doc, page_offset: int = 0, image_index_start: int = 0):
     return text_blocks, raw_parts, images, image_pages
 
 
-def _extract_tables(doc, page_offset: int = 0, table_index_start: int = 0) -> list[ExtractedTable]:
+def _render_table_crop_fitz(pdf_path, table, doc) -> Optional[bytes]:
+    """Fallback table crop rendered straight from the PDF via PyMuPDF, used when
+    Docling's ``table.get_image(doc)`` returned nothing (e.g. the page image was
+    not retained for that page). Guarantees a crop exists so the VLM stage runs
+    for EVERY data table — there is no Docling-only path.
+
+    Coordinates: the Docling prov bbox is in Docling page points; convert to a
+    top-left origin using the Docling page height, then scale into fitz page
+    points (``page.rect``) in case the two page boxes differ. Fail-open — returns
+    None on any problem so that one table degrades to Docling-only rather than
+    failing the whole parse.
+    """
+    if not pdf_path:
+        return None
+    try:
+        import fitz  # PyMuPDF
+        from app.config import settings
+
+        prov = table.prov[0] if table.prov else None
+        if prov is None or prov.bbox is None:
+            return None
+        page_no = prov.page_no  # 1-based, relative to the doc fitz will open
+        dpage = doc.pages.get(page_no) if getattr(doc, "pages", None) else None
+        if dpage is None or dpage.size is None:
+            return None
+        pw, ph = float(dpage.size.width), float(dpage.size.height)
+        if pw <= 0 or ph <= 0:
+            return None
+        tl = prov.bbox.to_top_left_origin(ph)  # l/t/r/b in top-left origin
+
+        scale = float(getattr(settings, "DOCLING_IMAGES_SCALE", 2.0) or 2.0)
+        with fitz.open(str(pdf_path)) as pdf:
+            if page_no - 1 < 0 or page_no - 1 >= pdf.page_count:
+                return None
+            fpage = pdf.load_page(page_no - 1)
+            frect = fpage.rect
+            sx = frect.width / pw if pw else 1.0
+            sy = frect.height / ph if ph else 1.0
+            x0, x1 = sorted((tl.l * sx, tl.r * sx))
+            y0, y1 = sorted((tl.t * sy, tl.b * sy))
+            clip = fitz.Rect(x0, y0, x1, y1) & frect  # clamp to page
+            if clip.is_empty or clip.width < 2 or clip.height < 2:
+                return None
+            pix = fpage.get_pixmap(clip=clip, matrix=fitz.Matrix(scale, scale))
+            return pix.tobytes("png")
+    except Exception as exc:  # fail-open
+        logger.debug("fitz table-crop fallback failed: %s", exc)
+        return None
+
+
+def _extract_tables(doc, page_offset: int = 0, table_index_start: int = 0,
+                    pdf_path=None) -> list[ExtractedTable]:
     tables: list[ExtractedTable] = []
     for table in doc.tables:
         # Merged-cell + header-row-count span detection (table-store
@@ -504,6 +555,12 @@ def _extract_tables(doc, page_offset: int = 0, table_index_start: int = 0) -> li
                 table_png, _, _ = _pil_to_png_bytes(tpil)
         except Exception:
             table_png = None
+        # Guarantee a crop for EVERY data table (universal VLM pipeline): when
+        # Docling did not retain a rendered image for this table, render the
+        # bbox region straight from the PDF. Without this, crop-less tables fell
+        # onto a Docling-only path and never reached the VLM.
+        if table_png is None:
+            table_png = _render_table_crop_fitz(pdf_path, table, doc)
         has_span_info = span_info["has_merged_cells"] or span_info["header_row_count"] > 1 or span_info["cells"]
         # Docling's TableItem has no `.caption` attribute — only a caption_text(doc)
         # method that resolves the caption ref(s) against the parent document.
@@ -651,7 +708,7 @@ def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
     doc = converter.convert(str(path)).document
 
     text_blocks, raw_parts, images, image_pages = _extract_items(doc)
-    tables = _extract_tables(doc)
+    tables = _extract_tables(doc, pdf_path=path)
     tables = _merge_continued_tables(tables)
     raw_text = "\n\n".join(raw_parts)
 
@@ -743,7 +800,10 @@ def parse_document_chunked(
             try:
                 cdoc = converter.convert(tmp.name).document
                 tb, rp, imgs, ip = _extract_items(cdoc, page_offset=start, image_index_start=len(all_images))
-                tbls = _extract_tables(cdoc, page_offset=start, table_index_start=len(all_tables))
+                # pdf_path = this chunk's temp PDF (page_no from Docling is
+                # chunk-local, so the fitz fallback opens the same chunk file).
+                tbls = _extract_tables(cdoc, page_offset=start, table_index_start=len(all_tables),
+                                       pdf_path=tmp.name)
                 all_blocks += tb
                 all_raw += rp
                 all_images += imgs

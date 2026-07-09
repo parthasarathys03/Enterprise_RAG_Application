@@ -392,7 +392,7 @@ def get_document_chunks(
         "vector": ("manthan_rag_working.vector_store",
                    "id, chunk_index, chunk_text, page_number, section_title, semantic_type, keywords, chunk_metadata"),
         "table": ("manthan_rag_working.table_store",
-                  "id, table_index, table_title, page_number, raw_text, markdown_text, json_data, table_category, row_count, col_count"),
+                  "id, table_index, table_title, page_number, raw_text, markdown_text, json_data, table_category, row_count, col_count, structured_content"),
         "clause": ("manthan_rag_working.clause_store",
                    "id, clause_index, clause_number, clause_title, clause_text, clause_type, risk_level, page_number, section_path, parties_mentioned"),
         "research": ("manthan_rag_working.document_store",
