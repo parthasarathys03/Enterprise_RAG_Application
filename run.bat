@@ -28,8 +28,12 @@ echo [2/4] Starting API on http://localhost:8000 ...
 start "" /B /D "%~dp0backend" cmd /c "call .venv\Scripts\activate.bat && uvicorn app.main:app --reload --port 8000"
 
 REM --- 3. Celery worker - background, same terminal ---
-echo [3/4] Starting Celery worker (ingestion queue)...
-start "" /B /D "%~dp0backend" cmd /c "call .venv\Scripts\activate.bat && celery -A app.core.background_tasks worker --loglevel=info -Q ingestion,celery"
+REM  Must consume ALL staged-pipeline queues: with INGESTION_STAGED_ENABLED
+REM  the pipeline hands off parse->embed->graph tasks to dedicated queues, so a
+REM  worker listening only on ingestion,celery leaves every upload stuck in the
+REM  parse queue forever. (solo pool on Windows serves them serially.)
+echo [3/4] Starting Celery worker (all pipeline queues)...
+start "" /B /D "%~dp0backend" cmd /c "call .venv\Scripts\activate.bat && celery -A app.core.background_tasks worker --loglevel=info -Q ingestion,celery,parse,embed,graph"
 
 REM --- 4. Frontend (Next.js) - foreground, keeps terminal alive ---
 echo [4/4] Starting Frontend on http://localhost:3000 ...

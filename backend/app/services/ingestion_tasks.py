@@ -489,6 +489,62 @@ def chunk_embed_store_task(self, prev: dict, document_id: str, job_id: str) -> d
                         document_id, t.table_index, exc,
                     )
 
+        # ── Universal VLM table pipeline (staged-path parity with the monolithic
+        # orchestrator). Run the VLM on every table crop, reconcile against Docling
+        # (numeric source of truth), and persist the VLM structured_content + its
+        # embedding. Without this the staged path wrote NULL structured_content /
+        # structured_content_embedding for pdf-grid tables. Fail-open: any error
+        # keeps the Docling extraction (no regression).
+        table_vlm_analyses: dict = {}
+        if any(getattr(t, "image_png_bytes", None) for t in parsed_doc.tables):
+            try:
+                from app.services.table_reconstruction import reconstruct_tables_with_vlm
+                table_vlm_analyses = reconstruct_tables_with_vlm(
+                    parsed_doc, max_workers=settings.VLM_MAX_CONCURRENCY,
+                )
+            except Exception as _tv_exc:
+                logger.warning("[%s] table-crop VLM reconstruction failed (non-fatal): %s",
+                               document_id, _tv_exc)
+
+        table_extraction: dict = {}
+        for t in parsed_doc.tables:
+            analysis = table_vlm_analyses.get(t.table_index) or {}
+            if analysis:
+                table_extraction[t.table_index] = {
+                    "method": analysis.get("method") or "pdf_grid",
+                    "confidence": analysis.get("confidence"),
+                    "quality": analysis.get("extraction_quality"),
+                    "provenance": analysis.get("provenance")
+                    or {"reconciled": False, "source": "docling"},
+                }
+            else:
+                table_extraction[t.table_index] = {
+                    "method": "pdf_grid", "confidence": None, "quality": None,
+                    "provenance": {"reconciled": False, "source": "docling"},
+                }
+
+        from app.services.store_router import _try_json
+        from app.services.table_enrichment import enrich_table
+        table_enrichment: dict = {}
+        table_structured_content: dict = {}
+        for t in parsed_doc.tables:
+            analysis = table_vlm_analyses.get(t.table_index) or {}
+            sc = (analysis.get("structured_content") or "").strip()
+            vlm_meta = None
+            if sc:
+                try:
+                    vlm_meta = _try_json(sc)
+                except Exception:
+                    vlm_meta = None
+            table_enrichment[t.table_index] = enrich_table(
+                t.headers, t.rows, t.caption, vlm_meta=vlm_meta,
+            )
+            table_structured_content[t.table_index] = sc or (t.markdown_text or t.raw_text or "")
+        _sc_texts = [table_structured_content[t.table_index] for t in parsed_doc.tables]
+        table_sc_embeddings = (
+            embed_passages(_sc_texts) if _sc_texts else np.empty((0, 1024), dtype="float32")
+        )
+
         stored_ids = store_chunks(
             document_id=document_id,
             document_type=router_result.document_type,
@@ -499,6 +555,10 @@ def chunk_embed_store_task(self, prev: dict, document_id: str, job_id: str) -> d
             clause_embeddings=embeddings if legal_clauses else None,
             table_image_paths=table_image_paths,
             table_embeddings=table_embeddings if len(table_embeddings) > 0 else None,
+            table_extraction=table_extraction,
+            table_enrichment=table_enrichment,
+            table_structured_content=table_structured_content,
+            table_sc_embeddings=table_sc_embeddings,
         )
 
         # Stage 5a-ext: insert table child row-windows into table_chunk_store (Feature 1.5)

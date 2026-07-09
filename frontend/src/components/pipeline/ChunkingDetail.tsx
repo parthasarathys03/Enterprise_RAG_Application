@@ -41,6 +41,90 @@ function RiskBadge({ risk }: { risk: string | null }) {
   return <Pill className={cls}>{risk ?? "—"}</Pill>;
 }
 
+// Pretty-print structured_content: JSON gets indented, plain text passes through.
+function formatStructured(sc: string): string {
+  if (!sc) return "";
+  const trimmed = sc.trim();
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2);
+  } catch {
+    return trimmed;
+  }
+}
+
+// Parse the VLM structured_content JSON into a {title, headers, rows} table.
+// Returns null when it isn't table-shaped (caller falls back to pretty JSON).
+function parseStructuredTable(
+  sc: string
+): { title: string | null; headers: string[]; rows: string[][] } | null {
+  if (!sc) return null;
+  let fenced = sc.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
+  let obj: unknown;
+  try {
+    obj = JSON.parse(fenced);
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const o = obj as Record<string, unknown>;
+  const rawRows = o["rows"];
+  if (!Array.isArray(rawRows)) return null;
+  const headers = Array.isArray(o["headers"]) ? (o["headers"] as unknown[]).map(String) : [];
+  const rows = rawRows.map((r) =>
+    Array.isArray(r) ? r.map((c) => (c == null ? "" : String(c))) : [String(r)]
+  );
+  if (headers.length === 0 && rows.length === 0) return null;
+  const title = typeof o["title"] === "string" ? (o["title"] as string) : null;
+  return { title, headers, rows };
+}
+
+// Render a parsed structured_content table (headers + rows) as an HTML table.
+function StructuredTable({
+  headers,
+  rows,
+}: {
+  headers: string[];
+  rows: string[][];
+}) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="min-w-full text-xs">
+        {headers.length > 0 && (
+          <thead>
+            <tr className="border-b border-gray-200 dark:border-gray-700">
+              {headers.map((h, i) => (
+                <th
+                  key={i}
+                  className="px-2 py-1 text-left font-semibold text-gray-700 dark:text-gray-200 whitespace-nowrap"
+                >
+                  {h}
+                </th>
+              ))}
+            </tr>
+          </thead>
+        )}
+        <tbody>
+          {rows.map((row, ri) => (
+            <tr
+              key={ri}
+              className="border-b border-gray-100 dark:border-gray-800 last:border-0"
+            >
+              {row.map((cell, ci) => (
+                <td
+                  key={ci}
+                  className="px-2 py-1 align-top text-gray-600 dark:text-gray-300"
+                >
+                  {cell}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 // Parse a GitHub-flavour markdown table into rows of cells.
 // Returns [headerRow, ...bodyRows] or [] on failure.
 function parseMarkdownTable(md: string): string[][] {
@@ -236,6 +320,7 @@ function TableList({ items }: { items: Record<string, unknown>[] }) {
         const cols = Number(item["col_count"] ?? 0);
         const md = String(item["markdown_text"] ?? "");
         const raw = String(item["raw_text"] ?? "");
+        const sc = String(item["structured_content"] ?? "");
 
         return (
           <ChunkCard key={i}>
@@ -257,7 +342,35 @@ function TableList({ items }: { items: Record<string, unknown>[] }) {
                 </span>
               )}
             </div>
-            <MarkdownTable markdown={md} fallback={raw} />
+            {/* Structured content (VLM) — primary, retrieval-ready extraction.
+                Rendered as a real table when the JSON is table-shaped; only a
+                non-table blob falls back to pretty JSON. */}
+            {sc ? (
+              <div className="mb-2">
+                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-emerald-600 dark:text-emerald-300">
+                  Structured content
+                </div>
+                {(() => {
+                  const st = parseStructuredTable(sc);
+                  return st ? (
+                    <StructuredTable headers={st.headers} rows={st.rows} />
+                  ) : (
+                    <pre className="max-h-80 overflow-y-auto whitespace-pre-wrap break-words rounded bg-gray-50 p-2 font-mono text-[11px] text-gray-700 dark:bg-gray-800/50 dark:text-gray-300">
+                      {formatStructured(sc)}
+                    </pre>
+                  );
+                })()}
+              </div>
+            ) : null}
+            {/* Raw table — secondary; collapsed when structured_content exists */}
+            <details open={!sc}>
+              <summary className="cursor-pointer select-none text-[11px] font-medium text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200">
+                Raw table
+              </summary>
+              <div className="mt-1">
+                <MarkdownTable markdown={md} fallback={raw} />
+              </div>
+            </details>
           </ChunkCard>
         );
       })}
