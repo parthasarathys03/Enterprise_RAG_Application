@@ -41,6 +41,17 @@ function RiskBadge({ risk }: { risk: string | null }) {
   return <Pill className={cls}>{risk ?? "—"}</Pill>;
 }
 
+// Pretty-print structured_content: JSON gets indented, plain text passes through.
+function formatStructured(sc: string): string {
+  if (!sc) return "";
+  const trimmed = sc.trim();
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2);
+  } catch {
+    return trimmed;
+  }
+}
+
 // Parse a GitHub-flavour markdown table into rows of cells.
 // Returns [headerRow, ...bodyRows] or [] on failure.
 function parseMarkdownTable(md: string): string[][] {
@@ -236,6 +247,7 @@ function TableList({ items }: { items: Record<string, unknown>[] }) {
         const cols = Number(item["col_count"] ?? 0);
         const md = String(item["markdown_text"] ?? "");
         const raw = String(item["raw_text"] ?? "");
+        const sc = String(item["structured_content"] ?? "");
 
         return (
           <ChunkCard key={i}>
@@ -257,7 +269,26 @@ function TableList({ items }: { items: Record<string, unknown>[] }) {
                 </span>
               )}
             </div>
-            <MarkdownTable markdown={md} fallback={raw} />
+            {/* Structured content (VLM) — primary, retrieval-ready extraction */}
+            {sc ? (
+              <div className="mb-2">
+                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-emerald-600 dark:text-emerald-300">
+                  Structured content
+                </div>
+                <pre className="max-h-80 overflow-y-auto whitespace-pre-wrap break-words rounded bg-gray-50 p-2 font-mono text-[11px] text-gray-700 dark:bg-gray-800/50 dark:text-gray-300">
+                  {formatStructured(sc)}
+                </pre>
+              </div>
+            ) : null}
+            {/* Raw table — secondary; collapsed when structured_content exists */}
+            <details open={!sc}>
+              <summary className="cursor-pointer select-none text-[11px] font-medium text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200">
+                Raw table
+              </summary>
+              <div className="mt-1">
+                <MarkdownTable markdown={md} fallback={raw} />
+              </div>
+            </details>
           </ChunkCard>
         );
       })}
