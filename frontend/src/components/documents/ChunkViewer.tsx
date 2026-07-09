@@ -148,6 +148,29 @@ function formatStructured(sc: string): string {
   }
 }
 
+/** Parse VLM structured_content JSON into a {headers, rows} table; null if not table-shaped. */
+function parseStructuredTable(
+  sc: string
+): { headers: string[]; rows: string[][] } | null {
+  if (!sc) return null;
+  const fenced = sc.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
+  let obj: unknown;
+  try {
+    obj = JSON.parse(fenced);
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const o = obj as Record<string, unknown>;
+  if (!Array.isArray(o.rows)) return null;
+  const headers = Array.isArray(o.headers) ? (o.headers as unknown[]).map(String) : [];
+  const rows = (o.rows as unknown[]).map((r) =>
+    Array.isArray(r) ? r.map((c) => (c == null ? "" : String(c))) : [String(r)]
+  );
+  if (headers.length === 0 && rows.length === 0) return null;
+  return { headers, rows };
+}
+
 /** Parse a GFM pipe table (markdown_text) into headers + rows. */
 function parseMarkdownTable(
   md: string
@@ -504,9 +527,50 @@ function TableList({ items }: { items: any[] }) {
                 <div className="text-[11px] font-semibold uppercase tracking-wide text-emerald-600 dark:text-emerald-300 mb-1.5">
                   Structured content
                 </div>
-                <pre className="text-xs text-gray-700 dark:text-gray-300 whitespace-pre-wrap break-words max-h-96 overflow-y-auto font-mono">
-                  {formatStructured(t.structured_content)}
-                </pre>
+                {(() => {
+                  const st = parseStructuredTable(t.structured_content);
+                  return st ? (
+                    <div className="overflow-x-auto">
+                      <table className="min-w-full text-sm border-collapse border border-gray-300 dark:border-gray-700">
+                        {st.headers.length > 0 && (
+                          <thead>
+                            <tr className="bg-gray-100 dark:bg-gray-800">
+                              {st.headers.map((h, i) => (
+                                <th
+                                  key={i}
+                                  className="text-left font-semibold text-gray-700 dark:text-gray-300 px-3 py-2 border border-gray-300 dark:border-gray-700 whitespace-nowrap"
+                                >
+                                  {h}
+                                </th>
+                              ))}
+                            </tr>
+                          </thead>
+                        )}
+                        <tbody>
+                          {st.rows.map((row, ri) => (
+                            <tr
+                              key={ri}
+                              className={ri % 2 === 0 ? "bg-white dark:bg-gray-900" : "bg-gray-50/60 dark:bg-gray-800/40"}
+                            >
+                              {row.map((cell, ci) => (
+                                <td
+                                  key={ci}
+                                  className="px-3 py-2 border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-300 align-top"
+                                >
+                                  {cell}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <pre className="text-xs text-gray-700 dark:text-gray-300 whitespace-pre-wrap break-words max-h-96 overflow-y-auto font-mono">
+                      {formatStructured(t.structured_content)}
+                    </pre>
+                  );
+                })()}
               </div>
             ) : null}
 
