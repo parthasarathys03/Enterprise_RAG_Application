@@ -463,7 +463,8 @@ class TableStoreHandler(StoreHandler):
                  table_metadata,
                  from_image_store,
                  source_image_id, extraction_method, extraction_quality,
-                 source_confidence, provenance)
+                 source_confidence, provenance,
+                 structured_content, structured_content_embedding)
             VALUES (
                 %s, %s, %s, %s, %s::jsonb,
                 %s, %s, %s::jsonb, %s,
@@ -478,7 +479,8 @@ class TableStoreHandler(StoreHandler):
                 %s::jsonb,
                 TRUE,
                 %s::uuid, %s, %s,
-                %s, %s::jsonb
+                %s, %s::jsonb,
+                %s, %s::vector
             )
             """,
             (
@@ -512,6 +514,13 @@ class TableStoreHandler(StoreHandler):
                 extraction_quality,
                 ctx.confidence,
                 provenance,
+                # Universal VLM pipeline: persist the VLM's raw structured_content
+                # (the clean extraction) and reuse the row embedding — already
+                # built from this same VLM content — as its sc embedding so
+                # retrieval's COALESCE(sc_emb, embedding) prefers it. Fall back to
+                # markdown_text when the VLM string is absent.
+                ctx.structured_content or markdown_text or "",
+                embedding,
             ),
         )
         return cur.rowcount
