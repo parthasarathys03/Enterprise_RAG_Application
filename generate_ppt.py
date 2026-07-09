@@ -512,10 +512,173 @@ def build_presentation():
              ])
 
     # ════════════════════════════════════════════════════════════════════════
-    # SLIDE 6 — Multi-Store Routing
+    # SLIDE 6 — Semantic Chunking (Deep Dive)
     # ════════════════════════════════════════════════════════════════════════
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    create_section_header(slide, "05", "Multi-Store Routing",
+    create_section_header(slide, "05", "Semantic Chunking — Deep Dive",
+                          "Default path (CHUNK_USE_SEMANTIC=True) — splits at real topic shifts using sentence "
+                          "embeddings, not fixed byte counts. Legal and legacy paths bypass this entirely.")
+
+    chunk_steps = [
+        ("1", "Group Units", "By section / list /\nimage boundaries"),
+        ("2", "Embed Sentences", "BGE embeds each\nsentence in a unit"),
+        ("3", "Find Breakpoints", "Split where cosine\ndistance > 95th pct"),
+        ("4", "Force-Split", "Oversized (>1024 tok)\nat strongest boundary"),
+        ("5", "Merge Small", "Undersized (<50 tok)\nmerges into neighbor"),
+        ("6", "Gemma Enrich", "section_title, keywords,\nsemantic_type (batched)"),
+    ]
+
+    x = Inches(0.4)
+    for num, title, desc in chunk_steps:
+        box = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x, Inches(2.2), Inches(1.95), Inches(1.15))
+        box.fill.solid()
+        box.fill.fore_color.rgb = CARD_BG
+        box.line.color.rgb = ACCENT
+        box.line.width = Pt(1.5)
+
+        nbadge = slide.shapes.add_shape(MSO_SHAPE.OVAL, x + Inches(0.78), Inches(1.95), Inches(0.35), Inches(0.35))
+        nbadge.fill.solid()
+        nbadge.fill.fore_color.rgb = ACCENT
+        nbadge.line.fill.background()
+        ntf = nbadge.text_frame
+        ntf.paragraphs[0].text = num
+        ntf.paragraphs[0].font.size = Pt(10)
+        ntf.paragraphs[0].font.color.rgb = TRUE_WHITE
+        ntf.paragraphs[0].font.bold = True
+        ntf.paragraphs[0].font.name = "Consolas"
+        ntf.paragraphs[0].alignment = PP_ALIGN.CENTER
+        ntf.vertical_anchor = MSO_ANCHOR.MIDDLE
+
+        tf = box.text_frame
+        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        tf.word_wrap = True
+        tf.paragraphs[0].alignment = PP_ALIGN.CENTER
+        run = tf.paragraphs[0].add_run()
+        run.text = title
+        run.font.size = Pt(12)
+        run.font.color.rgb = WHITE
+        run.font.bold = True
+        run.font.name = "Calibri"
+        p2 = tf.add_paragraph()
+        p2.alignment = PP_ALIGN.CENTER
+        p2.space_before = Pt(4)
+        run2 = p2.add_run()
+        run2.text = desc
+        run2.font.size = Pt(9)
+        run2.font.color.rgb = LIGHT_GRAY
+        run2.font.name = "Calibri"
+
+        if num != "6":
+            add_text_box(slide, x + Inches(1.95), Inches(2.65), Inches(0.25), Inches(0.3),
+                         "→", font_size=14, color=ACCENT, alignment=PP_ALIGN.CENTER)
+        x += Inches(2.05)
+
+    add_card(slide, Inches(0.6), Inches(3.75), Inches(5.9), Inches(2.9),
+             "No Overlap — Breadcrumb Instead", [
+                 "No fixed-size overlap copied between consecutive chunks",
+                 "Each chunk prefixed with a \"Context: A > B > C\" breadcrumb",
+                 "Breadcrumb re-establishes hierarchical position for free",
+                 "Cheaper than overlap; keeps boundaries clean at topic shifts",
+                 "Chunk-level metadata carries section_title + keywords too"
+             ])
+
+    add_card(slide, Inches(6.75), Inches(3.75), Inches(5.9), Inches(2.9),
+             "Per-Document-Type Paths", [
+                 "Legal docs → clause-based chunking instead (bypasses this path)",
+                 "Financial docs → same semantic path, minus image captions",
+                 "Gemma enrichment runs in batches over all chunks",
+                 "Falls back to heuristic tagging if Gemma call fails",
+                 "Legacy fixed-512-token + overlap chunker: config flag opt-in"
+             ], title_color=ORANGE)
+
+    # ════════════════════════════════════════════════════════════════════════
+    # SLIDE 7 — Image OCR → Embedding Pipeline
+    # ════════════════════════════════════════════════════════════════════════
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    create_section_header(slide, "06", "Image OCR → Embedding Pipeline",
+                          "Every extracted image is prefiltered, OCR'd or VLM-analysed, embedded with the same "
+                          "BGE model as text chunks, then stored with a signed URL for citation.")
+
+    img_steps = [
+        ("1", "Parse", "Extract images\nfrom PDF/docs"),
+        ("2", "Prefilter", "Skip blank, tiny,\nduplicate images"),
+        ("3", "Classify", "Plain text vs.\ntable/chart/complex"),
+        ("4", "OCR / VLM", "OCR-only text, or\nVLM caption+structure"),
+        ("5", "Build Text", "VLM text, fallback\nto raw OCR"),
+        ("6", "Embed", "BGE bge-large-en-v1.5\n(same model as chunks)"),
+        ("7", "Store", "image_store +\nsigned image URL"),
+    ]
+
+    x = Inches(0.25)
+    for num, title, desc in img_steps:
+        box = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x, Inches(2.15), Inches(1.65), Inches(1.05))
+        box.fill.solid()
+        box.fill.fore_color.rgb = CARD_BG
+        box.line.color.rgb = ACCENT if num != "7" else GREEN
+        box.line.width = Pt(1.5)
+
+        nbadge = slide.shapes.add_shape(MSO_SHAPE.OVAL, x + Inches(0.63), Inches(1.9), Inches(0.35), Inches(0.35))
+        nbadge.fill.solid()
+        nbadge.fill.fore_color.rgb = ACCENT if num != "7" else GREEN
+        nbadge.line.fill.background()
+        ntf = nbadge.text_frame
+        ntf.paragraphs[0].text = num
+        ntf.paragraphs[0].font.size = Pt(10)
+        ntf.paragraphs[0].font.color.rgb = TRUE_WHITE
+        ntf.paragraphs[0].font.bold = True
+        ntf.paragraphs[0].font.name = "Consolas"
+        ntf.paragraphs[0].alignment = PP_ALIGN.CENTER
+        ntf.vertical_anchor = MSO_ANCHOR.MIDDLE
+
+        tf = box.text_frame
+        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        tf.word_wrap = True
+        tf.paragraphs[0].alignment = PP_ALIGN.CENTER
+        run = tf.paragraphs[0].add_run()
+        run.text = title
+        run.font.size = Pt(11)
+        run.font.color.rgb = WHITE
+        run.font.bold = True
+        run.font.name = "Calibri"
+        p2 = tf.add_paragraph()
+        p2.alignment = PP_ALIGN.CENTER
+        p2.space_before = Pt(3)
+        run2 = p2.add_run()
+        run2.text = desc
+        run2.font.size = Pt(8)
+        run2.font.color.rgb = LIGHT_GRAY
+        run2.font.name = "Calibri"
+
+        if num != "7":
+            add_text_box(slide, x + Inches(1.65), Inches(2.55), Inches(0.2), Inches(0.3),
+                         "→", font_size=13, color=ACCENT, alignment=PP_ALIGN.CENTER)
+        x += Inches(1.72)
+
+    add_card(slide, Inches(0.6), Inches(3.45), Inches(5.9), Inches(3.2),
+             "Coverage — 46/46 Tests Passing (28 + 18)", [
+                 "Prefiltering: blank / tiny-icon / duplicate detection (rule engine)",
+                 "OCR/VLM analysis: text-only images → OCR; tables/charts → VLM",
+                 "Embedding text build: VLM structured text preferred, OCR fallback",
+                 "Embedding: BAAI/bge-large-en-v1.5 — identical model used for chunks",
+                 "Storage: embedding vector + OCR/VLM text + page/doc_id metadata",
+                 "  + signed URL back to the source image in Supabase Storage"
+             ])
+
+    add_card(slide, Inches(6.75), Inches(3.45), Inches(5.9), Inches(3.2),
+             "Retrieval & Citation (Query Time)", [
+                 "image_store is NOT searched directly — excluded from retriever",
+                 "  store keys entirely (confirmed: test_retriever_images.py)",
+                 "Visual queries route to whichever store holds the embedded",
+                 "  OCR/caption text instead (vector / table / clause / document)",
+                 "Citations resolve back to the source image's signed URL",
+                 "Signed-URL generation failure is non-fatal to the citation"
+             ], title_color=TEAL)
+
+    # ════════════════════════════════════════════════════════════════════════
+    # SLIDE 8 — Multi-Store Routing
+    # ════════════════════════════════════════════════════════════════════════
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    create_section_header(slide, "07", "Multi-Store Routing",
                           "Two independent routing decisions: which store a chunk is written to, and which store(s) a query searches.")
 
     # Routing table
@@ -595,10 +758,81 @@ def build_presentation():
         x += Inches(4.1)
 
     # ════════════════════════════════════════════════════════════════════════
-    # SLIDE 7 — Query & Retrieval Pipeline
+    # SLIDE 9 — Query Routing (Deep Dive)
     # ════════════════════════════════════════════════════════════════════════
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    create_section_header(slide, "06", "Query & Retrieval Pipeline",
+    create_section_header(slide, "08", "Query Routing — Deep Dive",
+                          "Which store(s) get searched — decided before any embedding search runs. Stops at the "
+                          "first confident tier; falls back to searching everything when nothing is sure.")
+
+    route_tiers = [
+        ("0", "Explicit Type", "document_types passed\nin → wins outright", ACCENT_LIGHT),
+        ("1", "Rules", "Keyword match, e.g.\n\"clause\"→clause,\n\"revenue\"→table+vector", ACCENT),
+        ("2", "Semantic Router", "Cosine sim vs. per-store\nprototype centroids —\ncatches paraphrases", TEAL),
+        ("3", "Gemma LLM", "Off by default — full\nclassification call,\nonly if 1–2 unsure", ORANGE),
+        ("4", "Fallback", "Confidence < 0.5 →\nsearch all 4 stores\n(recall-safe)", RED_SOFT),
+    ]
+
+    x = Inches(0.4)
+    for num, title, desc, color in route_tiers:
+        box = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x, Inches(2.2), Inches(2.3), Inches(1.6))
+        box.fill.solid()
+        box.fill.fore_color.rgb = CARD_BG
+        box.line.color.rgb = color
+        box.line.width = Pt(1.5)
+
+        nbadge = slide.shapes.add_shape(MSO_SHAPE.OVAL, x + Inches(0.95), Inches(1.95), Inches(0.35), Inches(0.35))
+        nbadge.fill.solid()
+        nbadge.fill.fore_color.rgb = color
+        nbadge.line.fill.background()
+        ntf = nbadge.text_frame
+        ntf.paragraphs[0].text = num
+        ntf.paragraphs[0].font.size = Pt(10)
+        ntf.paragraphs[0].font.color.rgb = TRUE_WHITE
+        ntf.paragraphs[0].font.bold = True
+        ntf.paragraphs[0].font.name = "Consolas"
+        ntf.paragraphs[0].alignment = PP_ALIGN.CENTER
+        ntf.vertical_anchor = MSO_ANCHOR.MIDDLE
+
+        tf = box.text_frame
+        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        tf.word_wrap = True
+        tf.paragraphs[0].alignment = PP_ALIGN.CENTER
+        run = tf.paragraphs[0].add_run()
+        run.text = title
+        run.font.size = Pt(12)
+        run.font.color.rgb = WHITE
+        run.font.bold = True
+        run.font.name = "Calibri"
+        p2 = tf.add_paragraph()
+        p2.alignment = PP_ALIGN.CENTER
+        p2.space_before = Pt(4)
+        run2 = p2.add_run()
+        run2.text = desc
+        run2.font.size = Pt(9)
+        run2.font.color.rgb = LIGHT_GRAY
+        run2.font.name = "Calibri"
+
+        if num != "4":
+            add_text_box(slide, x + Inches(2.3), Inches(2.85), Inches(0.25), Inches(0.3),
+                         "→", font_size=14, color=ACCENT, alignment=PP_ALIGN.CENTER)
+        x += Inches(2.42)
+
+    add_card(slide, Inches(0.6), Inches(4.15), Inches(12.05), Inches(2.5),
+             "Concurrent Multi-Store Search (Once Stores Are Selected)", [
+                 "Every selected store runs concurrently — thread pool, one dedicated DB connection each",
+                 "Each store independently does its own HNSW ANN search (pgvector, cosine distance)",
+                 "All per-store result lists merge and sort by distance into one candidate pool",
+                 "Candidate pool then proceeds to cross-encoder reranking (bge-reranker-large)",
+                 "Same tiered logic (rules → semantic router → Gemma) decides write-time routing too —",
+                 "  see the Multi-Store Routing table for the document-type → store mapping"
+             ])
+
+    # ════════════════════════════════════════════════════════════════════════
+    # SLIDE 10 — Query & Retrieval Pipeline
+    # ════════════════════════════════════════════════════════════════════════
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    create_section_header(slide, "09", "Query & Retrieval Pipeline",
                           "POST /api/v1/query and the streaming variant /query/stream — full RAG query flow.")
 
     query_steps = [
@@ -675,10 +909,10 @@ def build_presentation():
              ])
 
     # ════════════════════════════════════════════════════════════════════════
-    # SLIDE 8 — GraphRAG Layer
+    # SLIDE 11 — GraphRAG Layer
     # ════════════════════════════════════════════════════════════════════════
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    create_section_header(slide, "07", "GraphRAG Layer",
+    create_section_header(slide, "10", "GraphRAG Layer",
                           "A Neo4j knowledge graph layered on top of Postgres stores — entity extraction, "
                           "relationship mapping, and community detection for multi-hop retrieval.")
 
@@ -745,10 +979,65 @@ def build_presentation():
              ], title_color=GREEN)
 
     # ════════════════════════════════════════════════════════════════════════
-    # SLIDE 9 — Agentic RAG Loop
+    # SLIDE 12 — GraphRAG: Build Time & Query Time (Deep Dive)
     # ════════════════════════════════════════════════════════════════════════
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    create_section_header(slide, "08", "Agentic RAG Loop",
+    create_section_header(slide, "11", "GraphRAG — Build Time & Query Time",
+                          "run_graph_stage() at ingestion writes the graph; route_graphrag() at query time decides "
+                          "local-hop, global map-reduce, or a lighter cross-document expansion.")
+
+    add_card(slide, Inches(0.5), Inches(2.0), Inches(6.1), Inches(4.9),
+             "Build Time — Ingestion Stage 6 (run_graph_stage)", [
+                 "Clear existing graph for this doc (re-ingest safety), upsert Document node",
+                 "assemble_chunk_records() bridges Postgres UUIDs (vector/clause/",
+                 "  document_store) to their chunk text",
+                 "Per-chunk extraction: parallel ThreadPoolExecutor, capped at",
+                 "  GRAPHRAG_EXTRACT_CONCURRENCY=4 — one Gemma 4 call per chunk pulls",
+                 "  entities (org/person/location/product/law/project/concept) + typed",
+                 "  relationships as JSON",
+                 ">200 chunks (GRAPHRAG_MAX_CHUNKS_PER_DOC) → falls back to a single",
+                 "  doc-level extraction instead of per-chunk",
+                 "Entity names canonicalized + MERGEd (dedup across chunks/documents);",
+                 "  relationships written between canonical entity keys",
+                 "Writes are verified — counts reflect chunks that actually landed in",
+                 "  Neo4j, not extraction attempts",
+                 "Additive extraction also runs over table_store / image_store rows",
+                 "  (markdown / OCR / VLM text) so tables and images contribute entities",
+                 "Redis \"dirty\" counter bumped → recompute_communities_task enqueued",
+                 "  (debounced: fires after GRAPHRAG_COMMUNITY_MIN_INTERVAL_SEC=1800s OR",
+                 "  GRAPHRAG_COMMUNITY_DIRTY_DOCS=5 dirty docs) → Louvain community",
+                 "  detection + per-community summaries/embeddings for global search"
+             ], title_color=ACCENT_LIGHT)
+
+    add_card(slide, Inches(6.75), Inches(2.0), Inches(6.1), Inches(4.9),
+             "Query Time — route_graphrag(query)", [
+                 "Extracts entities from the query, checks if any exist as nodes in",
+                 "  Neo4j (fuzzy substring match) → mode = \"local\"",
+                 "Else: query has aggregation cue words (\"summarize\", \"compare\",",
+                 "  \"overall\", \"trends\"...) → mode = \"global\"; else → mode = \"none\"",
+                 "",
+                 "LOCAL: canonicalize query entities → local_neighborhood() walks",
+                 "  GRAPHRAG_LOCAL_HOPS=2 hops across relationship edges, then back out",
+                 "  via MENTIONED_IN to get {pg_id, document_id, store} — these extra",
+                 "  chunks are deduped and merged into the normal vector-search",
+                 "  rerank pool",
+                 "",
+                 "GLOBAL: select top communities (by query-embedding similarity to",
+                 "  summaries, or top-N) → MAP: Gemma per-community \"is this relevant,",
+                 "  partial answer?\" concurrently → REDUCE: Gemma synthesises final",
+                 "  answer from partial answers. Bypasses vector retrieval/reranking",
+                 "  entirely and returns directly",
+                 "",
+                 "NONE: a lighter multi-PDF graph expansion still runs on retrieved",
+                 "  chunks (unless a single document_id is pinned), pulling in related",
+                 "  chunks from other documents that share entities"
+             ], title_color=GREEN)
+
+    # ════════════════════════════════════════════════════════════════════════
+    # SLIDE 13 — Agentic RAG Loop
+    # ════════════════════════════════════════════════════════════════════════
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    create_section_header(slide, "12", "Agentic RAG Loop",
                           "RAVEN/SPYDER loop — iterative query refinement with sufficiency judgment. "
                           "Gated by AGENTIC_RAG_ENABLED, replaces classic retrieval when enabled.")
 
@@ -818,10 +1107,10 @@ def build_presentation():
              ], title_color=ORANGE)
 
     # ════════════════════════════════════════════════════════════════════════
-    # SLIDE 10 — API Reference
+    # SLIDE 14 — API Reference
     # ════════════════════════════════════════════════════════════════════════
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    create_section_header(slide, "09", "API Reference",
+    create_section_header(slide, "13", "API Reference",
                           "All routes under /api/v1 — Documents, Ingestion, Query, Graph, Chats & Health endpoints.")
 
     api_groups = [
@@ -927,10 +1216,10 @@ def build_presentation():
             y += Inches(0.35)
 
     # ════════════════════════════════════════════════════════════════════════
-    # SLIDE 11 — Database Schema
+    # SLIDE 15 — Database Schema
     # ════════════════════════════════════════════════════════════════════════
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    create_section_header(slide, "10", "Database Schema",
+    create_section_header(slide, "14", "Database Schema",
                           "Postgres schema manthan_rag_working — 16 migrations. Plus a separate Neo4j graph store.")
 
     tables = [
@@ -970,10 +1259,10 @@ def build_presentation():
                  font_size=10, color=MEDIUM_GRAY)
 
     # ════════════════════════════════════════════════════════════════════════
-    # SLIDE 12 — Config & Feature Flags
+    # SLIDE 16 — Config & Feature Flags
     # ════════════════════════════════════════════════════════════════════════
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    create_section_header(slide, "11", "Config & Feature Flags",
+    create_section_header(slide, "15", "Config & Feature Flags",
                           "backend/app/config.py declares every advanced capability OFF by default. "
                           "Feature flags control graceful degradation.")
 
@@ -1062,10 +1351,10 @@ def build_presentation():
         x += Inches(3.1)
 
     # ════════════════════════════════════════════════════════════════════════
-    # SLIDE 13 — Frontend
+    # SLIDE 17 — Frontend
     # ════════════════════════════════════════════════════════════════════════
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    create_section_header(slide, "12", "Frontend",
+    create_section_header(slide, "16", "Frontend",
                           "Next.js 14 App Router — full-featured UI for document management, ingestion monitoring, and chat-based queries.")
 
     # Pages
@@ -1116,7 +1405,7 @@ def build_presentation():
              ], title_color=TEAL)
 
     # ════════════════════════════════════════════════════════════════════════
-    # SLIDE 14 — Summary / Thank You
+    # SLIDE 18 — Summary / Thank You
     # ════════════════════════════════════════════════════════════════════════
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     set_slide_bg(slide)
