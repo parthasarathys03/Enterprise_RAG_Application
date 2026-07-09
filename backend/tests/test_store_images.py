@@ -122,12 +122,17 @@ def test_store_tables_writes_enrichment_columns_from_threaded_dict():
                 "detected_units", "table_summary"):
         assert col in sql
 
-    # 28 columns total (21 pre-Slice-3 + 6 enrichment + 1 table_metadata);
-    # template placeholders and each row tuple must all agree on that count.
-    assert captured["template"].count("%s") == 28
+    # 30 columns total (21 pre-Slice-3 + 6 enrichment + 1 table_metadata +
+    # structured_content + structured_content_embedding); template placeholders
+    # and each row tuple must all agree on that count.
+    assert captured["template"].count("%s") == 30
 
     r0, r1 = captured["rows"]
-    assert len(r0) == 28 and len(r1) == 28
+    assert len(r0) == 30 and len(r1) == 30
+    # structured_content(28) + structured_content_embedding(29) are last; with no
+    # VLM sc threaded and no sc embeddings, they fall back to markdown_text / None.
+    assert r0[28] == "m0" and r0[29] is None
+    assert r1[28] == "m1" and r1[29] is None
 
     # Enrichment columns appended AFTER provenance(20): fiscal_year(21),
     # reporting_period(22), currency(23), table_category(24), detected_units(25),
@@ -182,12 +187,14 @@ def test_store_tables_enrichment_fallback_when_dict_missing_entirely():
         svc._store_tables("doc", parsed)   # no table_enrichment kwarg at all
 
     (row,) = captured["rows"]
-    assert len(row) == 28
+    assert len(row) == 30
     assert row[26]                          # table_summary non-empty
     assert row[24] == "balance_sheet"       # derived from caption keyword
     assert row[27] == "{}"                  # table_metadata: no attribute on this double -> {}
     assert row[23] == "USD"                 # derived from "$" in cell
     assert row[21] == "FY2024"              # derived from caption regex
+    assert row[28] == "m0"                  # structured_content falls back to markdown_text
+    assert row[29] is None                  # no structured_content_embedding provided
 
 
 def test_image_rows_shapes_and_serialization():
