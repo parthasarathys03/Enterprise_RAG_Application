@@ -30,6 +30,7 @@ import {
   Sparkles,
   Cpu,
   Square,
+  Network,
 } from "lucide-react";
 import { apiClient } from "@/lib/api-client";
 import type {
@@ -95,6 +96,11 @@ interface AssistantMessage {
   notes: string | null;
   isError?: boolean;
   synthesisInfo?: SynthesisInfo;
+  // Sourced from retrieval_stats.graph_mode / graph_expanded, present on both the
+  // streaming "done" event and the plain JSON fallback response — unlike
+  // synthesisInfo (SSE-only), this is available regardless of which path answered.
+  graphMode?: "none" | "local" | "global" | string;
+  graphExpanded?: number;
   // Agentic RAG stats (PR #28) — present only when AGENTIC_RAG_ENABLED and the
   // backend returns them; the UI block is guarded on its presence.
   agenticStats?: {
@@ -114,6 +120,7 @@ const STORE_META: Record<string, { label: string; color: string; icon: typeof Bo
   research: { label: "Research", title: "Research & academic content store",            color: "bg-amber-500/10 text-amber-400 border-amber-500/20",   icon: BookOpen },
   table:    { label: "Table",    title: "Structured table data store",                  color: "bg-emerald-500/10 text-emerald-400 border-emerald-500/20", icon: FileText },
   image:    { label: "Image",    title: "Image & figure store",                         color: "bg-pink-500/10 text-pink-400 border-pink-500/20",      icon: FileText },
+  graph:    { label: "Graph",    title: "Neo4j knowledge graph (entity/community reasoning)", color: "bg-cyan-500/10 text-cyan-400 border-cyan-500/20", icon: Network },
 };
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
@@ -1244,6 +1251,8 @@ function DocumentChat({
         totalRetrieved: doneData?.retrieval_stats?.total_retrieved ?? 0,
         notes: doneData?.notes ?? null,
         synthesisInfo: localSynthesisInfo ?? undefined,
+        graphMode: doneData?.retrieval_stats?.graph_mode ?? "none",
+        graphExpanded: doneData?.retrieval_stats?.graph_expanded ?? 0,
       };
 
       if (sid === sessionIdRef.current) {
@@ -1567,7 +1576,11 @@ function DocumentChat({
 
                         <div className="flex items-center gap-1 flex-shrink-0" title="Knowledge stores searched for this query">
                           {msg.storesSearched.map((s) => {
-                            const meta = STORE_META[s] ?? STORE_META.vector;
+                            // "graph_communities" is the sentinel retrieval_stats.stores_searched
+                            // value for GraphRAG global (community map-reduce) answers — it isn't
+                            // a real Postgres store, so route it straight to the Graph badge
+                            // instead of falling back to STORE_META.vector ("Document").
+                            const meta = s === "graph_communities" ? STORE_META.graph : STORE_META[s] ?? STORE_META.vector;
                             const Icon = meta.icon;
                             return (
                               <span
@@ -1583,6 +1596,25 @@ function DocumentChat({
                               </span>
                             );
                           })}
+
+                          {/* GraphRAG local mode merges graph-neighborhood chunks into the normal
+                              store pool, so they still report their underlying store (e.g. "Document")
+                              above — add a distinct Graph badge so it's clear the knowledge graph
+                              contributed to this answer. Global mode is already covered by the
+                              "graph_communities" case above, so only local needs this. */}
+                          {msg.graphMode === "local" && (
+                            <span
+                              title="This answer's retrieval also queried the Neo4j knowledge graph (entity-based expansion)"
+                              className={cn(
+                                "inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border cursor-default",
+                                STORE_META.graph.color
+                              )}
+                            >
+                              <Network className="h-2.5 w-2.5" />
+                              {STORE_META.graph.label}
+                              {typeof msg.graphExpanded === "number" && msg.graphExpanded > 0 && ` +${msg.graphExpanded}`}
+                            </span>
+                          )}
 
                           {/* Agentic stats badge — visible only when backend flag is on */}
                           {msg.agenticStats && (
