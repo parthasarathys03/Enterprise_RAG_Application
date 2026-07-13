@@ -298,6 +298,32 @@ async def query_documents(req: QueryRequest):
             logger.exception("Agentic pipeline failed")
             raise HTTPException(status_code=500, detail=f"Agentic pipeline failed: {e}")
 
+        # agentic_pipeline.run() short-circuits to ([], {"graph_mode": "global",
+        # "global_answer": {...}}) when route_graphrag picked global community
+        # search — mirror the classic path's early-return here, otherwise this
+        # falls through to "No relevant documents found" below and the real
+        # graph-synthesized answer is silently discarded.
+        if agentic_stats.get("graph_mode") == "global":
+            _global_answer = agentic_stats.get("global_answer") or {}
+            if _global_answer.get("answer"):
+                return QueryResponse(
+                    answer=_global_answer["answer"],
+                    confidence=0.6,
+                    citations=[],
+                    retrieval_stats={
+                        "total_retrieved": 0,
+                        "pool_size": 0,
+                        "after_reranking": 0,
+                        "stores_searched": ["graph_communities"],
+                        "graph_mode": "global",
+                        "used_communities": _global_answer.get("used_communities", []),
+                    },
+                    query=req.query,
+                    processing_time_seconds=round(time.time() - start, 2),
+                    notes="Answer synthesized from knowledge graph community summaries.",
+                    agentic_stats=agentic_stats,
+                )
+
         if not final_chunks:
             return QueryResponse(
                 answer=(
@@ -492,7 +518,14 @@ async def query_documents(req: QueryRequest):
         "after_reranking": len(final_chunks),
         "stores_searched": stores_searched,
     }
-    if not settings.AGENTIC_RAG_ENABLED:
+    if settings.AGENTIC_RAG_ENABLED:
+        # graph_mode/graph_expanded were computed inside agentic_pipeline.run()
+        # (Phase 0 route_graphrag + local-search merge) and returned via
+        # agentic_stats — they never existed as query.py locals on this path,
+        # so pull them from there instead of the classic-path variables below.
+        retrieval_stats["graph_mode"] = (agentic_stats or {}).get("graph_mode", "none")
+        retrieval_stats["graph_expanded"] = (agentic_stats or {}).get("graph_expanded", 0)
+    else:
         retrieval_stats["graph_expanded"] = graph_expanded  # type: ignore[name-defined]
         retrieval_stats["graph_mode"] = graph_mode  # type: ignore[name-defined]
 
@@ -586,6 +619,18 @@ async def query_documents_stream(req: QueryRequest):
             for ev in stage_events:
                 yield f"data: {_json.dumps(ev)}\n\n"
 
+            # Mirror the non-streaming agentic branch: a global-mode answer
+            # comes back as ([], {"graph_mode": "global", "global_answer": {...}})
+            # and must be streamed as the real answer, not dropped into the
+            # "no documents found" branch below.
+            if agentic_stats.get("graph_mode") == "global":
+                _global_answer = agentic_stats.get("global_answer") or {}
+                if _global_answer.get("answer"):
+                    yield f"data: {_json.dumps({'type': 'token', 'text': _global_answer['answer']})}\n\n"
+                    yield f"data: {_json.dumps({'type': 'done', 'citations': [], 'confidence': 0.6, 'retrieval_stats': {'total_retrieved': 0, 'pool_size': 0, 'after_reranking': 0, 'stores_searched': ['graph_communities'], 'graph_mode': 'global', 'used_communities': _global_answer.get('used_communities', [])}, 'query': req.query, 'processing_time_seconds': round(time.time() - start, 2), 'notes': 'Answer synthesized from knowledge graph community summaries.', 'agentic_stats': agentic_stats})}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
+
             if not final_chunks:
                 yield f"data: {_json.dumps({'type': 'token', 'text': 'No relevant documents found. Please upload relevant documents or try a broader query.'})}\n\n"
                 yield f"data: {_json.dumps({'type': 'done', 'citations': [], 'confidence': 0.0, 'retrieval_stats': {'total_retrieved': 0, 'after_reranking': 0, 'stores_searched': []}, 'query': req.query, 'processing_time_seconds': round(time.time() - start, 2), 'agentic_stats': agentic_stats})}\n\n"
@@ -633,6 +678,8 @@ async def query_documents_stream(req: QueryRequest):
                     "pool_size": pool_size,
                     "after_reranking": len(final_chunks),
                     "stores_searched": stores_searched,
+                    "graph_mode": agentic_stats.get("graph_mode", "none"),
+                    "graph_expanded": agentic_stats.get("graph_expanded", 0),
                 },
                 "query": req.query,
                 "processing_time_seconds": round(time.time() - start, 2),
