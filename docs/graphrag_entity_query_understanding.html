@@ -41,47 +41,10 @@
     --font-mono: ui-monospace, "Cascadia Code", "Consolas", "SFMono-Regular", Menlo, monospace;
   }
 
-  @media (prefers-color-scheme: dark){
-    :root{
-      --paper: #0b111a; --paper-raised: #121a26; --ink: #e8edf5; --ink-soft: #b7c2d1; --ink-faint: #7f8ba0;
-      --line: #263241; --line-strong: #364457; --accent: #5fd1c8; --accent-ink: #06201d; --accent-soft: #123634;
-      --warn: #e3a455; --warn-soft: #3a2a15;
-      --store-vector: #8fb0e8; --store-vector-soft: #1c2b45;
-      --store-clause: #dd93b6; --store-clause-soft: #3a2130;
-      --store-research: #83c99a; --store-research-soft: #1c3626;
-      --store-table: #e3a455; --store-table-soft: #3a2a15;
-      --store-entity: #c3a2e8; --store-entity-soft: #291f3d;
-      --code-bg: #06090f; --code-fg: #dfe7f0; --code-accent: #7fd6cf;
-      --shadow: 0 1px 2px rgba(0,0,0,0.4), 0 8px 24px -12px rgba(0,0,0,0.6);
-    }
-  }
-  :root[data-theme="dark"]{
-    --paper: #0b111a; --paper-raised: #121a26; --ink: #e8edf5; --ink-soft: #b7c2d1; --ink-faint: #7f8ba0;
-    --line: #263241; --line-strong: #364457; --accent: #5fd1c8; --accent-ink: #06201d; --accent-soft: #123634;
-    --warn: #e3a455; --warn-soft: #3a2a15;
-    --store-vector: #8fb0e8; --store-vector-soft: #1c2b45;
-    --store-clause: #dd93b6; --store-clause-soft: #3a2130;
-    --store-research: #83c99a; --store-research-soft: #1c3626;
-    --store-table: #e3a455; --store-table-soft: #3a2a15;
-    --store-entity: #c3a2e8; --store-entity-soft: #291f3d;
-    --code-bg: #06090f; --code-fg: #dfe7f0; --code-accent: #7fd6cf;
-    --shadow: 0 1px 2px rgba(0,0,0,0.4), 0 8px 24px -12px rgba(0,0,0,0.6);
-  }
-  :root[data-theme="light"]{
-    --paper: #eef2f7; --paper-raised: #ffffff; --ink: #101826; --ink-soft: #3c485c; --ink-faint: #6b7889;
-    --line: #ccd5e0; --line-strong: #aab6c6; --accent: #0f6e6a; --accent-ink: #ffffff; --accent-soft: #dcefee;
-    --warn: #a2621a; --warn-soft: #f5e6d3;
-    --store-vector: #4c6fa8; --store-vector-soft: #e2e9f4;
-    --store-clause: #8b3f63; --store-clause-soft: #f3e1ea;
-    --store-research: #3f7a55; --store-research-soft: #e1efe4;
-    --store-table: #a2621a; --store-table-soft: #f5e6d3;
-    --store-entity: #6d3fa8; --store-entity-soft: #ece1f4;
-    --code-bg: #101826; --code-fg: #dfe7f0; --code-accent: #7fd6cf;
-    --shadow: 0 1px 2px rgba(16,24,38,0.06), 0 8px 24px -12px rgba(16,24,38,0.18);
-  }
+  /* Committed to a single light theme — no dark-mode variant. */
 
   *{ box-sizing: border-box; }
-  html{ color-scheme: light dark; }
+  html{ color-scheme: light; }
   body{
     margin: 0; background: var(--paper); color: var(--ink);
     font-family: var(--font-body); font-size: 16px; line-height: 1.6;
