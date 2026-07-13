@@ -29,6 +29,8 @@ import {
   Pencil,
   Sparkles,
   Cpu,
+  Square,
+  Network,
 } from "lucide-react";
 import { apiClient } from "@/lib/api-client";
 import type {
@@ -94,6 +96,11 @@ interface AssistantMessage {
   notes: string | null;
   isError?: boolean;
   synthesisInfo?: SynthesisInfo;
+  // Sourced from retrieval_stats.graph_mode / graph_expanded, present on both the
+  // streaming "done" event and the plain JSON fallback response — unlike
+  // synthesisInfo (SSE-only), this is available regardless of which path answered.
+  graphMode?: "none" | "local" | "global" | string;
+  graphExpanded?: number;
   // Agentic RAG stats (PR #28) — present only when AGENTIC_RAG_ENABLED and the
   // backend returns them; the UI block is guarded on its presence.
   agenticStats?: {
@@ -113,14 +120,8 @@ const STORE_META: Record<string, { label: string; color: string; icon: typeof Bo
   research: { label: "Research", title: "Research & academic content store",            color: "bg-amber-500/10 text-amber-400 border-amber-500/20",   icon: BookOpen },
   table:    { label: "Table",    title: "Structured table data store",                  color: "bg-emerald-500/10 text-emerald-400 border-emerald-500/20", icon: FileText },
   image:    { label: "Image",    title: "Image & figure store",                         color: "bg-pink-500/10 text-pink-400 border-pink-500/20",      icon: FileText },
+  graph:    { label: "Graph",    title: "Neo4j knowledge graph (entity/community reasoning)", color: "bg-cyan-500/10 text-cyan-400 border-cyan-500/20", icon: Network },
 };
-
-const SUGGESTED = [
-  "What is the data retention policy?",
-  "Summarise all NDA termination clauses",
-  "What are the key financial metrics?",
-  "What are the most significant research findings?",
-];
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -1095,6 +1096,10 @@ function DocumentChat({
     setEditText(content);
   };
 
+  const handleStop = () => {
+    abortRef.current?.abort();
+  };
+
   const cancelEdit = () => {
     setEditingIdx(null);
     setEditText("");
@@ -1246,6 +1251,8 @@ function DocumentChat({
         totalRetrieved: doneData?.retrieval_stats?.total_retrieved ?? 0,
         notes: doneData?.notes ?? null,
         synthesisInfo: localSynthesisInfo ?? undefined,
+        graphMode: doneData?.retrieval_stats?.graph_mode ?? "none",
+        graphExpanded: doneData?.retrieval_stats?.graph_expanded ?? 0,
       };
 
       if (sid === sessionIdRef.current) {
@@ -1278,7 +1285,24 @@ function DocumentChat({
         })();
       }
     } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (err instanceof DOMException && err.name === "AbortError") {
+        if (sid === sessionIdRef.current && fullText) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              role: "assistant",
+              content: fullText,
+              confidence: 0,
+              citations: [],
+              processingTime: 0,
+              storesSearched: [],
+              totalRetrieved: 0,
+              notes: "Stopped by user.",
+            },
+          ]);
+        }
+        return;
+      }
       if (sid === sessionIdRef.current) {
         setMessages((prev) => [
           ...prev,
@@ -1396,7 +1420,7 @@ function DocumentChat({
         {messages.length === 0 && !isPending && (
           <div className="h-full flex flex-col items-center justify-center text-center py-12">
             <div className="w-16 h-16 bg-gradient-to-br from-blue-500/20 to-indigo-600/20 rounded-2xl flex items-center justify-center mb-4 border border-blue-500/20">
-              <Bot className="h-8 w-8 text-blue-400" />
+              <MessageSquare className="h-8 w-8 text-blue-400" />
             </div>
             <p className="text-base font-medium text-gray-800 dark:text-gray-200 mb-1">
               Ask about your documents
@@ -1405,19 +1429,6 @@ function DocumentChat({
               I search all uploaded documents using semantic embeddings and synthesise accurate
               answers with source citations.
             </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-w-lg w-full">
-              {SUGGESTED.map((q) => (
-                <button
-                  key={q}
-                  type="button"
-                  onClick={() => send(q)}
-                  className="px-4 py-3 text-sm text-gray-700 dark:text-gray-300 bg-gray-100 dark:bg-gray-800/50 border border-gray-200 dark:border-gray-700/50 rounded-xl hover:bg-gray-200 dark:hover:bg-gray-700/50 hover:border-gray-300 dark:hover:border-gray-600 hover:text-gray-900 dark:hover:text-gray-100 transition-all text-left group"
-                >
-                  <span className="text-blue-400 mr-1.5 group-hover:text-blue-300">→</span>
-                  {q}
-                </button>
-              ))}
-            </div>
           </div>
         )}
 
@@ -1565,7 +1576,11 @@ function DocumentChat({
 
                         <div className="flex items-center gap-1 flex-shrink-0" title="Knowledge stores searched for this query">
                           {msg.storesSearched.map((s) => {
-                            const meta = STORE_META[s] ?? STORE_META.vector;
+                            // "graph_communities" is the sentinel retrieval_stats.stores_searched
+                            // value for GraphRAG global (community map-reduce) answers — it isn't
+                            // a real Postgres store, so route it straight to the Graph badge
+                            // instead of falling back to STORE_META.vector ("Document").
+                            const meta = s === "graph_communities" ? STORE_META.graph : STORE_META[s] ?? STORE_META.vector;
                             const Icon = meta.icon;
                             return (
                               <span
@@ -1581,6 +1596,25 @@ function DocumentChat({
                               </span>
                             );
                           })}
+
+                          {/* GraphRAG local mode merges graph-neighborhood chunks into the normal
+                              store pool, so they still report their underlying store (e.g. "Document")
+                              above — add a distinct Graph badge so it's clear the knowledge graph
+                              contributed to this answer. Global mode is already covered by the
+                              "graph_communities" case above, so only local needs this. */}
+                          {msg.graphMode === "local" && (
+                            <span
+                              title="This answer's retrieval also queried the Neo4j knowledge graph (entity-based expansion)"
+                              className={cn(
+                                "inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border cursor-default",
+                                STORE_META.graph.color
+                              )}
+                            >
+                              <Network className="h-2.5 w-2.5" />
+                              {STORE_META.graph.label}
+                              {typeof msg.graphExpanded === "number" && msg.graphExpanded > 0 && ` +${msg.graphExpanded}`}
+                            </span>
+                          )}
 
                           {/* Agentic stats badge — visible only when backend flag is on */}
                           {msg.agenticStats && (
@@ -1770,17 +1804,25 @@ function DocumentChat({
             className="flex-1 resize-none text-sm bg-white dark:bg-gray-800/50 border-2 border-blue-400 dark:border-blue-500/40 shadow-sm rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500/40 focus:border-blue-600 dark:focus:border-blue-400 outline-none disabled:opacity-50 overflow-y-auto leading-relaxed text-gray-900 dark:text-gray-100 placeholder:text-gray-400 dark:placeholder:text-gray-500 transition-all"
             style={{ minHeight: "46px", maxHeight: "128px" }}
           />
-          <button
-            type="submit"
-            disabled={isPending || !input.trim()}
-            className="flex-shrink-0 w-11 h-11 bg-gradient-to-r from-blue-500 to-indigo-600 text-white rounded-xl hover:from-blue-600 hover:to-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-all shadow-lg shadow-blue-500/20 disabled:shadow-none"
-          >
-            {isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-          </button>
+          {isPending ? (
+            <button
+              type="button"
+              onClick={handleStop}
+              title="Stop generating"
+              className="flex-shrink-0 w-11 h-11 bg-gray-700 text-white rounded-xl hover:bg-gray-800 flex items-center justify-center transition-all shadow-lg"
+            >
+              <Square className="h-4 w-4 fill-current" />
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!input.trim()}
+              className="flex-shrink-0 w-11 h-11 bg-gradient-to-r from-blue-500 to-indigo-600 text-white rounded-xl hover:from-blue-600 hover:to-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-all shadow-lg shadow-blue-500/20 disabled:shadow-none"
+            >
+              <Send className="h-4 w-4" />
+            </button>
+          )}
         </form>
-        <p className="text-[10px] text-gray-400 dark:text-gray-600 mt-2 text-center tracking-wide">
-          BGE similarity search · Re-Ranker · Gemma 4 synthesis
-        </p>
       </div>
     </div>
   );

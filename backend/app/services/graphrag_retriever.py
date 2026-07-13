@@ -29,6 +29,13 @@ _GLOBAL_CUES = {
     "summarize", "summary", "overview", "generally", "broadly",
     "in general", "all documents", "all files", "common", "pattern",
     "patterns", "trend", "trends",
+    # Superlative / extremum cues — "find the X with the highest Y" has no
+    # named entity to seed local_search (the CPU/model is the unknown being
+    # asked for), so without a cue here it fell through to "none" and never
+    # touched the graph at all.
+    "highest", "lowest", "most", "least", "maximum", "minimum", "max", "min",
+    "best", "worst", "top", "fastest", "slowest", "greatest", "largest",
+    "smallest", "rank", "ranking",
 }
 
 

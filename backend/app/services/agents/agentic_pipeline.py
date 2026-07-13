@@ -75,8 +75,9 @@ async def run(
             if graph_service.is_available():
                 from app.services.graphrag_retriever import route_graphrag
                 graph_mode = await asyncio.to_thread(route_graphrag, query)
+                logger.info("STAGE agentic-graphrag-route: mode=%s", graph_mode)
                 await _emit("graphrag_route", {"mode": graph_mode})
-                
+
                 if graph_mode == "global":
                     from app.services.graphrag_retriever import global_search
                     _t = asyncio.get_running_loop().time()
@@ -114,6 +115,7 @@ async def run(
     final_chunks: list = []
     loops = 0
     max_loops = settings.AGENTIC_MAX_LOOPS
+    graph_expanded_total = 0
 
     # ── Bounded retrieval loop ────────────────────────────────────────────────
     while True:
@@ -167,6 +169,7 @@ async def run(
                         if c.chunk_id not in seen_ids:
                             seen_ids.add(c.chunk_id)
                             merged.append(c)
+                            graph_expanded_total += 1
                 except Exception as exc:
                     logger.warning("Agentic GraphRAG local expansion failed: %s", exc)
 
@@ -196,6 +199,7 @@ async def run(
             final_chunks = []
 
         agentic_stats["loops"] = loops
+        agentic_stats["graph_expanded"] = graph_expanded_total
 
         # ── SPYDER sufficiency check ──────────────────────────────────────────
         if not settings.SPYDER_ENABLED:
