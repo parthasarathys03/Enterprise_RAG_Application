@@ -157,21 +157,25 @@ async def run(
             except Exception as exc:
                 logger.warning("hybrid_retrieve failed for query %r: %s", q[:60], exc)
 
-        # Graph expansion (best-effort)
-        if merged and not document_id:
-            if graph_mode == "local":
-                try:
-                    local_chunks = await asyncio.to_thread(
-                        retriever_service.graphrag_local_chunks,
-                        working_query, document_types,
-                    )
-                    for c in local_chunks:
-                        if c.chunk_id not in seen_ids:
-                            seen_ids.add(c.chunk_id)
-                            merged.append(c)
-                            graph_expanded_total += 1
-                except Exception as exc:
-                    logger.warning("Agentic GraphRAG local expansion failed: %s", exc)
+        # Graph expansion (best-effort) — ONLY for entity-based queries. When
+        # route_graphrag() classified the query as "local" it named an entity that
+        # exists in the graph; only then do we walk the graph. Previously
+        # graph_expanded_chunks() ran unconditionally (even for graph_mode == "none"),
+        # so ordinary non-entity questions still received graph-sourced chunks — that
+        # is exactly what we no longer want.
+        if merged and not document_id and graph_mode == "local":
+            try:
+                local_chunks = await asyncio.to_thread(
+                    retriever_service.graphrag_local_chunks,
+                    working_query, document_types,
+                )
+                for c in local_chunks:
+                    if c.chunk_id not in seen_ids:
+                        seen_ids.add(c.chunk_id)
+                        merged.append(c)
+                        graph_expanded_total += 1
+            except Exception as exc:
+                logger.warning("Agentic GraphRAG local expansion failed: %s", exc)
 
             try:
                 extra = await asyncio.to_thread(
@@ -183,6 +187,7 @@ async def run(
                     if c.chunk_id not in seen_ids:
                         seen_ids.add(c.chunk_id)
                         merged.append(c)
+                        graph_expanded_total += 1
             except Exception as exc:
                 logger.warning("Graph expansion failed (non-fatal): %s", exc)
 

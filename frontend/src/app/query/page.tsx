@@ -1549,14 +1549,18 @@ function DocumentChat({
                               </span>
                             </>
                           )}
-                          {msg.synthesisInfo.graphMode && msg.synthesisInfo.graphMode !== "none" && (
+                          {/* Only entity-based (local) queries actually walked the Neo4j graph and
+                              hydrated real, citable chunks from it — global (community map-reduce)
+                              answers have no per-chunk grounding, so surfacing "Graph" for them read
+                              as equally trustworthy when it isn't. Show the indicator for local only. */}
+                          {msg.synthesisInfo.graphMode === "local" && (
                             <>
                               <span className="text-[10px] text-gray-300 dark:text-gray-600 select-none">·</span>
                               <span
                                 className="text-[10px] font-semibold text-cyan-400"
-                                title="This answer's retrieval queried the Neo4j knowledge graph, not just plain vector search"
+                                title="This answer's retrieval queried the Neo4j knowledge graph for entities named in the question"
                               >
-                                Graph: {msg.synthesisInfo.graphMode}
+                                Graph: entity match
                                 {typeof msg.synthesisInfo.graphExpanded === "number" &&
                                   ` (+${msg.synthesisInfo.graphExpanded})`}
                               </span>
@@ -1575,33 +1579,31 @@ function DocumentChat({
                         </div>
 
                         <div className="flex items-center gap-1 flex-shrink-0" title="Knowledge stores searched for this query">
-                          {msg.storesSearched.map((s) => {
-                            // "graph_communities" is the sentinel retrieval_stats.stores_searched
-                            // value for GraphRAG global (community map-reduce) answers — it isn't
-                            // a real Postgres store, so route it straight to the Graph badge
-                            // instead of falling back to STORE_META.vector ("Document").
-                            const meta = s === "graph_communities" ? STORE_META.graph : STORE_META[s] ?? STORE_META.vector;
-                            const Icon = meta.icon;
-                            return (
-                              <span
-                                key={s}
-                                title={meta.title}
-                                className={cn(
-                                  "inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border cursor-default",
-                                  meta.color
-                                )}
-                              >
-                                <Icon className="h-2.5 w-2.5" />
-                                {meta.label}
-                              </span>
-                            );
-                          })}
+                          {msg.storesSearched
+                            .filter((s) => s !== "graph_communities")
+                            .map((s) => {
+                              const meta = STORE_META[s] ?? STORE_META.vector;
+                              const Icon = meta.icon;
+                              return (
+                                <span
+                                  key={s}
+                                  title={meta.title}
+                                  className={cn(
+                                    "inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border cursor-default",
+                                    meta.color
+                                  )}
+                                >
+                                  <Icon className="h-2.5 w-2.5" />
+                                  {meta.label}
+                                </span>
+                              );
+                            })}
 
-                          {/* GraphRAG local mode merges graph-neighborhood chunks into the normal
-                              store pool, so they still report their underlying store (e.g. "Document")
-                              above — add a distinct Graph badge so it's clear the knowledge graph
-                              contributed to this answer. Global mode is already covered by the
-                              "graph_communities" case above, so only local needs this. */}
+                          {/* Show a Graph badge ONLY for entity-based (local) queries — the ones that
+                              actually walked the Neo4j graph and merged real, citable chunks into the
+                              pool. Global (community map-reduce) answers carry no per-chunk citations,
+                              so they no longer surface a Graph indicator at all — see the query
+                              analysis gate in graphrag_retriever.route_graphrag(). */}
                           {msg.graphMode === "local" && (
                             <span
                               title="This answer's retrieval also queried the Neo4j knowledge graph (entity-based expansion)"
@@ -1754,14 +1756,15 @@ function DocumentChat({
                             </span>
                           </>
                         )}
-                        {synthesisInfo.graphMode && synthesisInfo.graphMode !== "none" && (
+                        {/* Same entity-only gating as the final message header below. */}
+                        {synthesisInfo.graphMode === "local" && (
                           <>
                             <span className="text-[10px] text-gray-300 dark:text-gray-600 select-none">·</span>
                             <span
                               className="text-[10px] font-semibold text-cyan-400"
-                              title="This answer's retrieval queried the Neo4j knowledge graph, not just plain vector search"
+                              title="This answer's retrieval queried the Neo4j knowledge graph for entities named in the question"
                             >
-                              Graph: {synthesisInfo.graphMode}
+                              Graph: entity match
                               {typeof synthesisInfo.graphExpanded === "number" && ` (+${synthesisInfo.graphExpanded})`}
                             </span>
                           </>

@@ -304,15 +304,20 @@
             <div class="arch-lane-title">Query — per question<span class="mono">graphrag_retriever.py</span></div>
             <div class="arch-box arch-endpoint">Chat query</div>
             <div class="arch-down">↓</div>
-            <div class="arch-box">RAVEN — reframe + store intent<span class="arch-sub">Gemma 4, Phase 1</span></div>
+            <div class="arch-box arch-emphasis">Gemma 4 — entity/relationship intent gate<span class="arch-sub">Phase 0a · _is_entity_query()</span></div>
             <div class="arch-down">↓</div>
-            <div class="arch-box arch-emphasis">Gemma 4 — NER on the question<span class="arch-sub">separate call, Phase 0</span></div>
+            <div class="arch-box arch-entity">Gemma 4 — NER, canonicalize, match Neo4j?<span class="arch-sub">Phase 0b · only when the gate said "graph"</span></div>
             <div class="arch-down">↓</div>
-            <div class="arch-box arch-entity">Canonicalize → match Neo4j?<span class="arch-sub">fuzzy substring, either direction</span></div>
+            <div class="arch-box">RAVEN — reframe + store intent<span class="arch-sub">Gemma 4, Phase 1 · runs regardless of Phase 0</span></div>
           </div>
         </div>
 
         <p style="max-width:none">The two lanes are asymmetric on purpose: ingestion always runs the graph extraction (when the flag is on), because it doesn't yet know what future questions will ask. Query-time is the opposite — it runs a cheap check first and only pays for a graph traversal (or a community map-reduce) when that check says it's worth it.</p>
+
+        <div class="callout">
+          <span class="callout-label">Phase 0 is two calls, not one</span>
+          <p>A dedicated Gemma&nbsp;4 classifier (Phase 0a) runs before any entity extraction, deciding whether the question is genuinely about an entity's identity or relationships — as opposed to a factual/value lookup that merely mentions one. Only a "graph" verdict proceeds to Phase 0b (NER + Neo4j match). This exists because financial documents are graph-extracted too: a plain question like "What is the revenue of FY 2023-24?" names a fiscal period and a metric that can both exist as graph nodes, and the original single-step fuzzy match wrongly treated that as reason enough to traverse the graph. See <a href="#query-understanding">Query understanding</a> for the full prompt.</p>
+        </div>
       </section>
 
       <section id="full-pipeline">
@@ -339,13 +344,13 @@
           </div>
 
           <div class="mega-block">
-            <div class="mega-block-title"><span class="part-no">B</span>Query arrives — two independent Gemma&nbsp;4 calls</div>
+            <div class="mega-block-title"><span class="part-no">B</span>Query arrives — three independent Gemma&nbsp;4 calls</div>
             <div class="mega-row" style="margin-bottom:0.6rem"><div class="mbox" style="flex-basis:100%"><span class="mbox-tag">Input</span><h5>Chat query</h5><p>The raw question text, exactly as typed.</p></div></div>
             <div class="arrow-v"><svg viewBox="0 0 22 24" width="22" height="24" aria-hidden="true"><line x1="11" y1="0" x2="11" y2="12" stroke="currentColor" stroke-width="2.5"/><polygon points="11,24 3,10 19,10" fill="currentColor"/></svg></div>
             <div class="meanwhile">runs first, decides IF the graph matters — Phase 0</div>
             <div class="mega-row pair">
-              <div class="mbox phase0"><span class="mbox-tag">Gemma 4 call #2 · Phase 0</span><h5>route_graphrag() — NER on the question</h5><p>Extracts named entities from the query itself, canonicalizes each, then checks Neo4j with a fuzzy <code>CONTAINS</code>-either-direction match against existing <code>Entity.key</code> nodes.</p></div>
-              <div class="mbox phase1"><span class="mbox-tag">Gemma 4 call #3 · Phase 1</span><h5>RAVEN — reframe + intent</h5><p>Reframes the query, generates up to 3 sub-queries, and a <code>store_hint</code> — which Postgres stores (policy/financial/legal/research) are worth searching. Runs regardless of Phase 0's outcome.</p></div>
+              <div class="mbox phase0"><span class="mbox-tag">Gemma 4 calls #2 + #3 · Phase 0</span><h5>route_graphrag() — intent gate, then NER</h5><p><strong>#2 Intent gate:</strong> classifies the question "graph" (entity/relationship) or "search" (value/factual lookup) — a value question that merely names an entity no longer counts. <strong>#3 NER:</strong> runs only when #2 said "graph" — extracts entities, canonicalizes each, checks Neo4j with a fuzzy <code>CONTAINS</code>-either-direction match against existing <code>Entity.key</code> nodes.</p></div>
+              <div class="mbox phase1"><span class="mbox-tag">Gemma 4 call #4 · Phase 1</span><h5>RAVEN — reframe + intent</h5><p>Reframes the query, generates up to 3 sub-queries, and a <code>store_hint</code> — which Postgres stores (policy/financial/legal/research) are worth searching. Runs regardless of Phase 0's outcome.</p></div>
             </div>
           </div>
 
@@ -358,15 +363,15 @@
             <div class="mega-block-title"><span class="part-no">C</span>Routing decision — graph_mode ∈ { local, global, none }</div>
             <div class="branch-grid">
               <div class="branch-card local">
-                <span class="branch-when">entity matched in Neo4j</span>
+                <span class="branch-when">Phase 0a says "graph" AND an entity matched in Neo4j</span>
                 <span class="branch-name">Local</span>
-                <p><code>local_neighborhood(entity_keys, hops=2)</code> walks outward from the matched entity through typed relationship edges, scoring direct mentions 1.0 and 1-hop neighbours 0.5. Results are hydrated into real chunk text from Postgres.</p>
+                <p><code>local_neighborhood(entity_keys, hops=2)</code> walks outward from the matched entity through typed relationship edges — direct mentions score 1.0, each further hop scores 1/(1+hop_distance): 0.5 at hop 1, 0.33 at hop 2 (up to 3 hops supported). Because entities are MERGEd by canonical key, this genuinely crosses document boundaries. Results are hydrated into real chunk text from Postgres.</p>
                 <div class="branch-out">↓ merges into Part D below</div>
               </div>
               <div class="branch-card global">
-                <span class="branch-when">no entity, but a cue word (highest / compare / summarize / rank …)</span>
+                <span class="branch-when">not eligible for local, but a cue word (highest / compare / summarize / rank …)</span>
                 <span class="branch-name">Global</span>
-                <p>Selects the top Community summaries, runs a Gemma <strong>MAP</strong> pass (one partial answer per community) then a <strong>REDUCE</strong> pass (final synthesis). No chunk retrieval, no citations.</p>
+                <p>Selects the top Community summaries, runs a Gemma <strong>MAP</strong> pass (one partial answer per community) then a <strong>REDUCE</strong> pass (final synthesis). No chunk retrieval, no citations, and no Graph badge in the UI.</p>
                 <div class="branch-out">↓ <strong>bypasses Part D</strong> — answer already complete</div>
               </div>
               <div class="branch-card none">
@@ -402,7 +407,7 @@
               </div>
               <div class="stage">
                 <div class="rail-dot"><span class="num">4</span></div>
-                <div class="stage-body"><h4>Synthesize — Gemma 4 call #4</h4><p>Writes the final answer from the reranked chunks.</p></div>
+                <div class="stage-body"><h4>Synthesize — Gemma 4 call #5</h4><p>Writes the final answer from the reranked chunks.</p></div>
               </div>
             </div>
           </div>
@@ -416,7 +421,7 @@
             <div class="mega-block-title"><span class="part-no">E</span>Response</div>
             <div class="mega-row">
               <div class="mbox"><span class="mbox-tag">Local</span><h5>Real store badge + Graph +N</h5><p>e.g. <span class="chip research">Research</span> <span class="chip entity">Graph +6</span>, citations included.</p></div>
-              <div class="mbox"><span class="mbox-tag">Global</span><h5>Graph badge alone</h5><p><span class="chip entity">Graph</span>, no per-chunk citations — the answer came from community summaries.</p></div>
+              <div class="mbox"><span class="mbox-tag">Global</span><h5>No graph badge</h5><p>The answer still comes from community summaries, but the UI shows no <span class="chip entity">Graph</span> badge at all — only entity-based (local) hits are labeled, since a global answer carries no per-chunk citation to back the label.</p></div>
               <div class="mbox"><span class="mbox-tag">None</span><h5>Real store badge(s) only</h5><p>No Graph badge — Neo4j was never consulted for this question.</p></div>
             </div>
           </div>
@@ -495,15 +500,30 @@ MERGE (e)-[m:MENTIONED_IN]->(d:Document {id: <span class="kw">$doc_id</span>})
           <span class="kicker">Query time</span>
           <h2>Two kinds of understanding, not one</h2>
         </div>
-        <p class="lede">It's tempting to think of "query understanding" as a single step. MANTHAN actually runs two independent Gemma&nbsp;4 calls that answer two different questions, in a fixed order:</p>
+        <p class="lede">It's tempting to think of "query understanding" as a single step. MANTHAN actually runs three independent Gemma&nbsp;4 calls that answer three different questions, in a fixed order:</p>
 
-        <div class="flowline" role="img" aria-label="Phase 0: route_graphrag decides whether the graph is relevant. Phase 1: RAVEN decides which stores and sub-queries to search.">
-          <div class="step accent"><span class="tag">Phase 0 · first</span><span class="label">route_graphrag()</span><span class="note">"Does this question name something the graph already knows?"</span></div>
-          <div class="step accent"><span class="tag">Phase 1 · next</span><span class="label">RAVEN reframe</span><span class="note">"Which Postgres stores, and what sub-questions?"</span></div>
+        <div class="flowline" role="img" aria-label="Phase 0a: an intent gate decides if this is an entity question at all. Phase 0b: route_graphrag extracts entities and checks the graph. Phase 1: RAVEN decides which stores and sub-queries to search.">
+          <div class="step accent"><span class="tag">Phase 0a · first</span><span class="label">_is_entity_query()</span><span class="note">"Does this question WANT the entity graph, or is it a value lookup?"</span></div>
+          <div class="step accent"><span class="tag">Phase 0b · if "graph"</span><span class="label">route_graphrag() NER</span><span class="note">"Does this question name something the graph already knows?"</span></div>
+          <div class="step accent"><span class="tag">Phase 1 · always</span><span class="label">RAVEN reframe</span><span class="note">"Which Postgres stores, and what sub-questions?"</span></div>
         </div>
 
-        <h3>Phase 0 — is this an entity question?</h3>
-        <p><code>route_graphrag(query)</code> runs a Gemma NER pass over the raw question text — the same entity-extraction capability used at ingestion, just pointed at eight words instead of a chunk. If it finds a name, each one is canonicalized and checked against Neo4j with a deliberately forgiving match:</p>
+        <h3>Phase 0a — does this question even want the graph?</h3>
+        <p>Before spending an entity-extraction call, a dedicated Gemma&nbsp;4 classifier answers a narrower question first: is this genuinely about an entity's identity or relationships, or a plain factual/value lookup that merely happens to mention one? Only a <code>"graph"</code> verdict proceeds to Phase 0b below — everything else, including questions that name a fiscal period, product, or organisation, falls through to the cue-word check instead.</p>
+        <pre><code><span class="c">// graphrag_retriever.py — _ENTITY_INTENT_PROMPT (abbreviated)</span>
+Answer <span class="s">"graph"</span> ONLY for identity/role or entity-relationship questions —
+  e.g. <span class="s">"Who is &lt;person&gt;?"</span>, <span class="s">"How is &lt;X&gt; related to &lt;Y&gt;?"</span>
+Answer <span class="s">"search"</span> for everything else — value/metric lookups, dates,
+  counts, summaries — EVEN IF they mention a named period, product, or org.
+  e.g. <span class="s">"What is the revenue of FY 2023-24 - Planned?"</span> is <span class="s">"search"</span>.
+Respond with ONLY JSON: {<span class="s">"mode"</span>: <span class="s">"graph"</span> | <span class="s">"search"</span>}</code></pre>
+        <div class="callout">
+          <span class="callout-label">Why this exists</span>
+          <p>The original Phase 0 was a single fuzzy entity-match, no intent check: any noun phrase in the query that happened to fuzzy-match a graph node routed straight to local mode. Financial documents are graph-extracted too, so a plain value question like "What is the revenue of FY 2023-24?" named a fiscal period and a metric that both already existed as nodes — and got wrongly routed into local mode, dragging in unrelated graph chunks. The intent gate fixes this at the source: value lookups never reach entity extraction at all.</p>
+        </div>
+
+        <h3>Phase 0b — which entity, and does it exist in the graph?</h3>
+        <p><code>route_graphrag(query)</code> then runs a Gemma NER pass over the raw question text — the same entity-extraction capability used at ingestion, just pointed at eight words instead of a chunk. Each extracted name is canonicalized and checked against Neo4j with a deliberately forgiving match:</p>
         <pre><code><span class="c">// graphrag_retriever.py — fuzzy match against existing Entity.key nodes</span>
 MATCH (e:Entity) WHERE any(k IN <span class="kw">$keys</span> WHERE e.key CONTAINS k OR k CONTAINS e.key)
 RETURN count(e) AS cnt</code></pre>
@@ -522,20 +542,20 @@ RETURN count(e) AS cnt</code></pre>
 
         <div class="router-flow">
           <div class="tier-card">
-            <div class="tier-badge"><span class="tier-no">Local</span><span class="tier-cost">entity found</span></div>
+            <div class="tier-badge"><span class="tier-no">Local</span><span class="tier-cost">graph intent + entity found</span></div>
             <div>
-              <h4>A named entity matched the graph</h4>
-              <p class="mech">Every matched entity key seeds a <code>local_neighborhood(entity_keys, hops=2)</code> Cypher traversal — walking outward through typed relationship edges (never through <code>MENTIONED_IN</code> or <code>IN_COMMUNITY</code>, which aren't knowledge edges) and collecting every chunk that mentions the entity directly (score 1.0) or sits one hop away (score 0.5). Those chunks are hydrated with real text from Postgres and merged into the normal retrieval pool before reranking.</p>
-              <div class="gate"><span>entity match</span><span class="arrow">→</span><strong>local_neighborhood()</strong><span class="arrow">→</span><span>chunks merged into pool, <span class="chip entity">Graph +N</span> badge</span></div>
+              <h4>Gemma says this is an entity question, and it matches the graph</h4>
+              <p class="mech">Two gates must both pass: the Phase 0a intent classifier must answer <code>"graph"</code> (see <a href="#query-understanding">Query understanding</a>), and at least one extracted entity must fuzzy-match an existing <code>Entity.key</code>. Only then does <code>local_neighborhood(entity_keys, hops=2)</code> run its Cypher traversal — walking outward through typed relationship edges (never through <code>MENTIONED_IN</code> or <code>IN_COMMUNITY</code>, which aren't knowledge edges) up to the configured depth: direct mentions score 1.0, each further hop scores 1/(1+hop_distance) — 0.5 at hop 1, 0.33 at hop 2 (up to 3 hops supported) — genuinely crossing document boundaries wherever an entity is shared. Those chunks are hydrated with real text from Postgres and merged into the normal retrieval pool before reranking.</p>
+              <div class="gate"><span>graph intent + entity match</span><span class="arrow">→</span><strong>local_neighborhood(hops=2)</strong><span class="arrow">→</span><span>chunks merged into pool, <span class="chip entity">Graph +N</span> badge</span></div>
             </div>
           </div>
           <div class="connector"></div>
           <div class="tier-card">
-            <div class="tier-badge"><span class="tier-no">Global</span><span class="tier-cost">no entity, cue word</span></div>
+            <div class="tier-badge"><span class="tier-no">Global</span><span class="tier-cost">not local + cue word</span></div>
             <div>
-              <h4>No entity, but an aggregation or superlative cue</h4>
-              <p class="mech">When NER finds nothing (or nothing the graph recognizes), the query is checked against a cue-word set — originally aggregation words like <em>compare</em>, <em>summarize</em>, <em>trend</em>, extended this session with superlatives (<em>highest</em>, <em>lowest</em>, <em>best</em>, <em>rank</em>) so "find the X with the highest Y" routes here instead of falling through unanswered. A match selects the most relevant Community summaries, runs a Gemma MAP pass (one partial answer per community) and a REDUCE pass (final synthesis) — no chunk retrieval, no per-chunk citations.</p>
-              <div class="gate"><span>cue word, no entity</span><span class="arrow">→</span><strong>community MAP → REDUCE</strong><span class="arrow">→</span><span>answer from graph alone, <span class="chip entity">Graph</span> badge only</span></div>
+              <h4>Not eligible for local, but an aggregation or superlative cue</h4>
+              <p class="mech">Reached whenever local doesn't fire — either Phase 0a said this isn't an entity/relationship question, or it is but no extracted entity matches the graph — <strong>and</strong> the query has a cue word from the aggregation/superlative set: originally words like <em>compare</em>, <em>summarize</em>, <em>trend</em>, extended this session with superlatives (<em>highest</em>, <em>lowest</em>, <em>best</em>, <em>rank</em>) so "find the X with the highest Y" routes here instead of falling through unanswered. A match selects the most relevant Community summaries, runs a Gemma MAP pass (one partial answer per community) and a REDUCE pass (final synthesis) — no chunk retrieval, no per-chunk citations, and no Graph badge in the UI (a citation-free community answer is no longer visually equated with a citation-backed local hit).</p>
+              <div class="gate"><span>not local + cue word</span><span class="arrow">→</span><strong>community MAP → REDUCE</strong><span class="arrow">→</span><span>answer from graph alone, no badge</span></div>
             </div>
           </div>
           <div class="connector"></div>
@@ -566,7 +586,11 @@ RETURN count(e) AS cnt</code></pre>
             <p>Gemma&nbsp;4 read the author-bio chunk and extracted the relationship <code>(Lenovo)-[:WORKS_AT]-&gt;(Kelvin He)</code>, confidence <strong class="num">1.0</strong>, description "Kelvin He is an AI Data Scientist at Lenovo." The edge carries <code>page_numbers: [15]</code> and the exact source chunk id.</p>
           </div>
           <div class="trace-step">
-            <span class="t-label">Phase 0 — route_graphrag</span>
+            <span class="t-label">Phase 0a — intent gate</span>
+            <p>"Who is X and what is his role at Y?" is squarely an identity/role question → Gemma answers <code>"graph"</code>. Proceeds to Phase 0b (contrast the FY-2023-24 revenue example in the callout above, which the same gate answers <code>"search"</code>).</p>
+          </div>
+          <div class="trace-step">
+            <span class="t-label">Phase 0b — route_graphrag NER</span>
             <p>Query-time NER extracts <strong>"Kelvin He"</strong> (and "Lenovo") from the question. Canonicalizing "Kelvin He" finds a matching <code>Entity.key</code> already sitting in Neo4j from the ingestion step above → mode = <strong>local</strong>.</p>
           </div>
           <div class="trace-step">
@@ -581,6 +605,11 @@ RETURN count(e) AS cnt</code></pre>
             <span class="t-label">Response</span>
             <p>The chat UI shows <span class="chip research">Research</span> (the underlying <code>document_store</code> chunk) alongside <span class="chip entity">Graph +6</span> (the six graph-contributed chunks), citing <code>Lenovo_Research.pdf</code> pages 1 and 15 — a one-to-one match back to the Neo4j edge extracted in step one.</p>
           </div>
+        </div>
+
+        <div class="callout">
+          <span class="callout-label">Note on this trace</span>
+          <p>This trace predates the multi-hop depth fix: <code>local_search()</code> had a default-value bug (<code>hops=1</code> combined with a dead <code>hops or GRAPHRAG_LOCAL_HOPS</code> fallback) that silently capped every live query at 1 hop regardless of the <code>hops=2</code> shown in the code, so the "41 graph hits" above only ever explored hop 0 + hop 1. With the fix applied, the same question now genuinely reaches hop 2 as well and may surface additional, more indirectly-connected chunks.</p>
         </div>
       </section>
 
@@ -600,7 +629,7 @@ RETURN count(e) AS cnt</code></pre>
               <tr><td><code>GRAPHRAG_MAX_CHUNKS_PER_DOC</code></td><td class="num">200</td><td>Extraction cap per document — cost control on very long files.</td></tr>
               <tr><td><code>GRAPHRAG_EXTRACT_CONCURRENCY</code></td><td class="num">4</td><td>Parallel Gemma calls during ingestion's graph pass.</td></tr>
               <tr><td><code>GRAPHRAG_LOCAL_TOP_ENTITIES</code></td><td class="num">10</td><td>Max entities considered per query in local mode.</td></tr>
-              <tr><td><code>GRAPHRAG_LOCAL_HOPS</code></td><td class="num">2</td><td>Neighborhood radius walked outward from a matched entity.</td></tr>
+              <tr><td><code>GRAPHRAG_LOCAL_HOPS</code></td><td class="num">2</td><td>Neighborhood radius walked outward from a matched entity — genuinely honored end-to-end as of this session's fix (see the callout on the worked example).</td></tr>
               <tr><td><code>GRAPHRAG_GLOBAL_MAX_COMMUNITIES</code></td><td class="num">8</td><td>Communities considered per global-mode question.</td></tr>
               <tr><td><code>GRAPHRAG_COMMUNITY_MIN_INTERVAL_SEC</code></td><td class="num">1800</td><td>Minimum time between Louvain rebuilds, if dirty.</td></tr>
               <tr><td><code>GRAPHRAG_COMMUNITY_DIRTY_DOCS</code></td><td class="num">5</td><td>...or rebuild early once this many documents have queued up dirty.</td></tr>
@@ -613,7 +642,14 @@ RETURN count(e) AS cnt</code></pre>
   </div>
 
   <footer class="colophon">
-    <p style="max-width:none">Grounded in the codebase as of this session's GraphRAG debugging work — badge routing, superlative cue words, and the agentic path's <code>graph_mode</code>/<code>graph_expanded</code> plumbing were fixed and verified live in this same session.</p>
+    <p style="max-width:none">Grounded in the codebase as of this session's GraphRAG debugging work. Confirmed bugs found and fixed, in the order they surfaced:</p>
+    <ol style="max-width: 74ch; color: var(--ink-faint); font-size: 0.85rem; padding-left: 1.2rem; margin: 0.6rem 0 1.6rem;">
+      <li style="margin-bottom:0.5rem">The chat UI showed a <code>Graph</code> indicator for community (global) answers, not just entity-based (local) ones — badge logic now gates on <code>graphMode === "local"</code> only <span class="mono">(frontend/src/app/query/page.tsx)</span>.</li>
+      <li style="margin-bottom:0.5rem">The legacy multi-PDF expansion (<code>graph_expanded_chunks</code>) ran unconditionally, including for <code>graph_mode == "none"</code> — removed from the classic/streaming paths entirely; now runs only inside the agentic pipeline's <code>local</code> branch, additively <span class="mono">(query.py, agents/agentic_pipeline.py)</span>.</li>
+      <li style="margin-bottom:0.5rem"><code>route_graphrag()</code> over-triggered local mode on value/metric lookups that merely named an entity (e.g. a fiscal period) — added the Phase 0a Gemma intent gate, <code>_is_entity_query()</code>, described above <span class="mono">(graphrag_retriever.py)</span>.</li>
+      <li style="margin-bottom:0.5rem"><code>extract_entities()</code> misread a Gemma response that legitimately found zero entities as a parse failure (<code>if parsed:</code> instead of <code>if parsed is not None:</code>), which fell through to a noisy regex fallback that invented pseudo-entities from capitalized phrases like table headers — the same class of bug that fed spurious matches into bug&nbsp;3 above <span class="mono">(entity_service.py)</span>.</li>
+      <li>Multi-hop depth was silently stuck at 1 instead of the configured 2: <code>local_search()</code>'s <code>hops</code> parameter defaulted to the truthy literal <code>1</code>, making <code>hops or settings.GRAPHRAG_LOCAL_HOPS</code> dead code. Fixed to resolve from config via explicit <code>is None</code> checks — local mode now genuinely performs multi-hop, cross-document traversal at the configured depth <span class="mono">(graphrag_retriever.py, retriever_service.py)</span>.</li>
+    </ol>
     <div class="files">
       <div>backend/app/services/graph_extraction_service.py</div>
       <div>backend/app/services/graph_service.py</div>
@@ -625,6 +661,7 @@ RETURN count(e) AS cnt</code></pre>
       <div>backend/app/services/agents/raven_agent.py</div>
       <div>backend/app/api/routes/query.py</div>
       <div>backend/app/config.py</div>
+      <div>frontend/src/app/query/page.tsx</div>
     </div>
   </footer>
 </div>

@@ -440,23 +440,14 @@ async def query_documents(req: QueryRequest):
             except Exception as _gl_exc:
                 logger.warning("GraphRAG local_search failed (non-fatal): %s", _gl_exc)
 
-        # Multi-PDF graph expansion (best-effort, no-op when Neo4j down). Skip when
-        # the caller pinned a single document — expanding to other docs is wrong then.
-        # Also skip if graph_mode handled expansion above.
-        if graph_mode == "none" and retrieved and not req.document_id:
-            try:
-                _t = time.time()
-                extra = await asyncio.to_thread(
-                    retriever_service.graph_expanded_chunks,
-                    req.query, retrieved,
-                    document_types=req.document_types,
-                )
-                if extra:
-                    retrieved.extend(extra)
-                    graph_expanded = len(extra)
-                    logger.info("STAGE graph-expand: %.2fs (+%d chunks)", time.time() - _t, graph_expanded)
-            except Exception as e:
-                logger.warning("Graph expansion skipped: %s", e)
+        # The legacy multi-PDF graph expansion (graph_expanded_chunks) used to run
+        # here for graph_mode == "none" — i.e. for ordinary, non-entity questions —
+        # mining entities from the retrieved chunk text and pulling in related
+        # documents via the graph. That meant "normal" questions still got graph
+        # contributions even though route_graphrag() found no entity to justify it.
+        # GraphRAG now only participates when the query itself names an entity that
+        # exists in the graph (graph_mode == "local", handled above); a "none"
+        # result means the plain vector/hybrid pipeline answers with no graph.
 
         total_retrieved = len(retrieved)
 
@@ -790,18 +781,10 @@ async def query_documents_stream(req: QueryRequest):
                 except Exception as _sl_exc:
                     logger.warning("GraphRAG local (stream) failed: %s", _sl_exc)
 
-            if stream_graph_mode == "none" and not req.document_id:
-                try:
-                    extra = await asyncio.to_thread(
-                        retriever_service.graph_expanded_chunks,
-                        req.query, retrieved,
-                        document_types=req.document_types,
-                    )
-                    if extra:
-                        retrieved.extend(extra)
-                        stream_graph_expanded = len(extra)
-                except Exception as e:
-                    logger.warning("Graph expansion skipped: %s", e)
+            # Legacy multi-PDF graph expansion for non-entity ("none") questions is
+            # intentionally NOT run here — GraphRAG only participates when the query
+            # names an entity present in the graph (stream_graph_mode == "local",
+            # handled above). See the matching note in the non-streaming path.
 
             # ── 4. Rerank ─────────────────────────────────────────────────────
             yield f"data: {_json.dumps({'type': 'status', 'stage': 'ranking', 'message': 'Ranking results...'})}\n\n"
