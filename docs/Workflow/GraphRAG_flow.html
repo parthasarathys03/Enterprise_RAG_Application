@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MANTHAN — Entity Extraction &amp; Query Understanding</title>
+<meta name="description" content="How Gemma 4 turns chunks into a Neo4j entity graph at ingestion, and how it turns a question into an intent and a local/global/none graph-routing decision at query time." />
+
+<style>
+  :root{
+    --paper: #eef2f7;
+    --paper-raised: #ffffff;
+    --ink: #101826;
+    --ink-soft: #3c485c;
+    --ink-faint: #6b7889;
+    --line: #ccd5e0;
+    --line-strong: #aab6c6;
+    --accent: #0f6e6a;
+    --accent-ink: #ffffff;
+    --accent-soft: #dcefee;
+    --warn: #a2621a;
+    --warn-soft: #f5e6d3;
+    --store-vector: #4c6fa8;
+    --store-vector-soft: #e2e9f4;
+    --store-clause: #8b3f63;
+    --store-clause-soft: #f3e1ea;
+    --store-research: #3f7a55;
+    --store-research-soft: #e1efe4;
+    --store-table: #a2621a;
+    --store-table-soft: #f5e6d3;
+    --store-entity: #6d3fa8;
+    --store-entity-soft: #ece1f4;
+    --code-bg: #101826;
+    --code-fg: #dfe7f0;
+    --code-accent: #7fd6cf;
+    --shadow: 0 1px 2px rgba(16,24,38,0.06), 0 8px 24px -12px rgba(16,24,38,0.18);
+    --radius: 3px;
+
+    --font-display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, "Times New Roman", serif;
+    --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", "Consolas", "SFMono-Regular", Menlo, monospace;
+  }
+
+  /* Committed to a single light theme — no dark-mode variant. */
+
+  *{ box-sizing: border-box; }
+  html{ color-scheme: light; }
+  body{
+    margin: 0; background: var(--paper); color: var(--ink);
+    font-family: var(--font-body); font-size: 16px; line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  a{ color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+  a:focus-visible, button:focus-visible, summary:focus-visible{
+    outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px;
+  }
+  h1,h2,h3,h4{ font-family: var(--font-display); font-weight: 600; text-wrap: balance; color: var(--ink); margin: 0 0 0.5em; }
+  p{ margin: 0 0 1em; max-width: 68ch; color: var(--ink-soft); }
+  code, .mono{ font-family: var(--font-mono); font-size: 0.88em; }
+  code{ background: var(--accent-soft); color: var(--ink); padding: 0.1em 0.4em; border-radius: 2px; }
+  .num{ font-variant-numeric: tabular-nums; }
+
+  .shell{ max-width: 1180px; margin: 0 auto; padding: 0 clamp(1rem, 3vw, 2.5rem); }
+
+  header.masthead{ border-bottom: 1px solid var(--line); padding: clamp(2rem, 5vw, 3.5rem) 0 2rem; }
+  .eyebrow{
+    display: inline-flex; align-items: center; gap: 0.5em;
+    font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.14em; text-transform: uppercase;
+    color: var(--accent); margin-bottom: 1rem;
+  }
+  .eyebrow::before{ content: ""; width: 7px; height: 7px; background: var(--accent); display: inline-block; border-radius: 1px; transform: rotate(45deg); }
+  h1.title{ font-size: clamp(2rem, 4vw, 2.7rem); line-height: 1.12; max-width: 24ch; }
+  .subtitle{ font-size: 1.15rem; max-width: 52ch; color: var(--ink-soft); margin-top: 0.6rem; }
+  .meta-row{ display: flex; flex-wrap: wrap; gap: 1.6rem; margin-top: 1.6rem; font-family: var(--font-mono); font-size: 0.78rem; color: var(--ink-faint); }
+  .meta-row dt{ text-transform: uppercase; letter-spacing: 0.08em; font-size: 0.68rem; margin-bottom: 0.2em; }
+  .meta-row dd{ margin: 0; color: var(--ink-soft); }
+
+  .layout{ display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: clamp(1.5rem, 4vw, 3.5rem); padding: 2.5rem 0 5rem; align-items: start; }
+  nav.rail{ position: sticky; top: 1.5rem; display: flex; flex-direction: column; gap: 0.15rem; font-family: var(--font-mono); font-size: 0.82rem; }
+  nav.rail a{ color: var(--ink-faint); text-decoration: none; padding: 0.4rem 0.6rem; border-left: 2px solid transparent; border-radius: 0 3px 3px 0; }
+  nav.rail a:hover{ color: var(--ink); background: var(--paper-raised); }
+  nav.rail a.active{ color: var(--accent); border-left-color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+  nav.rail .rail-title{ font-size: 0.68rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--ink-faint); padding: 0 0.6rem; margin: 1.1rem 0 0.3rem; }
+  nav.rail .rail-title:first-child{ margin-top: 0; }
+
+  main{ min-width: 0; }
+  section{ margin-bottom: 4rem; scroll-margin-top: 1.5rem; }
+  section > .section-head{ margin-bottom: 1.5rem; }
+  section h2{ font-size: 1.55rem; }
+  section h3{ font-size: 1.12rem; margin-top: 1.8rem; }
+  .kicker{ font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent); display: block; margin-bottom: 0.4rem; }
+  .lede{ font-size: 1.05rem; max-width: 64ch; }
+
+  .panel{ background: var(--paper-raised); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 1.5rem 1.7rem; }
+  .panel + .panel{ margin-top: 1rem; }
+
+  .flowline{ display: flex; flex-wrap: wrap; align-items: stretch; gap: 0; margin: 1.8rem 0; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--paper-raised); }
+  .flowline .step{ flex: 1 1 140px; padding: 1rem 1.1rem; border-right: 1px solid var(--line); position: relative; }
+  .flowline .step:last-child{ border-right: none; }
+  .flowline .step .tag{ font-family: var(--font-mono); font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--ink-faint); display: block; margin-bottom: 0.3rem; }
+  .flowline .step .label{ font-weight: 600; font-size: 0.95rem; }
+  .flowline .step.accent{ background: var(--accent-soft); }
+  .flowline .step .note{ font-size: 0.78rem; color: var(--ink-faint); margin-top: 0.25rem; }
+
+  .stage-list{ position: relative; margin: 1.6rem 0; }
+  .stage{ display: grid; grid-template-columns: 42px minmax(0,1fr); gap: 1rem; position: relative; padding-bottom: 1.8rem; }
+  .stage:last-child{ padding-bottom: 0; }
+  .stage .rail-dot{ width: 42px; display: flex; flex-direction: column; align-items: center; }
+  .stage .rail-dot .num{ width: 30px; height: 30px; border-radius: 50%; background: var(--paper-raised); border: 1.5px solid var(--accent); color: var(--accent); font-family: var(--font-mono); font-weight: 700; font-size: 0.82rem; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .stage .rail-dot .spine{ flex: 1; width: 1.5px; background: var(--line-strong); margin-top: 2px; }
+  .stage:last-child .rail-dot .spine{ display: none; }
+  .stage .stage-body h4{ font-size: 1.02rem; margin-bottom: 0.35rem; }
+  .stage .stage-body{ padding-top: 0.2rem; }
+
+  .chip{ display: inline-flex; align-items: center; gap: 0.4em; font-family: var(--font-mono); font-size: 0.74rem; font-weight: 600; padding: 0.18em 0.6em; border-radius: 20px; white-space: nowrap; }
+  .chip::before{ content:""; width:7px; height:7px; border-radius:50%; }
+  .chip.vector{ background: var(--store-vector-soft); color: var(--store-vector); } .chip.vector::before{ background: var(--store-vector); }
+  .chip.clause{ background: var(--store-clause-soft); color: var(--store-clause); } .chip.clause::before{ background: var(--store-clause); }
+  .chip.research{ background: var(--store-research-soft); color: var(--store-research); } .chip.research::before{ background: var(--store-research); }
+  .chip.table{ background: var(--store-table-soft); color: var(--store-table); } .chip.table::before{ background: var(--store-table); }
+  .chip.entity{ background: var(--store-entity-soft); color: var(--store-entity); } .chip.entity::before{ background: var(--store-entity); }
+
+  .table-wrap{ overflow-x: auto; margin: 1.4rem 0; border: 1px solid var(--line); border-radius: var(--radius); }
+  table{ border-collapse: collapse; width: 100%; min-width: 520px; font-size: 0.92rem; background: var(--paper-raised); }
+  caption{ caption-side: top; text-align: left; padding: 0.6rem 0.9rem; font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--ink-faint); border-bottom: 1px solid var(--line); }
+  th, td{ text-align: left; padding: 0.65rem 0.9rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  thead th{ font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-faint); font-weight: 600; background: color-mix(in srgb, var(--paper) 45%, var(--paper-raised)); }
+  tbody tr:last-child td{ border-bottom: none; }
+  td.num, th.num{ font-variant-numeric: tabular-nums; font-family: var(--font-mono); }
+
+  pre{ background: var(--code-bg); color: var(--code-fg); padding: 1rem 1.2rem; border-radius: var(--radius); overflow-x: auto; font-family: var(--font-mono); font-size: 0.85rem; line-height: 1.55; margin: 1rem 0; }
+  pre code{ background: none; color: inherit; padding: 0; }
+  pre .c{ color: var(--code-accent); }
+  pre .kw{ color: #e3a455; }
+  pre .s{ color: #83c99a; }
+
+  .router-flow{ display: flex; flex-direction: column; gap: 0; margin: 1.8rem 0; }
+  .tier-card{ display: grid; grid-template-columns: 96px minmax(0,1fr); gap: 1.2rem; background: var(--paper-raised); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.3rem 1.4rem; box-shadow: var(--shadow); }
+  .tier-card .tier-badge{ display: flex; flex-direction: column; align-items: flex-start; gap: 0.4rem; }
+  .tier-badge .tier-no{ font-family: var(--font-mono); font-weight: 700; font-size: 1.05rem; color: var(--accent); line-height: 1.2; }
+  .tier-badge .tier-cost{ font-family: var(--font-mono); font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-faint); border: 1px solid var(--line); border-radius: 10px; padding: 0.15em 0.55em; }
+  .tier-card h4{ font-size: 1.05rem; margin-bottom: 0.3rem; }
+  .tier-card .mech{ font-size: 0.94rem; color: var(--ink-soft); margin-bottom: 0.7rem; }
+  .gate{ display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; font-family: var(--font-mono); font-size: 0.8rem; color: var(--ink); background: var(--accent-soft); border-radius: 3px; padding: 0.5rem 0.8rem; }
+  .gate .arrow{ color: var(--accent); font-weight: 700; }
+  .connector{ height: 2rem; width: 1.5px; background: var(--line-strong); margin-left: calc(48px + 1.2rem + 1px); }
+  .fallback-box{ display: grid; grid-template-columns: 96px minmax(0,1fr); gap: 1.2rem; border: 1.5px dashed var(--line-strong); border-radius: var(--radius); padding: 1.2rem 1.4rem; }
+  .fallback-box .tier-badge .tier-no{ color: var(--ink-faint); }
+
+  .trace{ border-left: 2px solid var(--line-strong); padding-left: 1.4rem; margin: 1.6rem 0 1.6rem 0.4rem; }
+  .trace-step{ margin-bottom: 1.3rem; position: relative; }
+  .trace-step::before{ content: ""; position: absolute; left: -1.66rem; top: 0.35rem; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); }
+  .trace-step .t-label{ font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-faint); }
+  .trace-step p{ margin: 0.25rem 0 0; max-width: none; }
+  .query-sample{ font-family: var(--font-mono); font-size: 0.95rem; background: var(--code-bg); color: var(--code-fg); padding: 0.7rem 1rem; border-radius: var(--radius); display: inline-block; margin-bottom: 0.4rem; }
+
+  .callout{ border-left: 3px solid var(--warn); background: var(--warn-soft); padding: 0.9rem 1.1rem; border-radius: 0 var(--radius) var(--radius) 0; margin: 1.2rem 0; }
+  .callout p{ margin: 0; color: var(--ink); max-width: none; }
+  .callout .callout-label{ font-family: var(--font-mono); font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--warn); display: block; margin-bottom: 0.3rem; }
+
+  footer.colophon{ border-top: 1px solid var(--line); padding: 2.5rem 0 3.5rem; color: var(--ink-faint); font-size: 0.85rem; }
+  footer.colophon .files{ font-family: var(--font-mono); font-size: 0.78rem; line-height: 2; columns: 2; }
+  @media (max-width: 640px){ footer.colophon .files{ columns: 1; } }
+
+  /* ── Two-lane diagram: ingestion vs query, both feeding/reading one graph ── */
+  .arch-diagram{ display: grid; grid-template-columns: minmax(0,1fr) 64px minmax(0,1fr); align-items: stretch; gap: 0; margin: 1.8rem 0; }
+  .arch-lane{ display: flex; flex-direction: column; background: var(--paper-raised); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.1rem 1rem 1.3rem; box-shadow: var(--shadow); gap: 0.55rem; }
+  .arch-lane-title{ font-family: var(--font-mono); font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--ink-faint); text-align: center; margin-bottom: 0.35rem; padding-bottom: 0.7rem; border-bottom: 1px solid var(--line); }
+  .arch-lane-title .mono{ display:block; font-size: 0.9em; text-transform: none; letter-spacing: 0; margin-top: 0.2em; }
+  .arch-box{ background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 0.6rem 0.8rem; font-size: 0.85rem; font-weight: 600; text-align: center; color: var(--ink); }
+  .arch-box .arch-sub{ display: block; font-family: var(--font-mono); font-weight: 400; font-size: 0.72rem; color: var(--ink-faint); margin-top: 0.15em; text-transform: none; letter-spacing: 0; }
+  .arch-box.arch-emphasis{ background: var(--accent-soft); border-color: var(--accent); color: var(--ink); }
+  .arch-box.arch-entity{ background: var(--store-entity-soft); border-color: var(--store-entity); color: var(--ink); }
+  .arch-box.arch-endpoint{ background: transparent; border-style: dashed; border-color: var(--line-strong); font-weight: 500; color: var(--ink-soft); }
+  .arch-down{ align-self: center; color: var(--line-strong); font-size: 0.85rem; line-height: 1; padding: 0.1rem 0; font-family: var(--font-mono); }
+  .arch-connector{ display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.4rem; position: relative; }
+  .arch-connector .arrow-line{ width: 100%; height: 2px; background: var(--store-entity); position: relative; }
+  .arch-connector .arrow-line::after{
+    content: ""; position: absolute; right: 0; top: 50%; transform: translateY(-50%);
+    width: 0; height: 0; border-top: 5px solid transparent; border-bottom: 5px solid transparent;
+    border-left: 7px solid var(--store-entity);
+  }
+  .arch-connector .arrow-label{ font-family: var(--font-mono); font-size: 0.64rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-faint); text-align: center; white-space: normal; max-width: 60px; }
+  .arch-legend{ display: flex; flex-wrap: wrap; gap: 0.9rem; align-items: center; margin: 1rem 0 0; font-size: 0.85rem; color: var(--ink-faint); }
+  .arch-legend .chip{ font-size: 0.72rem; }
+
+  /* ── Directional arrow icons (real arrowheads, theme-aware via currentColor) ── */
+  .arrow-v{ display: flex; justify-content: center; color: var(--line-strong); margin: 0.1rem 0; }
+  .arrow-v svg{ display: block; }
+  .arrow-h{ display: flex; align-items: center; color: var(--line-strong); }
+  .arrow-h svg{ display: block; width: 100%; height: 16px; }
+  .arrow-label-row{ display: flex; flex-direction: column; align-items: center; gap: 0.2rem; margin: 0.3rem 0; }
+  .arrow-label-row .arrow-cap{ font-family: var(--font-mono); font-size: 0.68rem; letter-spacing: 0.04em; color: var(--ink-faint); text-align: center; max-width: 42ch; }
+  .arrow-label-row.big{ margin: 1.4rem 0; }
+  .arrow-label-row.big svg{ width: 22px; height: 30px; }
+  .arrow-label-row.big .arrow-cap{ font-size: 0.78rem; max-width: 56ch; }
+
+  /* ── Full-pipeline mega flow ─────────────────────────────────────────── */
+  .mega-flow{ margin: 1.8rem 0; }
+  .mega-block{ background: var(--paper-raised); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 1.3rem 1.4rem 1.5rem; }
+  .mega-block-title{ font-family: var(--font-mono); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.09em; color: var(--accent); margin-bottom: 0.9rem; display: flex; align-items: center; gap: 0.6rem; }
+  .mega-block-title .part-no{ display:inline-flex; align-items:center; justify-content:center; width:20px; height:20px; border-radius:50%; background: var(--accent-soft); color: var(--accent); font-weight:700; font-size:0.68rem; }
+  .mega-row{ display: flex; gap: 0.9rem; flex-wrap: wrap; }
+  .mega-row .mbox{ flex: 1 1 200px; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 0.75rem 0.9rem; }
+  .mega-row .mbox h5{ font-family: var(--font-body); font-weight: 700; font-size: 0.92rem; margin: 0 0 0.3rem; color: var(--ink); }
+  .mega-row .mbox p{ font-size: 0.85rem; margin: 0; max-width: none; color: var(--ink-soft); }
+  .mega-row .mbox .mbox-tag{ display:block; font-family: var(--font-mono); font-size: 0.64rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-faint); margin-bottom: 0.3rem; }
+  .mega-row.pair{ align-items: stretch; }
+  .mega-row.pair .mbox{ flex: 1 1 260px; }
+  .mega-row.pair .mbox.phase0{ border-color: var(--store-entity); }
+  .mega-row.pair .mbox.phase1{ border-color: var(--accent); }
+  .meanwhile{ text-align: center; font-family: var(--font-mono); font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--ink-faint); margin: 0.5rem 0; position: relative; }
+
+  /* branch: one input fans into three mutually-exclusive routes */
+  .branch-grid{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; margin-top: 0.4rem; }
+  .branch-card{ border-radius: var(--radius); padding: 1rem 1.1rem 1.1rem; border: 1.5px solid var(--line); background: var(--paper); display: flex; flex-direction: column; gap: 0.5rem; }
+  .branch-card .branch-name{ font-family: var(--font-mono); font-weight: 700; font-size: 0.95rem; }
+  .branch-card .branch-when{ font-size: 0.76rem; color: var(--ink-faint); font-family: var(--font-mono); }
+  .branch-card p{ font-size: 0.86rem; margin: 0; max-width: none; color: var(--ink-soft); }
+  .branch-card .branch-out{ margin-top: auto; padding-top: 0.6rem; border-top: 1px dashed var(--line); font-size: 0.78rem; font-family: var(--font-mono); color: var(--ink); }
+  .branch-card.local{ border-color: var(--accent); }
+  .branch-card.local .branch-name{ color: var(--accent); }
+  .branch-card.global{ border-color: var(--store-entity); }
+  .branch-card.global .branch-name{ color: var(--store-entity); }
+  .branch-card.none{ border-style: dashed; }
+  .branch-card.none .branch-name{ color: var(--ink-faint); }
+
+  .loop-badge{ display: inline-flex; align-items: center; gap: 0.5em; font-family: var(--font-mono); font-size: 0.76rem; color: var(--warn); background: var(--warn-soft); border-radius: 20px; padding: 0.3em 0.8em; margin-top: 0.8rem; }
+  .bypass-note{ font-family: var(--font-mono); font-size: 0.72rem; color: var(--ink-faint); text-align: center; margin-top: 0.5rem; }
+  .bypass-note strong{ color: var(--store-entity); }
+
+  @media (max-width: 880px){
+    .branch-grid{ grid-template-columns: 1fr; }
+    .mega-row.pair{ flex-direction: column; }
+    .layout{ grid-template-columns: 1fr; }
+    nav.rail{ position: static; flex-direction: row; flex-wrap: wrap; gap: 0.3rem; border-bottom: 1px solid var(--line); padding-bottom: 1rem; margin-bottom: 1rem; }
+    nav.rail .rail-title{ display: none; }
+    nav.rail a{ border-left: none; border-bottom: 2px solid transparent; border-radius: 0; }
+    nav.rail a.active{ border-left: none; border-bottom-color: var(--accent); }
+    .tier-card, .fallback-box{ grid-template-columns: 1fr; }
+    .tier-badge{ flex-direction: row; align-items: center; }
+    .connector{ margin-left: 20px; }
+    .arch-diagram{ grid-template-columns: 1fr; gap: 0.9rem; }
+    .arch-connector{ flex-direction: row; padding: 0.4rem 0; }
+    .arch-connector .arrow-line{ width: 60px; height: 2px; }
+  }
+
+  @media (prefers-reduced-motion: no-preference){ nav.rail a{ transition: background 0.15s ease, color 0.15s ease; } }
+</style>
+</head>
+<body>
+
+<div class="shell">
+  <header class="masthead">
+    <span class="eyebrow">Internal engineering reference</span>
+    <h1 class="title">Chunks Become Entities, Queries Become Intent</h1>
+    <p class="subtitle">Two separate Gemma&nbsp;4 calls — one at ingestion, one per query — never talk to each other directly. They're connected only through canonical entity keys sitting in Neo4j. This is how that connection is built, and how a question decides whether to use it.</p>
+    <dl class="meta-row">
+      <div><dt>System</dt><dd>MANTHAN GraphRAG layer</dd></div>
+      <div><dt>Graph store</dt><dd>Neo4j Aura</dd></div>
+      <div><dt>Extraction &amp; synthesis model</dt><dd>Gemma 4 (CDAC endpoint)</dd></div>
+      <div><dt>Gate flag</dt><dd><code>GRAPHRAG_ENABLED</code></dd></div>
+    </dl>
+  </header>
+
+  <div class="layout">
+    <nav class="rail" aria-label="Section navigation">
+      <a href="#overview">Overview</a>
+      <a href="#full-pipeline">Full pipeline, step by step</a>
+      <a href="#ingestion">Chunks → entities</a>
+      <a href="#query-understanding">Query understanding</a>
+      <a href="#decision">Local, global, or none</a>
+      <a href="#example">Worked example</a>
+      <a href="#config">Config reference</a>
+    </nav>
+
+    <main>
+
+      <section id="overview">
+        <div class="section-head">
+          <span class="kicker">Overview</span>
+          <h2>One graph, written by ingestion, read by queries</h2>
+        </div>
+        <p class="lede">During <strong>ingestion</strong>, every chunk gets a second Gemma&nbsp;4 pass whose only job is to pull out named entities and the relationships between them, which get merged into a Neo4j graph. During <strong>querying</strong>, the question itself gets the same entity-recognition treatment — not to extract a graph, but to check whether the graph already knows something relevant, and if so, to walk it instead of (or alongside) plain vector search.</p>
+
+        <div class="arch-diagram" role="img" aria-label="Ingestion lane: chunk text through Gemma 4 NER and relation extraction into entities and relationships, merged into Neo4j by canonical key. Query lane: chat query through RAVEN reframing and a separate Gemma 4 NER pass, canonicalized and matched against the same Neo4j graph, producing a local, global, or none routing decision.">
+          <div class="arch-lane">
+            <div class="arch-lane-title">Ingestion — per chunk<span class="mono">graph_extraction_service.py</span></div>
+            <div class="arch-box arch-endpoint">Chunk text<span class="arch-sub">any store: vector / document / clause / table</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box arch-emphasis">Gemma 4 — NER + relation extraction<span class="arch-sub">one call per chunk</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box">Entities + relationships<span class="arch-sub">JSON: name, type, confidence</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box arch-entity">MERGE into Neo4j<span class="arch-sub">by canonical entity key</span></div>
+          </div>
+
+          <div class="arch-connector">
+            <div class="arrow-line"></div>
+            <span class="arrow-label">shared via Entity.key</span>
+          </div>
+
+          <div class="arch-lane">
+            <div class="arch-lane-title">Query — per question<span class="mono">graphrag_retriever.py</span></div>
+            <div class="arch-box arch-endpoint">Chat query</div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box">RAVEN — reframe + store intent<span class="arch-sub">Gemma 4, Phase 1</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box arch-emphasis">Gemma 4 — NER on the question<span class="arch-sub">separate call, Phase 0</span></div>
+            <div class="arch-down">↓</div>
+            <div class="arch-box arch-entity">Canonicalize → match Neo4j?<span class="arch-sub">fuzzy substring, either direction</span></div>
+          </div>
+        </div>
+
+        <p style="max-width:none">The two lanes are asymmetric on purpose: ingestion always runs the graph extraction (when the flag is on), because it doesn't yet know what future questions will ask. Query-time is the opposite — it runs a cheap check first and only pays for a graph traversal (or a community map-reduce) when that check says it's worth it.</p>
+      </section>
+
+      <section id="full-pipeline">
+        <div class="section-head">
+          <span class="kicker">The whole thing, in order</span>
+          <h2>Full pipeline, step by step</h2>
+        </div>
+        <p class="lede">Everything below happens in the order shown, for a single question. Arrows are load-bearing: a solid arrow means "always happens next"; the three-way split in Part&nbsp;C is a genuine fork — exactly one branch fires per query, and only two of the three rejoin the retrieval flow below them.</p>
+
+        <div class="mega-flow">
+
+          <div class="mega-block">
+            <div class="mega-block-title"><span class="part-no">A</span>Ingestion — builds the graph, once per document</div>
+            <div class="mega-row">
+              <div class="mbox"><span class="mbox-tag">Input</span><h5>Chunk text</h5><p>From any store — vector, document, clause, or table.</p></div>
+              <div class="mbox"><span class="mbox-tag">Gemma 4 call #1</span><h5>NER + relation extraction</h5><p>One call per chunk → entities + typed relationships as JSON.</p></div>
+              <div class="mbox"><span class="mbox-tag">Write</span><h5>MERGE into Neo4j</h5><p>Entity nodes by canonical key, <code>MENTIONED_IN</code> + typed edges, periodic Community clustering.</p></div>
+            </div>
+          </div>
+
+          <div class="arrow-label-row big">
+            <div class="arrow-v"><svg viewBox="0 0 22 30" width="22" height="30" aria-hidden="true"><line x1="11" y1="0" x2="11" y2="18" stroke="currentColor" stroke-width="2.5"/><polygon points="11,30 3,16 19,16" fill="currentColor"/></svg></div>
+            <span class="arrow-cap">the ONLY connection between the two pipelines — a canonical Entity.key sitting in Neo4j, written here, read below</span>
+          </div>
+
+          <div class="mega-block">
+            <div class="mega-block-title"><span class="part-no">B</span>Query arrives — two independent Gemma&nbsp;4 calls</div>
+            <div class="mega-row" style="margin-bottom:0.6rem"><div class="mbox" style="flex-basis:100%"><span class="mbox-tag">Input</span><h5>Chat query</h5><p>The raw question text, exactly as typed.</p></div></div>
+            <div class="arrow-v"><svg viewBox="0 0 22 24" width="22" height="24" aria-hidden="true"><line x1="11" y1="0" x2="11" y2="12" stroke="currentColor" stroke-width="2.5"/><polygon points="11,24 3,10 19,10" fill="currentColor"/></svg></div>
+            <div class="meanwhile">runs first, decides IF the graph matters — Phase 0</div>
+            <div class="mega-row pair">
+              <div class="mbox phase0"><span class="mbox-tag">Gemma 4 call #2 · Phase 0</span><h5>route_graphrag() — NER on the question</h5><p>Extracts named entities from the query itself, canonicalizes each, then checks Neo4j with a fuzzy <code>CONTAINS</code>-either-direction match against existing <code>Entity.key</code> nodes.</p></div>
+              <div class="mbox phase1"><span class="mbox-tag">Gemma 4 call #3 · Phase 1</span><h5>RAVEN — reframe + intent</h5><p>Reframes the query, generates up to 3 sub-queries, and a <code>store_hint</code> — which Postgres stores (policy/financial/legal/research) are worth searching. Runs regardless of Phase 0's outcome.</p></div>
+            </div>
+          </div>
+
+          <div class="arrow-label-row big">
+            <div class="arrow-v"><svg viewBox="0 0 22 30" width="22" height="30" aria-hidden="true"><line x1="11" y1="0" x2="11" y2="18" stroke="currentColor" stroke-width="2.5"/><polygon points="11,30 3,16 19,16" fill="currentColor"/></svg></div>
+            <span class="arrow-cap">Phase 0's result decides which ONE of three routes this query takes</span>
+          </div>
+
+          <div class="mega-block">
+            <div class="mega-block-title"><span class="part-no">C</span>Routing decision — graph_mode ∈ { local, global, none }</div>
+            <div class="branch-grid">
+              <div class="branch-card local">
+                <span class="branch-when">entity matched in Neo4j</span>
+                <span class="branch-name">Local</span>
+                <p><code>local_neighborhood(entity_keys, hops=2)</code> walks outward from the matched entity through typed relationship edges, scoring direct mentions 1.0 and 1-hop neighbours 0.5. Results are hydrated into real chunk text from Postgres.</p>
+                <div class="branch-out">↓ merges into Part D below</div>
+              </div>
+              <div class="branch-card global">
+                <span class="branch-when">no entity, but a cue word (highest / compare / summarize / rank …)</span>
+                <span class="branch-name">Global</span>
+                <p>Selects the top Community summaries, runs a Gemma <strong>MAP</strong> pass (one partial answer per community) then a <strong>REDUCE</strong> pass (final synthesis). No chunk retrieval, no citations.</p>
+                <div class="branch-out">↓ <strong>bypasses Part D</strong> — answer already complete</div>
+              </div>
+              <div class="branch-card none">
+                <span class="branch-when">no entity, no cue word</span>
+                <span class="branch-name">None</span>
+                <p>Neo4j is not queried at all. The question is answered purely from ordinary hybrid (vector + keyword) retrieval.</p>
+                <div class="branch-out">↓ merges into Part D below</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="arrow-label-row big">
+            <div class="arrow-v"><svg viewBox="0 0 22 30" width="22" height="30" aria-hidden="true"><line x1="11" y1="0" x2="11" y2="18" stroke="currentColor" stroke-width="2.5"/><polygon points="11,30 3,16 19,16" fill="currentColor"/></svg></div>
+            <span class="arrow-cap">Local and None only — Global already produced its answer in Part C</span>
+          </div>
+
+          <div class="mega-block">
+            <div class="mega-block-title"><span class="part-no">D</span>Retrieval, rerank, synthesis</div>
+            <div class="stage-list" style="margin: 0.4rem 0 0">
+              <div class="stage">
+                <div class="rail-dot"><span class="num">1</span><span class="spine"></span></div>
+                <div class="stage-body"><h4>Hybrid retrieve</h4><p>Vector + keyword search, fanned out over the working query + RAVEN's sub-queries, across the stores named in <code>store_hint</code>.</p></div>
+              </div>
+              <div class="stage">
+                <div class="rail-dot"><span class="num">2</span><span class="spine"></span></div>
+                <div class="stage-body"><h4>Merge graph-expanded chunks</h4><p>If Local mode fired, its hydrated chunks are deduplicated by <code>chunk_id</code> and merged into the same pool — this is where the eventual <span class="chip entity">Graph +N</span> count comes from.</p></div>
+              </div>
+              <div class="stage">
+                <div class="rail-dot"><span class="num">3</span><span class="spine"></span></div>
+                <div class="stage-body"><h4>Cross-encoder rerank</h4><p>The combined pool is reranked together — a graph-sourced chunk and a plain vector hit compete on equal footing.</p>
+                  <div class="loop-badge">↺ SPYDER: insufficient → reframe query → back to step 1 (bounded by <code>AGENTIC_MAX_LOOPS</code>)</div>
+                </div>
+              </div>
+              <div class="stage">
+                <div class="rail-dot"><span class="num">4</span></div>
+                <div class="stage-body"><h4>Synthesize — Gemma 4 call #4</h4><p>Writes the final answer from the reranked chunks.</p></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="arrow-label-row big">
+            <div class="arrow-v"><svg viewBox="0 0 22 30" width="22" height="30" aria-hidden="true"><line x1="11" y1="0" x2="11" y2="18" stroke="currentColor" stroke-width="2.5"/><polygon points="11,30 3,16 19,16" fill="currentColor"/></svg></div>
+            <span class="arrow-cap">all three branches converge here</span>
+          </div>
+
+          <div class="mega-block">
+            <div class="mega-block-title"><span class="part-no">E</span>Response</div>
+            <div class="mega-row">
+              <div class="mbox"><span class="mbox-tag">Local</span><h5>Real store badge + Graph +N</h5><p>e.g. <span class="chip research">Research</span> <span class="chip entity">Graph +6</span>, citations included.</p></div>
+              <div class="mbox"><span class="mbox-tag">Global</span><h5>Graph badge alone</h5><p><span class="chip entity">Graph</span>, no per-chunk citations — the answer came from community summaries.</p></div>
+              <div class="mbox"><span class="mbox-tag">None</span><h5>Real store badge(s) only</h5><p>No Graph badge — Neo4j was never consulted for this question.</p></div>
+            </div>
+          </div>
+
+        </div>
+      </section>
+
+      <section id="ingestion">
+        <div class="section-head">
+          <span class="kicker">Ingestion</span>
+          <h2>How a chunk becomes a node</h2>
+        </div>
+        <p class="lede">Gated by <code>GRAPHRAG_ENABLED</code> and <code>GRAPHRAG_EXTRACT_PER_CHUNK</code>, every chunk — not just from research documents — gets one extra Gemma&nbsp;4 call whose entire job is graph extraction, separate from the classification and synthesis calls elsewhere in the pipeline.</p>
+
+        <div class="stage-list">
+          <div class="stage">
+            <div class="rail-dot"><span class="num">1</span><span class="spine"></span></div>
+            <div class="stage-body">
+              <h4>Prompt Gemma for entities and relationships in one call</h4>
+              <p>The system prompt asks for two things from the chunk text: named entities (organisations, people, products, laws, concepts) and typed relationships between pairs of them — capped at the most salient <code>N</code> entities and <code>M</code> relationships, JSON only.</p>
+<pre><code><span class="c">// graph_extraction_service.py — _GRAPH_SYSTEM_PROMPT (abbreviated)</span>
+{
+  <span class="s">"entities"</span>: [
+    {<span class="s">"name"</span>: <span class="s">"&lt;exact surface form&gt;"</span>, <span class="s">"type"</span>: <span class="s">"org|person|location|product|law|project|concept|misc"</span>,
+     <span class="s">"description"</span>: <span class="s">"&lt;one sentence&gt;"</span>, <span class="s">"confidence"</span>: <span class="kw">0.0</span>-<span class="kw">1.0</span>}
+  ],
+  <span class="s">"relationships"</span>: [
+    {<span class="s">"source"</span>: <span class="s">"&lt;entity name&gt;"</span>, <span class="s">"target"</span>: <span class="s">"&lt;entity name&gt;"</span>,
+     <span class="s">"type"</span>: <span class="s">"WORKS_AT | COMPARED_TO | APPLIES_TO | ..."</span>, <span class="s">"confidence"</span>: <span class="kw">0.0</span>-<span class="kw">1.0</span>}
+  ]
+}</code></pre>
+            </div>
+          </div>
+          <div class="stage">
+            <div class="rail-dot"><span class="num">2</span><span class="spine"></span></div>
+            <div class="stage-body">
+              <h4>Parse tolerantly, degrade safely</h4>
+              <p>Markdown fences are stripped and a regex fallback recovers JSON if the model wraps it in prose. If parsing still fails, the extractor falls back to entity-only NER (<code>entity_service.extract_entities</code>) with no relationships. This path never raises — a bad Gemma response costs entities for one chunk, not the ingestion job.</p>
+            </div>
+          </div>
+          <div class="stage">
+            <div class="rail-dot"><span class="num">3</span><span class="spine"></span></div>
+            <div class="stage-body">
+              <h4>Canonicalize and merge entities</h4>
+              <p>Each entity's surface name is canonicalized to a dedup key, then <code>MERGE (e:Entity {key})</code> upserts it across every chunk and document that mentions it — the same person or product named slightly differently in two documents becomes one node. Every mention is traced back precisely:</p>
+<pre><code><span class="c">// graph_service.py — one MENTIONED_IN edge per entity per document</span>
+MERGE (e:Entity {key: <span class="kw">$key</span>})
+MERGE (e)-[m:MENTIONED_IN]->(d:Document {id: <span class="kw">$doc_id</span>})
+<span class="c">// m carries: chunk_ids[], stores[], page_numbers[], confidence</span></code></pre>
+            </div>
+          </div>
+          <div class="stage">
+            <div class="rail-dot"><span class="num">4</span><span class="spine"></span></div>
+            <div class="stage-body">
+              <h4>Merge relationships as typed edges</h4>
+              <p>Each relationship becomes <code>MERGE (src)-[r:&lt;TYPE&gt;]-&gt;(tgt)</code>, with the edge <strong>label itself</strong> taken from Gemma's output (sanitized to a safe Cypher identifier; falls back to a generic <code>RELATES_TO</code> if the type is empty or unsafe). This is why the graph ends up with dozens of distinct relationship types — <code>WORKS_AT</code>, <code>COMPARED_TO</code>, <code>APPLIED_TO</code>, <code>BASED_ON</code> — rather than one generic edge.</p>
+            </div>
+          </div>
+          <div class="stage">
+            <div class="rail-dot"><span class="num">5</span></div>
+            <div class="stage-body">
+              <h4>Cluster into communities, periodically</h4>
+              <p>A Louvain clustering pass groups densely-connected entities into <code>Community</code> nodes (<code>(e)-[:IN_COMMUNITY]-&gt;(com)</code>), and Gemma writes a prose summary of each cluster — the text that global-mode questions read later (see <a href="#decision">Decision</a>). This doesn't run on every upload: it's gated so it only rebuilds when the graph is dirty <em>and</em> either 30 minutes have passed or 5 documents have queued up, keeping a large corpus from re-clustering on every single ingest.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout">
+          <span class="callout-label">Not just research documents</span>
+          <p>Graph extraction runs against whichever store a chunk landed in — <code>GRAPHRAG_TABLE_STORE_ENABLED</code> extracts entities from financial table rows (preferring their markdown rendering), and <code>GRAPHRAG_IMAGE_STORE_ENABLED</code> does the same for image captions/OCR text once it clears a minimum length. The graph is a cross-cutting layer over all four stores, not a fifth store of its own.</p>
+        </div>
+      </section>
+
+      <section id="query-understanding">
+        <div class="section-head">
+          <span class="kicker">Query time</span>
+          <h2>Two kinds of understanding, not one</h2>
+        </div>
+        <p class="lede">It's tempting to think of "query understanding" as a single step. MANTHAN actually runs two independent Gemma&nbsp;4 calls that answer two different questions, in a fixed order:</p>
+
+        <div class="flowline" role="img" aria-label="Phase 0: route_graphrag decides whether the graph is relevant. Phase 1: RAVEN decides which stores and sub-queries to search.">
+          <div class="step accent"><span class="tag">Phase 0 · first</span><span class="label">route_graphrag()</span><span class="note">"Does this question name something the graph already knows?"</span></div>
+          <div class="step accent"><span class="tag">Phase 1 · next</span><span class="label">RAVEN reframe</span><span class="note">"Which Postgres stores, and what sub-questions?"</span></div>
+        </div>
+
+        <h3>Phase 0 — is this an entity question?</h3>
+        <p><code>route_graphrag(query)</code> runs a Gemma NER pass over the raw question text — the same entity-extraction capability used at ingestion, just pointed at eight words instead of a chunk. If it finds a name, each one is canonicalized and checked against Neo4j with a deliberately forgiving match:</p>
+        <pre><code><span class="c">// graphrag_retriever.py — fuzzy match against existing Entity.key nodes</span>
+MATCH (e:Entity) WHERE any(k IN <span class="kw">$keys</span> WHERE e.key CONTAINS k OR k CONTAINS e.key)
+RETURN count(e) AS cnt</code></pre>
+        <p>The <code>CONTAINS</code>-either-direction check exists because ingestion-time NER and query-time NER are two independent Gemma calls — they routinely phrase the same real-world entity slightly differently ("Kelvin He" vs "Kelvin He, AI Data Scientist"), and an exact-key match alone missed real hits.</p>
+
+        <h3>Phase 1 — what's the intent, regardless of the graph?</h3>
+        <p>RAVEN runs next (or in parallel in spirit, though sequential in code) and answers a completely separate question: reframe the query for retrieval, split it into up to three sub-queries, and produce a <code>store_hint</code> — the same policy/financial/legal/research intent classification used to pick which Postgres stores to search. This happens <em>whether or not</em> Phase 0 found a graph match; the graph is an addition to retrieval, not a replacement for deciding which stores matter.</p>
+      </section>
+
+      <section id="decision">
+        <div class="section-head">
+          <span class="kicker">The routing decision</span>
+          <h2>Local, global, or none</h2>
+        </div>
+        <p class="lede">Phase 0's output is exactly one of three modes, checked in this order:</p>
+
+        <div class="router-flow">
+          <div class="tier-card">
+            <div class="tier-badge"><span class="tier-no">Local</span><span class="tier-cost">entity found</span></div>
+            <div>
+              <h4>A named entity matched the graph</h4>
+              <p class="mech">Every matched entity key seeds a <code>local_neighborhood(entity_keys, hops=2)</code> Cypher traversal — walking outward through typed relationship edges (never through <code>MENTIONED_IN</code> or <code>IN_COMMUNITY</code>, which aren't knowledge edges) and collecting every chunk that mentions the entity directly (score 1.0) or sits one hop away (score 0.5). Those chunks are hydrated with real text from Postgres and merged into the normal retrieval pool before reranking.</p>
+              <div class="gate"><span>entity match</span><span class="arrow">→</span><strong>local_neighborhood()</strong><span class="arrow">→</span><span>chunks merged into pool, <span class="chip entity">Graph +N</span> badge</span></div>
+            </div>
+          </div>
+          <div class="connector"></div>
+          <div class="tier-card">
+            <div class="tier-badge"><span class="tier-no">Global</span><span class="tier-cost">no entity, cue word</span></div>
+            <div>
+              <h4>No entity, but an aggregation or superlative cue</h4>
+              <p class="mech">When NER finds nothing (or nothing the graph recognizes), the query is checked against a cue-word set — originally aggregation words like <em>compare</em>, <em>summarize</em>, <em>trend</em>, extended this session with superlatives (<em>highest</em>, <em>lowest</em>, <em>best</em>, <em>rank</em>) so "find the X with the highest Y" routes here instead of falling through unanswered. A match selects the most relevant Community summaries, runs a Gemma MAP pass (one partial answer per community) and a REDUCE pass (final synthesis) — no chunk retrieval, no per-chunk citations.</p>
+              <div class="gate"><span>cue word, no entity</span><span class="arrow">→</span><strong>community MAP → REDUCE</strong><span class="arrow">→</span><span>answer from graph alone, <span class="chip entity">Graph</span> badge only</span></div>
+            </div>
+          </div>
+          <div class="connector"></div>
+          <div class="fallback-box">
+            <div class="tier-badge"><span class="tier-no">None</span></div>
+            <div>
+              <h4>Neither — the graph is skipped entirely</h4>
+              <p class="mech">No entity match and no cue word. The question falls through to ordinary hybrid retrieval (vector + keyword search) across whichever stores RAVEN's <code>store_hint</code> pointed to — Neo4j is never queried for this request, and no Graph badge appears.</p>
+            </div>
+          </div>
+        </div>
+
+        <p style="max-width:none">All of this is best-effort: a Neo4j outage, a parse failure, or the graph flag being off all degrade silently to <code>none</code> — the classic vector/hybrid pipeline underneath never depends on the graph being available.</p>
+      </section>
+
+      <section id="example">
+        <div class="section-head">
+          <span class="kicker">Worked example</span>
+          <h2>"Who is Kelvin He and what is his role at Lenovo?"</h2>
+        </div>
+        <p class="lede">A trace of a real question run against <code>Lenovo_Research.pdf</code>, verified end to end this session — from the entity extracted at ingestion through to the badge shown in the chat UI.</p>
+
+        <span class="query-sample">Who is Kelvin He and what is his role at Lenovo?</span>
+
+        <div class="trace">
+          <div class="trace-step">
+            <span class="t-label">Ingestion — page 15</span>
+            <p>Gemma&nbsp;4 read the author-bio chunk and extracted the relationship <code>(Lenovo)-[:WORKS_AT]-&gt;(Kelvin He)</code>, confidence <strong class="num">1.0</strong>, description "Kelvin He is an AI Data Scientist at Lenovo." The edge carries <code>page_numbers: [15]</code> and the exact source chunk id.</p>
+          </div>
+          <div class="trace-step">
+            <span class="t-label">Phase 0 — route_graphrag</span>
+            <p>Query-time NER extracts <strong>"Kelvin He"</strong> (and "Lenovo") from the question. Canonicalizing "Kelvin He" finds a matching <code>Entity.key</code> already sitting in Neo4j from the ingestion step above → mode = <strong>local</strong>.</p>
+          </div>
+          <div class="trace-step">
+            <span class="t-label">Local search — hops=2</span>
+            <p><code>local_neighborhood()</code> walks outward from the Kelvin He / Lenovo nodes and returns every chunk mentioning them directly or one hop away: 41 graph hits, hydrated into 6 real chunks not already found by hybrid search.</p>
+          </div>
+          <div class="trace-step">
+            <span class="t-label">Retrieval + synthesis</span>
+            <p>The 6 graph-sourced chunks merge with the plain hybrid-search results, get reranked together by the cross-encoder, and Gemma&nbsp;4 writes the final answer from the combined pool.</p>
+          </div>
+          <div class="trace-step">
+            <span class="t-label">Response</span>
+            <p>The chat UI shows <span class="chip research">Research</span> (the underlying <code>document_store</code> chunk) alongside <span class="chip entity">Graph +6</span> (the six graph-contributed chunks), citing <code>Lenovo_Research.pdf</code> pages 1 and 15 — a one-to-one match back to the Neo4j edge extracted in step one.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="config">
+        <div class="section-head">
+          <span class="kicker">Reference</span>
+          <h2>Config flags</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <caption>backend/app/config.py</caption>
+            <thead><tr><th>Flag</th><th>Default</th><th>Effect</th></tr></thead>
+            <tbody>
+              <tr><td><code>GRAPHRAG_ENABLED</code></td><td class="num">false</td><td>Master switch — everything on this page is a no-op when off.</td></tr>
+              <tr><td><code>GRAPHRAG_EXTRACT_PER_CHUNK</code></td><td class="num">true</td><td>Run the Gemma graph-extraction pass on every ingested chunk.</td></tr>
+              <tr><td><code>GRAPHRAG_ENTITIES_PER_CHUNK</code></td><td class="num">15</td><td>Max entities Gemma may return for one chunk.</td></tr>
+              <tr><td><code>GRAPHRAG_MAX_CHUNKS_PER_DOC</code></td><td class="num">200</td><td>Extraction cap per document — cost control on very long files.</td></tr>
+              <tr><td><code>GRAPHRAG_EXTRACT_CONCURRENCY</code></td><td class="num">4</td><td>Parallel Gemma calls during ingestion's graph pass.</td></tr>
+              <tr><td><code>GRAPHRAG_LOCAL_TOP_ENTITIES</code></td><td class="num">10</td><td>Max entities considered per query in local mode.</td></tr>
+              <tr><td><code>GRAPHRAG_LOCAL_HOPS</code></td><td class="num">2</td><td>Neighborhood radius walked outward from a matched entity.</td></tr>
+              <tr><td><code>GRAPHRAG_GLOBAL_MAX_COMMUNITIES</code></td><td class="num">8</td><td>Communities considered per global-mode question.</td></tr>
+              <tr><td><code>GRAPHRAG_COMMUNITY_MIN_INTERVAL_SEC</code></td><td class="num">1800</td><td>Minimum time between Louvain rebuilds, if dirty.</td></tr>
+              <tr><td><code>GRAPHRAG_COMMUNITY_DIRTY_DOCS</code></td><td class="num">5</td><td>...or rebuild early once this many documents have queued up dirty.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <footer class="colophon">
+    <p style="max-width:none">Grounded in the codebase as of this session's GraphRAG debugging work — badge routing, superlative cue words, and the agentic path's <code>graph_mode</code>/<code>graph_expanded</code> plumbing were fixed and verified live in this same session.</p>
+    <div class="files">
+      <div>backend/app/services/graph_extraction_service.py</div>
+      <div>backend/app/services/graph_service.py</div>
+      <div>backend/app/services/graphrag_retriever.py</div>
+      <div>backend/app/services/entity_service.py</div>
+      <div>backend/app/services/community_service.py</div>
+      <div>backend/app/services/retriever_service.py</div>
+      <div>backend/app/services/agents/agentic_pipeline.py</div>
+      <div>backend/app/services/agents/raven_agent.py</div>
+      <div>backend/app/api/routes/query.py</div>
+      <div>backend/app/config.py</div>
+    </div>
+  </footer>
+</div>
+
+<script>
+(function(){
+  var links = Array.prototype.slice.call(document.querySelectorAll('nav.rail a'));
+  var sections = links.map(function(a){ return document.querySelector(a.getAttribute('href')); }).filter(Boolean);
+  if (!('IntersectionObserver' in window) || !sections.length) return;
+
+  var current = null;
+  function setActive(id){
+    if (id === current) return;
+    current = id;
+    links.forEach(function(a){ a.classList.toggle('active', a.getAttribute('href') === '#' + id); });
+  }
+
+  var observer = new IntersectionObserver(function(entries){
+    entries.forEach(function(entry){ if (entry.isIntersecting) setActive(entry.target.id); });
+  }, { rootMargin: '-15% 0px -70% 0px', threshold: 0 });
+
+  sections.forEach(function(s){ observer.observe(s); });
+})();
+</script>
+</body>
+</html>
