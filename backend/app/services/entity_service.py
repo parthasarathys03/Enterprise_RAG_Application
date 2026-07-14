@@ -63,7 +63,13 @@ def extract_entities(text: str, max_entities: int = DEFAULT_MAX_ENTITIES) -> lis
     if settings.GEMMA4_BASE_URL:
         try:
             parsed = _call_gemma_ner(text, max_entities)
-            if parsed:
+            # `is not None` (not truthiness) matters here: _parse_gemma_entities
+            # returns [] when Gemma *correctly* found zero entities in the text —
+            # that's a valid answer, not a failure, and must not fall through to
+            # the regex fallback (which would invent pseudo-entities from any
+            # capitalized phrase, e.g. table headers or fiscal periods like
+            # "FY 2023-24"). Only a genuine parse failure returns None.
+            if parsed is not None:
                 return parsed[:max_entities]
             logger.warning("Entity NER parse failed — using rule-based fallback")
         except Exception as exc:

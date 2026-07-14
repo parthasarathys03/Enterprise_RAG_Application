@@ -39,13 +39,79 @@ _GLOBAL_CUES = {
 }
 
 
+# Gemma decides whether a question actually WANTS the entity graph. The prior
+# heuristic — "does any noun-phrase in the query fuzzy-match an Entity node?" —
+# over-triggered badly: a plain value lookup like "What is the revenue of FY
+# 2023-24?" names a period ("FY 2023-24") and a metric ("revenue") that both
+# exist as graph nodes (financial docs are graph-extracted), so it was wrongly
+# routed "local" and dragged in unrelated graph chunks. The graph is for
+# questions ABOUT entities and their relationships, not for attribute/value
+# lookups that merely mention one.
+_ENTITY_INTENT_PROMPT = (
+    "You are a query classifier for a retrieval system that has a knowledge GRAPH "
+    "of named entities (people, organizations, products, locations, laws, projects) "
+    "and the typed relationships between them.\n\n"
+    "Decide whether answering the user's question genuinely NEEDS that "
+    "entity/relationship graph.\n\n"
+    'Answer "graph" ONLY when the question is about a specific named entity\'s '
+    "identity or role, or about how entities relate to / connect with one another — "
+    'e.g. "Who is <person>?", "What is <person>\'s role at <org>?", '
+    '"How is <X> related to <Y>?", "Which products use <technology>?", '
+    '"What companies partner with <org>?".\n\n'
+    'Answer "search" for everything else — especially factual value or metric '
+    "lookups (revenue, cost, amount, quantity, percentage, price, date, count), "
+    "definitions, explanations, summaries, procedures, and yes/no questions — EVEN "
+    "IF they mention a named period, category, product, or organization. For "
+    'example "What is the revenue of FY 2023-24 - Planned?" is "search", not "graph".\n\n'
+    'Respond with ONLY compact JSON, no markdown: {"mode": "graph" | "search"}.'
+)
+
+
+def _is_entity_query(query: str) -> bool:
+    """Ask Gemma 4 whether `query` is an entity/relationship question that warrants
+    graph traversal (vs. a plain factual/value lookup).
+
+    Returns False on any failure or when Gemma is not configured, so graph
+    augmentation only ever fires on an explicit positive signal — a flaky or
+    absent classifier degrades to "no graph", never to spurious graph chunks.
+    """
+    if not settings.GEMMA4_BASE_URL:
+        return False
+    try:
+        from app.services.gemma_client import chat
+        raw = chat(
+            messages=[
+                {"role": "system", "content": _ENTITY_INTENT_PROMPT},
+                {"role": "user", "content": query[:1000]},
+            ],
+            max_tokens=20,
+            temperature=0.0,
+        )
+        import json
+        import re
+        cleaned = re.sub(r"```(?:json)?", "", raw or "").strip().rstrip("`").strip()
+        try:
+            obj = json.loads(cleaned)
+        except json.JSONDecodeError:
+            m = re.search(r"\{.*\}", cleaned, re.DOTALL)
+            obj = json.loads(m.group()) if m else {}
+        mode = str(obj.get("mode", "")).strip().lower()
+        return mode == "graph"
+    except Exception as exc:
+        logger.debug("entity-intent classification failed (%s) — treating as non-entity", exc)
+        return False
+
+
 def route_graphrag(query: str) -> str:
     """Return "local", "global", or "none".
 
     Logic:
     - If GRAPHRAG_ENABLED=False or graph unavailable → "none"
-    - If query contains named entities that exist as nodes in Neo4j → "local"
-    - If query has aggregation cue words + no specific entity nodes → "global"
+    - Gemma classifies the query: only genuine entity/relationship questions are
+      eligible for "local" — plain factual/value lookups that merely mention an
+      entity are NOT (see _is_entity_query / _ENTITY_INTENT_PROMPT).
+    - If eligible AND the query's entities exist as nodes in Neo4j → "local"
+    - If query has aggregation cue words (and isn't a local hit) → "global"
     - Else → "none"
     """
     if not settings.GRAPHRAG_ENABLED:
@@ -60,6 +126,13 @@ def route_graphrag(query: str) -> str:
 
         query_lower = query.lower()
         has_global_cue = any(cue in query_lower for cue in _GLOBAL_CUES)
+
+        # Gemma gate: unless this is genuinely an entity/relationship question,
+        # local graph traversal must not fire. Global (community) aggregation is
+        # still allowed for cue-word questions, since that path is opt-in via the
+        # cue set and returns a graph-only answer, not merged local chunks.
+        if not _is_entity_query(query):
+            return "global" if has_global_cue else "none"
 
         entities = extract_entities(query, max_entities=settings.GRAPHRAG_LOCAL_TOP_ENTITIES)
         if not entities:
@@ -100,12 +173,19 @@ def route_graphrag(query: str) -> str:
 def local_search(
     query: str,
     document_types: Optional[list] = None,
-    top_k_entities: int = 10,
-    hops: int = 1,
+    top_k_entities: Optional[int] = None,
+    hops: Optional[int] = None,
 ) -> list[dict]:
-    """Entity-centric local search.
+    """Entity-centric local search — multi-hop, cross-document.
 
-    Returns list of {pg_id, document_id, store, score}.
+    Seeds from the query's entities and walks up to `hops` entity→entity
+    relationship edges (default from GRAPHRAG_LOCAL_HOPS), collecting the
+    Postgres chunks that mention any reachable entity. Because entities are
+    MERGEd by canonical key, a hop can cross document boundaries wherever an
+    entity is shared, so this surfaces chunks from *other* documents connected
+    to the query's entities through the graph.
+
+    Returns list of {pg_id, document_id, store, score, hop_distance}.
     Returns [] on any failure.
     """
     if not settings.GRAPHRAG_ENABLED:
@@ -118,8 +198,16 @@ def local_search(
     try:
         from app.services.entity_service import extract_entities, canonicalize
 
-        top_k_entities = top_k_entities or settings.GRAPHRAG_LOCAL_TOP_ENTITIES
-        hops = hops or settings.GRAPHRAG_LOCAL_HOPS
+        # Config is the single source of truth. These previously defaulted to the
+        # literals 10 / 1, and `x or settings.X` left the literal winning
+        # (`1 or 2 == 1`), so GRAPHRAG_LOCAL_HOPS was dead config and every live
+        # query silently ran at a single hop — no real multi-hop traversal.
+        # Resolve from settings whenever the caller passed no explicit override
+        # (`is None`, not truthiness, so an intentional 0 would be respected).
+        top_k_entities = (
+            settings.GRAPHRAG_LOCAL_TOP_ENTITIES if top_k_entities is None else top_k_entities
+        )
+        hops = settings.GRAPHRAG_LOCAL_HOPS if hops is None else hops
 
         entities = extract_entities(query, max_entities=top_k_entities)
         if not entities:

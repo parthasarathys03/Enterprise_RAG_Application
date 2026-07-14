@@ -68,3 +68,30 @@ def test_parse_gemma_entities_dedupes_and_skips_blank():
 
 def test_parse_gemma_entities_bad_json_returns_none():
     assert es._parse_gemma_entities("not json at all") is None
+
+
+def test_parse_gemma_entities_empty_list_is_valid_not_none():
+    # Gemma correctly finding zero entities is a valid answer, not a failure.
+    out = es._parse_gemma_entities('{"entities": []}')
+    assert out == []
+    assert out is not None
+
+
+def test_extract_entities_accepts_legitimate_empty_gemma_result():
+    # Regression: extract_entities used to check `if parsed:` (truthy), which is
+    # False for both None (real failure) and [] (valid "no entities found"), so a
+    # correct empty answer wrongly fell through to the noisy regex fallback and
+    # invented pseudo-entities from capitalized phrases (e.g. "FY 2023-24") in
+    # text that has no real named entities. It must now trust an explicit [].
+    with patch.object(es.settings, "GEMMA4_BASE_URL", "http://x"), \
+         patch.object(es, "_call_gemma_ner", return_value=[]):
+        ents = es.extract_entities("Q1 Planned Revenue was 950.00 for FY 2023-24.")
+    assert ents == []
+
+
+def test_extract_entities_falls_back_only_on_genuine_parse_failure():
+    with patch.object(es.settings, "GEMMA4_BASE_URL", "http://x"), \
+         patch.object(es, "_call_gemma_ner", return_value=None):
+        ents = es.extract_entities("Acme Corporation and Globex Industries.")
+    names = {e["name"] for e in ents}
+    assert "Acme Corporation" in names

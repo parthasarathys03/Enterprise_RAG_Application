@@ -374,6 +374,7 @@ def graphrag_local_chunks(
     document_types: Optional[list] = None,
     document_id: Optional[str] = None,
     top_k: int = 10,
+    hops: Optional[int] = None,
 ) -> list:
     """Hydrate GraphRAG local-search hits into full RetrievedChunk objects.
 
@@ -382,6 +383,9 @@ def graphrag_local_chunks(
     function batch-fetches the actual store rows by primary key (per store,
     one WHERE id = ANY(...) query) so the results carry real chunk text and
     citation metadata, exactly like any other retrieval path.
+
+    `hops` controls the entity-graph traversal depth; None means honor the
+    configured GRAPHRAG_LOCAL_HOPS (multi-hop, cross-document).
 
     score → distance: local_neighborhood scores are discrete (1.0 for chunks
     mentioning a seed entity, 0.5 for 1-hop neighbours). distance = 1.0 - score
@@ -395,7 +399,7 @@ def graphrag_local_chunks(
     try:
         from app.services import graphrag_retriever
 
-        hits = graphrag_retriever.local_search(query, document_types)
+        hits = graphrag_retriever.local_search(query, document_types, hops=hops)
         if not hits:
             return []
 
