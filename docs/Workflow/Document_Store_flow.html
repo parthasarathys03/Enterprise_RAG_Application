@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MANTHAN — Document Store</title>
+<meta name="description" content="How a research PDF becomes searchable rows in document_store: parsing, routing, chunking, embedding, storage, and the retrieval path that answers a question from it — entirely within Postgres." />
+
+<style>
+  :root{
+    --paper: #eef2f7;
+    --paper-raised: #ffffff;
+    --ink: #101826;
+    --ink-soft: #3c485c;
+    --ink-faint: #6b7889;
+    --line: #ccd5e0;
+    --line-strong: #aab6c6;
+    --accent: #3f7a55;
+    --accent-ink: #ffffff;
+    --accent-soft: #e1efe4;
+    --warn: #a2621a;
+    --warn-soft: #f5e6d3;
+    --store-vector: #4c6fa8;
+    --store-vector-soft: #e2e9f4;
+    --store-clause: #8b3f63;
+    --store-clause-soft: #f3e1ea;
+    --store-research: #3f7a55;
+    --store-research-soft: #e1efe4;
+    --store-table: #a2621a;
+    --store-table-soft: #f5e6d3;
+    --code-bg: #101826;
+    --code-fg: #dfe7f0;
+    --code-accent: #7fd6cf;
+    --shadow: 0 1px 2px rgba(16,24,38,0.06), 0 8px 24px -12px rgba(16,24,38,0.18);
+    --radius: 3px;
+
+    --font-display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, "Times New Roman", serif;
+    --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", "Consolas", "SFMono-Regular", Menlo, monospace;
+  }
+
+  /* Committed to a single light theme — no dark-mode variant. */
+
+  *{ box-sizing: border-box; }
+  html{ color-scheme: light; }
+  body{
+    margin: 0; background: var(--paper); color: var(--ink);
+    font-family: var(--font-body); font-size: 16px; line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  a{ color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+  a:focus-visible, button:focus-visible, summary:focus-visible{
+    outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px;
+  }
+  h1,h2,h3,h4{ font-family: var(--font-display); font-weight: 600; text-wrap: balance; color: var(--ink); margin: 0 0 0.5em; }
+  p{ margin: 0 0 1em; max-width: 68ch; color: var(--ink-soft); }
+  code, .mono{ font-family: var(--font-mono); font-size: 0.88em; }
+  code{ background: var(--accent-soft); color: var(--ink); padding: 0.1em 0.4em; border-radius: 2px; }
+  .num{ font-variant-numeric: tabular-nums; }
+
+  .shell{ max-width: 1180px; margin: 0 auto; padding: 0 clamp(1rem, 3vw, 2.5rem); }
+
+  header.masthead{ border-bottom: 1px solid var(--line); padding: clamp(2rem, 5vw, 3.5rem) 0 2rem; }
+  .eyebrow{
+    display: inline-flex; align-items: center; gap: 0.5em;
+    font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.14em; text-transform: uppercase;
+    color: var(--accent); margin-bottom: 1rem;
+  }
+  .eyebrow::before{ content: ""; width: 7px; height: 7px; background: var(--accent); display: inline-block; border-radius: 1px; transform: rotate(45deg); }
+  h1.title{ font-size: clamp(2rem, 4vw, 2.7rem); line-height: 1.12; max-width: 24ch; }
+  .subtitle{ font-size: 1.15rem; max-width: 56ch; color: var(--ink-soft); margin-top: 0.6rem; }
+  .meta-row{ display: flex; flex-wrap: wrap; gap: 1.6rem; margin-top: 1.6rem; font-family: var(--font-mono); font-size: 0.78rem; color: var(--ink-faint); }
+  .meta-row dt{ text-transform: uppercase; letter-spacing: 0.08em; font-size: 0.68rem; margin-bottom: 0.2em; }
+  .meta-row dd{ margin: 0; color: var(--ink-soft); }
+
+  .layout{ display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: clamp(1.5rem, 4vw, 3.5rem); padding: 2.5rem 0 5rem; align-items: start; }
+  nav.rail{ position: sticky; top: 1.5rem; display: flex; flex-direction: column; gap: 0.15rem; font-family: var(--font-mono); font-size: 0.82rem; }
+  nav.rail a{ color: var(--ink-faint); text-decoration: none; padding: 0.4rem 0.6rem; border-left: 2px solid transparent; border-radius: 0 3px 3px 0; }
+  nav.rail a:hover{ color: var(--ink); background: var(--paper-raised); }
+  nav.rail a.active{ color: var(--accent); border-left-color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+
+  main{ min-width: 0; }
+  section{ margin-bottom: 4rem; scroll-margin-top: 1.5rem; }
+  section > .section-head{ margin-bottom: 1.5rem; }
+  section h2{ font-size: 1.55rem; }
+  section h3{ font-size: 1.12rem; margin-top: 1.8rem; }
+  .kicker{ font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent); display: block; margin-bottom: 0.4rem; }
+  .lede{ font-size: 1.05rem; max-width: 64ch; }
+
+  .stage-list{ position: relative; margin: 1.6rem 0; }
+  .stage{ display: grid; grid-template-columns: 42px minmax(0,1fr); gap: 1rem; position: relative; padding-bottom: 1.8rem; }
+  .stage:last-child{ padding-bottom: 0; }
+  .stage .rail-dot{ width: 42px; display: flex; flex-direction: column; align-items: center; }
+  .stage .rail-dot .num{ width: 30px; height: 30px; border-radius: 50%; background: var(--paper-raised); border: 1.5px solid var(--accent); color: var(--accent); font-family: var(--font-mono); font-weight: 700; font-size: 0.82rem; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .stage .rail-dot .spine{ flex: 1; width: 1.5px; background: var(--line-strong); margin-top: 2px; }
+  .stage:last-child .rail-dot .spine{ display: none; }
+  .stage .stage-body h4{ font-size: 1.02rem; margin-bottom: 0.35rem; }
+  .stage .stage-body{ padding-top: 0.2rem; }
+
+  .chip{ display: inline-flex; align-items: center; gap: 0.4em; font-family: var(--font-mono); font-size: 0.74rem; font-weight: 600; padding: 0.18em 0.6em; border-radius: 20px; white-space: nowrap; }
+  .chip::before{ content:""; width:7px; height:7px; border-radius:50%; }
+  .chip.vector{ background: var(--store-vector-soft); color: var(--store-vector); } .chip.vector::before{ background: var(--store-vector); }
+  .chip.clause{ background: var(--store-clause-soft); color: var(--store-clause); } .chip.clause::before{ background: var(--store-clause); }
+  .chip.research{ background: var(--store-research-soft); color: var(--store-research); } .chip.research::before{ background: var(--store-research); }
+  .chip.table{ background: var(--store-table-soft); color: var(--store-table); } .chip.table::before{ background: var(--store-table); }
+
+  .table-wrap{ overflow-x: auto; margin: 1.4rem 0; border: 1px solid var(--line); border-radius: var(--radius); }
+  table{ border-collapse: collapse; width: 100%; min-width: 520px; font-size: 0.92rem; background: var(--paper-raised); }
+  caption{ caption-side: top; text-align: left; padding: 0.6rem 0.9rem; font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--ink-faint); border-bottom: 1px solid var(--line); }
+  th, td{ text-align: left; padding: 0.65rem 0.9rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  thead th{ font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-faint); font-weight: 600; background: color-mix(in srgb, var(--paper) 45%, var(--paper-raised)); }
+  tbody tr:last-child td{ border-bottom: none; }
+  tbody tr.reserved-row td{ color: var(--ink-faint); font-style: italic; }
+  td.num, th.num{ font-variant-numeric: tabular-nums; font-family: var(--font-mono); }
+
+  pre{ background: var(--code-bg); color: var(--code-fg); padding: 1rem 1.2rem; border-radius: var(--radius); overflow-x: auto; font-family: var(--font-mono); font-size: 0.85rem; line-height: 1.55; margin: 1rem 0; }
+  pre code{ background: none; color: inherit; padding: 0; }
+  pre .c{ color: var(--code-accent); }
+  pre .kw{ color: #e3a455; }
+  pre .s{ color: #83c99a; }
+
+  .trace{ border-left: 2px solid var(--line-strong); padding-left: 1.4rem; margin: 1.6rem 0 1.6rem 0.4rem; }
+  .trace-step{ margin-bottom: 1.3rem; position: relative; }
+  .trace-step::before{ content: ""; position: absolute; left: -1.66rem; top: 0.35rem; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); }
+  .trace-step .t-label{ font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-faint); }
+  .trace-step p{ margin: 0.25rem 0 0; max-width: none; }
+  .query-sample{ font-family: var(--font-mono); font-size: 0.95rem; background: var(--code-bg); color: var(--code-fg); padding: 0.7rem 1rem; border-radius: var(--radius); display: inline-block; margin-bottom: 0.4rem; }
+
+  .callout{ border-left: 3px solid var(--warn); background: var(--warn-soft); padding: 0.9rem 1.1rem; border-radius: 0 var(--radius) var(--radius) 0; margin: 1.2rem 0; }
+  .callout p{ margin: 0; color: var(--ink); max-width: none; }
+  .callout .callout-label{ font-family: var(--font-mono); font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--warn); display: block; margin-bottom: 0.3rem; }
+
+  .stat-row{ display: flex; flex-wrap: wrap; gap: 1rem; margin: 1.2rem 0 1.8rem; }
+  .stat{ flex: 1 1 140px; background: var(--paper-raised); border: 1px solid var(--line); border-radius: var(--radius); padding: 0.9rem 1.1rem; box-shadow: var(--shadow); }
+  .stat .stat-num{ font-family: var(--font-mono); font-weight: 700; font-size: 1.4rem; color: var(--accent); display: block; }
+  .stat .stat-label{ font-size: 0.76rem; color: var(--ink-faint); }
+
+  footer.colophon{ border-top: 1px solid var(--line); padding: 2.5rem 0 3.5rem; color: var(--ink-faint); font-size: 0.85rem; }
+  footer.colophon .files{ font-family: var(--font-mono); font-size: 0.78rem; line-height: 2; columns: 2; }
+  @media (max-width: 640px){ footer.colophon .files{ columns: 1; } }
+
+  /* ── Directional arrow icons ── */
+  .arrow-v{ display: flex; justify-content: center; color: var(--line-strong); margin: 0.1rem 0; }
+  .arrow-v svg{ display: block; }
+  .arrow-label-row{ display: flex; flex-direction: column; align-items: center; gap: 0.2rem; margin: 0.3rem 0; }
+  .arrow-label-row .arrow-cap{ font-family: var(--font-mono); font-size: 0.68rem; letter-spacing: 0.04em; color: var(--ink-faint); text-align: center; max-width: 42ch; }
+  .arrow-label-row.big{ margin: 1.4rem 0; }
+  .arrow-label-row.big svg{ width: 22px; height: 30px; }
+  .arrow-label-row.big .arrow-cap{ font-size: 0.78rem; max-width: 60ch; }
+
+  /* ── Full-pipeline mega flow ─────────────────────────────────────────── */
+  .mega-flow{ margin: 1.8rem 0; }
+  .mega-block{ background: var(--paper-raised); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 1.3rem 1.4rem 1.5rem; }
+  .mega-block-title{ font-family: var(--font-mono); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.09em; color: var(--accent); margin-bottom: 0.9rem; display: flex; align-items: center; gap: 0.6rem; }
+  .mega-block-title .part-no{ display:inline-flex; align-items:center; justify-content:center; width:20px; height:20px; border-radius:50%; background: var(--accent-soft); color: var(--accent); font-weight:700; font-size:0.68rem; }
+  .mega-row{ display: flex; gap: 0.9rem; flex-wrap: wrap; }
+  .mega-row .mbox{ flex: 1 1 200px; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 0.75rem 0.9rem; }
+  .mega-row .mbox h5{ font-family: var(--font-body); font-weight: 700; font-size: 0.92rem; margin: 0 0 0.3rem; color: var(--ink); }
+  .mega-row .mbox p{ font-size: 0.85rem; margin: 0; max-width: none; color: var(--ink-soft); }
+  .mega-row .mbox .mbox-tag{ display:block; font-family: var(--font-mono); font-size: 0.64rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-faint); margin-bottom: 0.3rem; }
+
+  @media (max-width: 880px){
+    .layout{ grid-template-columns: 1fr; }
+    nav.rail{ position: static; flex-direction: row; flex-wrap: wrap; gap: 0.3rem; border-bottom: 1px solid var(--line); padding-bottom: 1rem; margin-bottom: 1rem; }
+    nav.rail a{ border-left: none; border-bottom: 2px solid transparent; border-radius: 0; }
+    nav.rail a.active{ border-left: none; border-bottom-color: var(--accent); }
+  }
+
+  @media (prefers-reduced-motion: no-preference){ nav.rail a{ transition: background 0.15s ease, color 0.15s ease; } }
+</style>
+</head>
+<body>
+
+<div class="shell">
+  <header class="masthead">
+    <span class="eyebrow">Internal engineering reference</span>
+    <h1 class="title">Document Store — Ingestion &amp; Retrieval</h1>
+    <p class="subtitle">How a research PDF becomes searchable, citation-aware rows in <code>document_store</code>, and how a question gets answered from it — parsing to synthesis, entirely within Postgres.</p>
+    <dl class="meta-row">
+      <div><dt>Store</dt><dd>manthan_rag_working.document_store</dd></div>
+      <div><dt>Router classification</dt><dd>document_type = 'research'</dd></div>
+      <div><dt>Embedding model</dt><dd>BAAI/bge-large-en-v1.5 (1024-dim)</dd></div>
+      <div><dt>Vector index</dt><dd>HNSW, cosine distance</dd></div>
+    </dl>
+  </header>
+
+  <div class="layout">
+    <nav class="rail" aria-label="Section navigation">
+      <a href="#overview">Overview</a>
+      <a href="#routing">Where research docs land</a>
+      <a href="#schema">Schema</a>
+      <a href="#ingestion">Ingestion pipeline</a>
+      <a href="#retrieval">Retrieval pipeline</a>
+      <a href="#api">API endpoints</a>
+      <a href="#example">Worked example</a>
+      <a href="#reference">Reference</a>
+    </nav>
+
+    <main>
+
+      <section id="overview">
+        <div class="section-head">
+          <span class="kicker">Overview</span>
+          <h2>One store, purpose-built for citation-bearing content</h2>
+        </div>
+        <p class="lede"><code>document_store</code> is the PostgreSQL table (schema <code>manthan_rag_working</code>) dedicated to research and scientific documents. Unlike the generic <code>vector_store</code>, it carries structural context — page number, section title, chunk type — and a schema-complete (if not yet fully populated) citation model, so retrieval can answer "what does the document say" with a page number and source attached, not just a similarity score.</p>
+        <p style="max-width:none">Everything on this page is a single system: one PostgreSQL table, one ingestion write path, one retrieval read path. No other store or service is required for it to work end to end.</p>
+      </section>
+
+      <section id="routing">
+        <div class="section-head">
+          <span class="kicker">Multi-store routing</span>
+          <h2>Where research documents land</h2>
+        </div>
+        <p class="lede">Every ingested document is classified by the Gemma-4 router (with a rule-based fallback) into one of four types, each routed to a dedicated store. Only documents classified <code>research</code> are chunked into <code>document_store</code>.</p>
+        <div class="table-wrap">
+          <table>
+            <caption>Router classification → primary store</caption>
+            <thead><tr><th>document_type</th><th>Primary store</th><th>Notes</th></tr></thead>
+            <tbody>
+              <tr><td><span class="chip vector">policy</span></td><td>vector_store</td><td>Semantic chunks with HNSW indexing.</td></tr>
+              <tr><td><span class="chip table">financial</span></td><td>table_store + vector_store</td><td>Tables as JSON + markdown; text chunks separately.</td></tr>
+              <tr><td><span class="chip clause">legal</span></td><td>clause_store</td><td>Clause-level rows with risk_level, parties, key_dates (JSONB).</td></tr>
+              <tr><td><span class="chip research">research</span></td><td><strong>document_store</strong></td><td>Chunks with citation / section metadata — this page.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="schema">
+        <div class="section-head">
+          <span class="kicker">Data model</span>
+          <h2>document_store schema — what's written today vs. reserved</h2>
+        </div>
+        <p class="lede">The table has 24 columns. Current ingestion code (<code>storage_service._store_research_chunks</code>) populates 8 of them per chunk; the rest are defined in the schema — with a supporting index already in place on <code>source_doi</code> — but have no populating logic yet.</p>
+        <div class="table-wrap">
+          <table>
+            <caption>Populated by current ingestion</caption>
+            <thead><tr><th>Column</th><th>Type</th><th>Written by</th></tr></thead>
+            <tbody>
+              <tr><td><code>id</code></td><td>UUID (PK)</td><td>default uuid_generate_v4()</td></tr>
+              <tr><td><code>document_id</code></td><td>UUID (FK → document_registry)</td><td>storage_service.store_chunks()</td></tr>
+              <tr><td><code>chunk_index</code></td><td>INT</td><td>chunker output, sequential position.</td></tr>
+              <tr><td><code>chunk_text</code></td><td>TEXT</td><td>chunker output.</td></tr>
+              <tr><td><code>chunk_type</code></td><td>TEXT</td><td>hardcoded 'body' by current ingestion.</td></tr>
+              <tr><td><code>page_number</code> / <code>section_title</code></td><td>INT / TEXT</td><td>chunker output.</td></tr>
+              <tr><td><code>embedding</code></td><td>vector(1024)</td><td>BGE (bge-large-en-v1.5), HNSW-indexed.</td></tr>
+              <tr><td><code>chunk_metadata</code></td><td>JSONB</td><td>block_types, section_path.</td></tr>
+              <tr><td><code>chunk_text_tsv</code></td><td>tsvector (generated)</td><td>Postgres, generated always from chunk_text.</td></tr>
+              <tr><td><code>from_image_store</code> / <code>source_image_id</code></td><td>BOOLEAN / UUID (FK)</td><td>store_router — set when a chunk is image-derived.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <caption>Reserved — schema-complete, not yet populated</caption>
+            <thead><tr><th>Column</th><th>Type</th><th>Intended purpose</th></tr></thead>
+            <tbody>
+              <tr class="reserved-row"><td><code>citation_key</code></td><td>TEXT</td><td>Short citation identifier, e.g. Smith2024.</td></tr>
+              <tr class="reserved-row"><td><code>source_title</code> / <code>source_authors</code> / <code>source_year</code></td><td>TEXT / TEXT[] / INT</td><td>Cited-publication metadata.</td></tr>
+              <tr class="reserved-row"><td><code>source_doi</code> / <code>source_url</code> / <code>source_journal</code></td><td>TEXT</td><td>Cited-publication locators (source_doi is already indexed).</td></tr>
+              <tr class="reserved-row"><td><code>source_confidence</code></td><td>FLOAT</td><td>Confidence in extracted citation accuracy.</td></tr>
+              <tr class="reserved-row"><td><code>section_type</code></td><td>TEXT</td><td>Normalised section category.</td></tr>
+              <tr class="reserved-row"><td><code>contains_hypothesis</code> / <code>contains_finding</code> / <code>contains_method</code></td><td>BOOLEAN</td><td>Research-content flags.</td></tr>
+              <tr class="reserved-row"><td><code>entities_mentioned</code></td><td>TEXT[]</td><td>Named entities mentioned in the chunk.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Indexes: HNSW vector index on <code>embedding</code>; B-tree on <code>document_id</code>, <code>chunk_type</code>, <code>source_doi</code>, <code>source_image_id</code>, <code>from_image_store</code>; GIN on <code>chunk_text_tsv</code>.</p>
+      </section>
+
+      <section id="ingestion">
+        <div class="section-head">
+          <span class="kicker">Write path</span>
+          <h2>Ingestion pipeline, step by step</h2>
+        </div>
+        <p class="lede">Five stages, run once per uploaded document, tracked in <code>ingestion_jobs</code>.</p>
+
+        <div class="mega-flow">
+          <div class="mega-block">
+            <div class="mega-block-title"><span class="part-no">1</span>Parse &amp; route</div>
+            <div class="mega-row">
+              <div class="mbox"><span class="mbox-tag">Docling</span><h5>OCR + table extraction</h5><p>Produces a ParsedDocument with raw text, page structure, and any tables/images.</p></div>
+              <div class="mbox"><span class="mbox-tag">Gemma 4 router</span><h5>Document classification</h5><p>Classifies document_type; falls back to rule-based classification if the endpoint is unavailable. Research-shaped content (abstract, methodology, citations) → <code>document_type = 'research'</code>.</p></div>
+            </div>
+          </div>
+
+          <div class="arrow-label-row big">
+            <div class="arrow-v"><svg viewBox="0 0 22 30" width="22" height="30" aria-hidden="true"><line x1="11" y1="0" x2="11" y2="18" stroke="currentColor" stroke-width="2.5"/><polygon points="11,30 3,16 19,16" fill="currentColor"/></svg></div>
+          </div>
+
+          <div class="mega-block">
+            <div class="mega-block-title"><span class="part-no">2</span>Chunk</div>
+            <div class="mega-row">
+              <div class="mbox" style="flex-basis:100%"><h5>Type-aware chunking</h5><p>Chunker splits the document; each chunk retains its <code>page_number</code> and <code>section_title</code> for later citation.</p></div>
+            </div>
+          </div>
+
+          <div class="arrow-label-row big">
+            <div class="arrow-v"><svg viewBox="0 0 22 30" width="22" height="30" aria-hidden="true"><line x1="11" y1="0" x2="11" y2="18" stroke="currentColor" stroke-width="2.5"/><polygon points="11,30 3,16 19,16" fill="currentColor"/></svg></div>
+          </div>
+
+          <div class="mega-block">
+            <div class="mega-block-title"><span class="part-no">3</span>Embed</div>
+            <div class="mega-row">
+              <div class="mbox" style="flex-basis:100%"><h5>BGE embedding</h5><p>Each chunk embedded at 1024 dimensions (bge-large-en-v1.5), the same model used for every store so cross-store similarity comparisons stay meaningful.</p></div>
+            </div>
+          </div>
+
+          <div class="arrow-label-row big">
+            <div class="arrow-v"><svg viewBox="0 0 22 30" width="22" height="30" aria-hidden="true"><line x1="11" y1="0" x2="11" y2="18" stroke="currentColor" stroke-width="2.5"/><polygon points="11,30 3,16 19,16" fill="currentColor"/></svg></div>
+          </div>
+
+          <div class="mega-block">
+            <div class="mega-block-title"><span class="part-no">4</span>Store</div>
+            <div class="mega-row">
+              <div class="mbox" style="flex-basis:100%"><h5>storage_service._store_research_chunks()</h5><p>A single batched <code>execute_values()</code> INSERT writes every chunk of the document into <code>document_store</code> in one round trip (document_id, chunk_index, chunk_text, chunk_type, page_number, section_title, embedding, chunk_metadata), returning each row's generated <code>id</code>.</p></div>
+            </div>
+            <pre style="margin-top:0.9rem"><code><span class="c">// storage_service.py — _store_research_chunks()</span>
+INSERT INTO manthan_rag_working.document_store
+    (document_id, chunk_index, chunk_text, chunk_type,
+     page_number, section_title, embedding, chunk_metadata)
+VALUES %s
+RETURNING id</code></pre>
+          </div>
+
+          <div class="arrow-label-row big">
+            <div class="arrow-v"><svg viewBox="0 0 22 30" width="22" height="30" aria-hidden="true"><line x1="11" y1="0" x2="11" y2="18" stroke="currentColor" stroke-width="2.5"/><polygon points="11,30 3,16 19,16" fill="currentColor"/></svg></div>
+          </div>
+
+          <div class="mega-block">
+            <div class="mega-block-title"><span class="part-no">5</span>Re-ingestion safety</div>
+            <div class="mega-row">
+              <div class="mbox" style="flex-basis:100%"><h5>Clear before re-insert</h5><p>Re-ingesting the same document first deletes its prior <code>document_store</code> rows (alongside the other stores), so re-processing never leaves duplicate or stale chunks behind.</p></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="retrieval">
+        <div class="section-head">
+          <span class="kicker">Read path</span>
+          <h2>Retrieval pipeline, step by step</h2>
+        </div>
+        <p class="lede">A query against document_store follows the same four-stage read path as every other store, so a research chunk and a policy chunk compete on equal footing by the time an answer is written.</p>
+
+        <div class="stage-list">
+          <div class="stage">
+            <div class="rail-dot"><span class="num">1</span><span class="spine"></span></div>
+            <div class="stage-body"><h4>Embed the query</h4><p>The question is embedded with the BGE instruction prefix ("Represent this question for searching relevant passages: …") using the same 1024-dim model used at ingestion.</p></div>
+          </div>
+          <div class="stage">
+            <div class="rail-dot"><span class="num">2</span><span class="spine"></span></div>
+            <div class="stage-body"><h4>HNSW similarity search</h4><p><code>_query_document_store()</code> compares the query embedding against <code>document_store.embedding</code> via cosine distance (<code>&lt;=&gt;</code>), returning up to <code class="num">15</code> candidates. Only chunks belonging to documents with <code>document_registry.status = 'completed'</code> are eligible, and results can be narrowed by <code>document_types</code> or a specific <code>document_id</code>.</p></div>
+          </div>
+          <div class="stage">
+            <div class="rail-dot"><span class="num">3</span><span class="spine"></span></div>
+            <div class="stage-body"><h4>Merge &amp; rerank</h4><p>document_store's candidates are merged with whatever other stores were searched, then the combined pool is reranked by a cross-encoder so relevance — not which store a chunk happened to live in — decides the final order.</p></div>
+          </div>
+          <div class="stage">
+            <div class="rail-dot"><span class="num">4</span></div>
+            <div class="stage-body"><h4>Synthesize the answer</h4><p>Gemma 4 writes the final answer from the reranked chunks, with citations built from each result's <code>filename</code>, <code>page_number</code>, and <code>section_title</code>.</p></div>
+          </div>
+        </div>
+
+        <h3>Uniform result shape</h3>
+        <p>Whatever store a chunk came from, its result row exposes the same columns — <code>id</code>, <code>document_id</code>, <code>chunk_text</code>, <code>page_number</code>, <code>chunk_type</code>, <code>section_title</code>, <code>source_doi</code>, <code>filename</code>, <code>document_type</code>, <code>storage_path</code>, <code>storage_bucket</code> — so downstream context-rendering and citation logic never needs to special-case document_store.</p>
+
+        <h3>Full-text search</h3>
+        <p>The generated <code>chunk_text_tsv</code> column lets document_store participate in keyword/hybrid search alongside vector similarity, for queries where exact term matching (a DOI, a model name, a specific number) matters more than semantic proximity.</p>
+
+        <h3>By-id hydration</h3>
+        <p>Given a set of document_store row ids, a dedicated by-id query returns the full chunk record in the same column shape as the similarity search — used when another part of the system already knows which rows it wants (e.g. the paginated chunk browser below) rather than needing to re-embed and re-search.</p>
+      </section>
+
+      <section id="api">
+        <div class="section-head">
+          <span class="kicker">Surface</span>
+          <h2>API endpoints</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <caption>backend/app/api/routes/documents.py</caption>
+            <thead><tr><th>Endpoint</th><th>Purpose</th></tr></thead>
+            <tbody>
+              <tr><td><code>GET /api/v1/documents</code></td><td>List documents; includes a <code>research_chunks</code> count joined from document_store alongside the other stores' counts.</td></tr>
+              <tr><td><code>GET /api/v1/documents/&#123;document_id&#125;</code></td><td>Document detail; per-store chunk counts, including document_store.</td></tr>
+              <tr><td><code>GET /api/v1/documents/&#123;document_id&#125;/chunks?store=research&amp;page=&amp;limit=</code></td><td>Paginated chunk browser — returns <code>id, chunk_index, chunk_text, chunk_type, page_number, section_title, source_title, source_doi, contains_finding</code> for the document's document_store rows. The <code>store</code> parameter is restricted to <code>vector|table|clause|research</code>.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="example">
+        <div class="section-head">
+          <span class="kicker">Worked example</span>
+          <h2>"What is the Embedding Speed of Xeon 6787P with IPEX?"</h2>
+        </div>
+        <p class="lede">A verified end-to-end retrieval test against <code>Lenovo_Research.pdf</code>, a document classified <code>research</code> and stored entirely in document_store — no other store or service involved.</p>
+
+        <div class="stat-row">
+          <div class="stat"><span class="stat-num num">38</span><span class="stat-label">document_store rows for this PDF (chunk_index 0–37)</span></div>
+          <div class="stat"><span class="stat-num num">98%</span><span class="stat-label">reported confidence</span></div>
+          <div class="stat"><span class="stat-num num">34.11s</span><span class="stat-label">end-to-end latency</span></div>
+        </div>
+
+        <span class="query-sample">What is the Embedding Speed of Xeon 6787P with IPEX?</span>
+
+        <div class="trace">
+          <div class="trace-step">
+            <span class="t-label">Ingestion</span>
+            <p>Docling parsed the PDF; the router classified it <code>research</code>; the chunker produced 38 chunks, each embedded and inserted into document_store with its page_number and section_title intact.</p>
+          </div>
+          <div class="trace-step">
+            <span class="t-label">Retrieval</span>
+            <p>The query was embedded and matched via HNSW cosine similarity against document_store rows, merged with the reranked pool, and answered by Gemma 4.</p>
+          </div>
+          <div class="trace-step">
+            <span class="t-label">Answer</span>
+            <p>The system correctly returned <strong>47 samples/sec</strong> (GTE model) and <strong>133 samples/sec</strong> (MiniLM model) for Xeon 6787P with IPEX — matching the source chart in the PDF exactly — with a <span class="chip research">Research</span> badge and citations to the correct source pages.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="reference">
+        <div class="section-head">
+          <span class="kicker">Reference</span>
+          <h2>Non-functional notes &amp; settings</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <caption>backend/app/config.py &amp; backend/app/services/retriever_service.py</caption>
+            <thead><tr><th>Setting</th><th>Value</th><th>Effect</th></tr></thead>
+            <tbody>
+              <tr><td><code>BGE_MODEL_NAME</code></td><td>BAAI/bge-large-en-v1.5</td><td>Embedding model for every document_store row (1024 dimensions).</td></tr>
+              <tr><td><code>RERANKER_NAME</code></td><td>cross-encoder/ms-marco-MiniLM-L-6-v2</td><td>Re-ranks document_store candidates alongside every other store's results.</td></tr>
+              <tr><td><code>RETRIEVAL_TOP_K_PER_STORE</code></td><td class="num">15</td><td>Max candidates pulled from document_store per query before reranking.</td></tr>
+              <tr><td>HNSW index params</td><td>m=16, ef_construction=128</td><td>Approximate nearest-neighbour index on document_store.embedding.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Data integrity: <code>document_id</code> is a NOT NULL foreign key with <code>ON DELETE CASCADE</code> — deleting a <code>document_registry</code> row removes its document_store chunks automatically. All access goes through the shared <code>ThreadedConnectionPool</code> (<code>get_db()</code> context manager); there is no ORM — schema changes are hand-written SQL applied manually via the Supabase SQL editor.</p>
+      </section>
+
+    </main>
+  </div>
+
+  <footer class="colophon">
+    <p style="max-width:none">Scoped to document_store's own ingestion and retrieval behaviour in Postgres.</p>
+    <div class="files">
+      <div>backend/app/services/storage_service.py</div>
+      <div>backend/app/services/store_router.py</div>
+      <div>backend/app/services/retriever_service.py</div>
+      <div>backend/app/api/routes/documents.py</div>
+      <div>backend/app/db/migrations/001_initial_schema.sql</div>
+      <div>backend/app/db/migrations/007_from_image_store.sql</div>
+      <div>backend/app/db/migrations/011_fulltext_search.sql</div>
+      <div>backend/app/db/migrations/016_source_image_id_other_stores.sql</div>
+    </div>
+  </footer>
+</div>
+
+<script>
+(function(){
+  var links = Array.prototype.slice.call(document.querySelectorAll('nav.rail a'));
+  var sections = links.map(function(a){ return document.querySelector(a.getAttribute('href')); }).filter(Boolean);
+  if (!('IntersectionObserver' in window) || !sections.length) return;
+
+  var current = null;
+  function setActive(id){
+    if (id === current) return;
+    current = id;
+    links.forEach(function(a){ a.classList.toggle('active', a.getAttribute('href') === '#' + id); });
+  }
+
+  var observer = new IntersectionObserver(function(entries){
+    entries.forEach(function(entry){ if (entry.isIntersecting) setActive(entry.target.id); });
+  }, { rootMargin: '-15% 0px -70% 0px', threshold: 0 });
+
+  sections.forEach(function(s){ observer.observe(s); });
+})();
+</script>
+</body>
+</html>
