@@ -691,6 +691,129 @@ def _merge_continued_tables(tables: list[ExtractedTable]) -> list[ExtractedTable
     return merged
 
 
+# ── caption re-association ────────────────────────────────────────────────────
+
+# A genuine table caption line STARTS with "Table N" followed by a separator
+# (":", ".", en/em dash). This deliberately excludes prose that merely mentions
+# a table mid-sentence ("… Table 6 presents this assessment …"), which does not
+# start with "Table N".
+_TABLE_CAPTION_RE = re.compile(r"^\s*Table\s+(\d+)\s*[:.–—\-]", re.IGNORECASE)
+# Looser: any "Table N" token, used only to read a table's OWN number out of its
+# embedded title bar / header / body cells (never out of its Docling caption,
+# which may itself be the wrong one we're trying to correct).
+_TABLE_NUM_RE = re.compile(r"\bTable\s+(\d+)\b", re.IGNORECASE)
+
+
+def _caption_candidates(text_blocks: list) -> list[dict]:
+    """Text blocks that look like a standalone table caption ("Table N: …").
+    Returns dicts {num, text, page, y1} in reading order (page, then vertical)."""
+    out: list[dict] = []
+    for b in text_blocks:
+        t = (b.text or "").strip()
+        if not t or len(t) > 300:
+            continue
+        m = _TABLE_CAPTION_RE.match(t)
+        if not m:
+            continue
+        y1 = b.bbox.y1 if getattr(b, "bbox", None) else 0.0
+        out.append({"num": int(m.group(1)), "text": t, "page": b.page_number, "y1": y1})
+    out.sort(key=lambda c: (c["page"], c["y1"]))
+    return out
+
+
+def _table_own_number(table) -> Optional[int]:
+    """Read the table's own number from its embedded content — header cells, the
+    first couple of rows, or the serialized text (which is where a "Table N — …"
+    title bar lands). Deliberately does NOT look at table.caption, since that is
+    exactly the possibly-wrong value we may be correcting."""
+    fields: list[str] = [" ".join(str(h) for h in (table.headers or []))]
+    for row in (table.rows or [])[:2]:
+        fields.append(" ".join(str(c) for c in row))
+    fields.append((table.raw_text or "")[:200])
+    fields.append((table.markdown_text or "")[:200])
+    for f in fields:
+        m = _TABLE_NUM_RE.search(f)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _reassign_table_captions(tables: list, text_blocks: list) -> list:
+    """Correct table captions that Docling mis-associated.
+
+    Docling resolves each table's caption against the (page-batch-local) document
+    it was parsed in, so when a caption and its table are split across a chunk
+    boundary — or two independent tables are merged — a table can end up carrying
+    a *neighbouring* table's title. This pass re-derives the caption from the
+    aggregated text blocks, which carry global page numbers and are immune to
+    batch boundaries.
+
+    Strategy per table, in document reading order:
+      1. If the table's own embedded number K is detectable AND exactly one
+         unconsumed caption candidate is numbered K → use it (high confidence).
+      2. Otherwise use the nearest unconsumed caption candidate positioned at or
+         above the table (same page above it, or an earlier page).
+    Each candidate is consumed once so two tables never share one caption. A
+    table keeps its existing caption when no candidate can be matched (never
+    downgraded to None).
+    """
+    if not tables:
+        return tables
+
+    candidates = _caption_candidates(text_blocks)
+    if not candidates:
+        return tables
+
+    def _table_pos(t) -> tuple[int, float]:
+        y1 = t.bbox.y1 if getattr(t, "bbox", None) else 0.0
+        return (t.page_number, y1)
+
+    tables_in_order = sorted(tables, key=lambda t: (_table_pos(t), t.table_index))
+    consumed: set[int] = set()
+
+    for t in tables_in_order:
+        tp = _table_pos(t)
+        chosen: Optional[int] = None
+
+        # 1. Number match against the table's own embedded number.
+        own = _table_own_number(t)
+        if own is not None:
+            matches = [
+                i for i, c in enumerate(candidates)
+                if i not in consumed and c["num"] == own
+            ]
+            if len(matches) == 1:
+                chosen = matches[0]
+
+        # 2. Positional fallback: nearest unconsumed caption at/above the table.
+        if chosen is None:
+            best_i, best_pos = None, None
+            for i, c in enumerate(candidates):
+                if i in consumed:
+                    continue
+                cpos = (c["page"], c["y1"])
+                # caption must not sit below the table (allow small tolerance for
+                # a caption and table sharing a line/near-identical y).
+                if cpos > (tp[0], tp[1] + 2.0):
+                    continue
+                if best_pos is None or cpos > best_pos:
+                    best_pos, best_i = cpos, i
+            chosen = best_i
+
+        if chosen is not None:
+            new_caption = candidates[chosen]["text"]
+            if new_caption != (t.caption or ""):
+                logger.info(
+                    "Re-assigned caption for table %d (page %s): %r → %r",
+                    t.table_index, t.page_number,
+                    (t.caption or "")[:60], new_caption[:60],
+                )
+            t.caption = new_caption
+            consumed.add(chosen)
+
+    return tables
+
+
 def _docling_metadata(doc) -> dict:
     metadata: dict = {}
     if hasattr(doc, "metadata") and doc.metadata:
@@ -710,6 +833,7 @@ def _parse_with_docling(path: Path, doc_id: str) -> ParsedDocument:
     text_blocks, raw_parts, images, image_pages = _extract_items(doc)
     tables = _extract_tables(doc, pdf_path=path)
     tables = _merge_continued_tables(tables)
+    tables = _reassign_table_captions(tables, text_blocks)
     raw_text = "\n\n".join(raw_parts)
 
     return ParsedDocument(
@@ -848,6 +972,7 @@ def parse_document_chunked(
 
     raw_text = "\n\n".join(all_raw)
     all_tables = _merge_continued_tables(all_tables)
+    all_tables = _reassign_table_captions(all_tables, all_blocks)
     return ParsedDocument(
         doc_id=doc_id,
         filename=path.name,
