@@ -1,0 +1,885 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MANTHAN — High-Level Architecture &amp; End-to-End Flow</title>
+<meta name="description" content="Plain-language, high-level walkthrough of the MANTHAN RAG system: what the components are, how a document is uploaded and stored, and how a question becomes a cited answer. Reflects exactly what is implemented in the codebase." />
+
+<style>
+  :root{
+    --paper: #eef2f7;
+    --paper-raised: #ffffff;
+    --ink: #101826;
+    --ink-soft: #3c485c;
+    --ink-faint: #6b7889;
+    --line: #ccd5e0;
+    --line-strong: #aab6c6;
+    --accent: #0f6e6a;
+    --accent-ink: #ffffff;
+    --accent-soft: #dcefee;
+    --warn: #a2621a;
+    --warn-soft: #f5e6d3;
+    --ingest: #7a4fb0;          /* upload / storage flow hue */
+    --ingest-soft: #ece2f6;
+    --retrieve: #0f6e6a;        /* query / retrieval flow hue */
+    --retrieve-soft: #dcefee;
+    --store-vector: #4c6fa8;
+    --store-vector-soft: #e2e9f4;
+    --store-clause: #8b3f63;
+    --store-clause-soft: #f3e1ea;
+    --store-research: #3f7a55;
+    --store-research-soft: #e1efe4;
+    --store-table: #a2621a;
+    --store-table-soft: #f5e6d3;
+    --store-image: #2f7d92;
+    --store-image-soft: #d9edf2;
+    --code-bg: #101826;
+    --code-fg: #dfe7f0;
+    --code-accent: #7fd6cf;
+    --shadow: 0 1px 2px rgba(16,24,38,0.06), 0 8px 24px -12px rgba(16,24,38,0.18);
+    --radius: 4px;
+
+    --font-display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, "Times New Roman", serif;
+    --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", "Consolas", "SFMono-Regular", Menlo, monospace;
+  }
+
+  @media (prefers-color-scheme: dark){
+    :root{
+      --paper: #0b111a; --paper-raised: #121a26; --ink: #e8edf5; --ink-soft: #b7c2d1; --ink-faint: #7f8ba0;
+      --line: #263241; --line-strong: #364457;
+      --accent: #5fd1c8; --accent-ink: #06201d; --accent-soft: #123634;
+      --warn: #e3a455; --warn-soft: #3a2a15;
+      --ingest: #b79ae0; --ingest-soft: #241a35;
+      --retrieve: #5fd1c8; --retrieve-soft: #123634;
+      --store-vector: #8fb0e8; --store-vector-soft: #1c2b45;
+      --store-clause: #dd93b6; --store-clause-soft: #3a2130;
+      --store-research: #83c99a; --store-research-soft: #1c3626;
+      --store-table: #e3a455; --store-table-soft: #3a2a15;
+      --store-image: #7bc4d6; --store-image-soft: #133039;
+      --code-bg: #06090f; --code-fg: #dfe7f0; --code-accent: #7fd6cf;
+      --shadow: 0 1px 2px rgba(0,0,0,0.4), 0 8px 24px -12px rgba(0,0,0,0.6);
+    }
+  }
+  :root[data-theme="dark"]{
+    --paper: #0b111a; --paper-raised: #121a26; --ink: #e8edf5; --ink-soft: #b7c2d1; --ink-faint: #7f8ba0;
+    --line: #263241; --line-strong: #364457;
+    --accent: #5fd1c8; --accent-ink: #06201d; --accent-soft: #123634;
+    --warn: #e3a455; --warn-soft: #3a2a15;
+    --ingest: #b79ae0; --ingest-soft: #241a35;
+    --retrieve: #5fd1c8; --retrieve-soft: #123634;
+    --store-vector: #8fb0e8; --store-vector-soft: #1c2b45;
+    --store-clause: #dd93b6; --store-clause-soft: #3a2130;
+    --store-research: #83c99a; --store-research-soft: #1c3626;
+    --store-table: #e3a455; --store-table-soft: #3a2a15;
+    --store-image: #7bc4d6; --store-image-soft: #133039;
+    --code-bg: #06090f; --code-fg: #dfe7f0; --code-accent: #7fd6cf;
+    --shadow: 0 1px 2px rgba(0,0,0,0.4), 0 8px 24px -12px rgba(0,0,0,0.6);
+  }
+  :root[data-theme="light"]{
+    --paper: #eef2f7; --paper-raised: #ffffff; --ink: #101826; --ink-soft: #3c485c; --ink-faint: #6b7889;
+    --line: #ccd5e0; --line-strong: #aab6c6;
+    --accent: #0f6e6a; --accent-ink: #ffffff; --accent-soft: #dcefee;
+    --warn: #a2621a; --warn-soft: #f5e6d3;
+    --ingest: #7a4fb0; --ingest-soft: #ece2f6;
+    --retrieve: #0f6e6a; --retrieve-soft: #dcefee;
+    --store-vector: #4c6fa8; --store-vector-soft: #e2e9f4;
+    --store-clause: #8b3f63; --store-clause-soft: #f3e1ea;
+    --store-research: #3f7a55; --store-research-soft: #e1efe4;
+    --store-table: #a2621a; --store-table-soft: #f5e6d3;
+    --store-image: #2f7d92; --store-image-soft: #d9edf2;
+    --code-bg: #101826; --code-fg: #dfe7f0; --code-accent: #7fd6cf;
+    --shadow: 0 1px 2px rgba(16,24,38,0.06), 0 8px 24px -12px rgba(16,24,38,0.18);
+  }
+
+  *{ box-sizing: border-box; }
+  html{ color-scheme: light dark; scroll-behavior: smooth; }
+  @media (prefers-reduced-motion: reduce){ html{ scroll-behavior: auto; } }
+  body{
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-body);
+    font-size: 16px;
+    line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+  }
+  a{ color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+  a:focus-visible, button:focus-visible, summary:focus-visible{
+    outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px;
+  }
+  h1,h2,h3,h4{ font-family: var(--font-display); font-weight: 600; text-wrap: balance; color: var(--ink); margin: 0 0 0.5em; line-height: 1.2; }
+  h2{ font-size: 1.7rem; }
+  h3{ font-size: 1.22rem; }
+  h4{ font-size: 1.02rem; }
+  p{ margin: 0 0 1em; max-width: 70ch; color: var(--ink-soft); }
+  ul, ol{ max-width: 70ch; color: var(--ink-soft); padding-left: 1.3em; }
+  li{ margin: 0.3em 0; }
+  strong{ color: var(--ink); font-weight: 600; }
+  code, .mono{ font-family: var(--font-mono); font-size: 0.86em; }
+  code{ background: var(--accent-soft); color: var(--ink); padding: 0.1em 0.42em; border-radius: 3px; word-break: break-word; }
+  .num{ font-variant-numeric: tabular-nums; }
+
+  /* ── Page shell ─────────────────────────────────────────────── */
+  .shell{ max-width: 1200px; margin: 0 auto; padding: 0 24px; }
+  .layout{ display: grid; grid-template-columns: 232px minmax(0,1fr); gap: 48px; align-items: start; }
+  @media (max-width: 960px){ .layout{ grid-template-columns: 1fr; gap: 0; } }
+
+  /* ── Masthead ───────────────────────────────────────────────── */
+  header.masthead{
+    border-bottom: 1px solid var(--line);
+    background: linear-gradient(180deg, var(--paper-raised), var(--paper));
+  }
+  .masthead-inner{ padding: 56px 0 40px; }
+  .eyebrow{ font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.18em; text-transform: uppercase; color: var(--accent); margin: 0 0 14px; }
+  h1{ font-family: var(--font-display); font-weight: 700; font-size: clamp(2rem, 4.4vw, 3rem); line-height: 1.08; margin: 0 0 16px; letter-spacing: -0.01em; }
+  .lede{ font-size: 1.12rem; max-width: 64ch; color: var(--ink-soft); margin: 0 0 22px; }
+  .meta-row{ display: flex; flex-wrap: wrap; gap: 10px; }
+  .meta-chip{
+    font-family: var(--font-mono); font-size: 0.72rem; color: var(--ink-soft);
+    background: var(--paper); border: 1px solid var(--line); border-radius: 999px; padding: 5px 12px;
+  }
+  .meta-chip b{ color: var(--ink); font-weight: 600; }
+
+  /* ── Table of contents ──────────────────────────────────────── */
+  nav.toc{ position: sticky; top: 24px; padding: 8px 0; font-size: 0.9rem; }
+  @media (max-width: 960px){ nav.toc{ position: static; border-bottom: 1px solid var(--line); padding-bottom: 20px; margin-bottom: 8px; } }
+  nav.toc .toc-title{ font-family: var(--font-mono); font-size: 0.68rem; letter-spacing: 0.16em; text-transform: uppercase; color: var(--ink-faint); margin: 0 0 12px; }
+  nav.toc ol{ list-style: none; margin: 0; padding: 0; max-width: none; }
+  nav.toc li{ margin: 0; }
+  nav.toc a{ display: block; color: var(--ink-soft); text-decoration: none; padding: 6px 12px; border-left: 2px solid var(--line); border-radius: 0 3px 3px 0; }
+  nav.toc a:hover{ color: var(--ink); background: var(--accent-soft); border-left-color: var(--accent); }
+  nav.toc .toc-sub a{ padding-left: 24px; font-size: 0.84rem; color: var(--ink-faint); }
+
+  main{ padding: 44px 0 96px; min-width: 0; }
+  section{ margin: 0 0 60px; scroll-margin-top: 24px; }
+  section > .kicker{ font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-faint); margin: 0 0 8px; }
+
+  /* ── Cards & callouts ───────────────────────────────────────── */
+  .card{ background: var(--paper-raised); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px 24px; box-shadow: var(--shadow); }
+  .callout{ border-left: 3px solid var(--accent); background: var(--accent-soft); border-radius: 0 var(--radius) var(--radius) 0; padding: 16px 20px; margin: 22px 0; }
+  .callout p{ margin: 0; color: var(--ink); }
+  .callout.warn{ border-left-color: var(--warn); background: var(--warn-soft); }
+  .callout .callout-label{ font-family: var(--font-mono); font-size: 0.68rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-faint); display: block; margin-bottom: 6px; }
+
+  .plain{ border-left: 3px solid var(--line-strong); padding: 4px 0 4px 18px; margin: 14px 0 22px; }
+  .plain .plain-label{ font-family: var(--font-mono); font-size: 0.66rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-faint); display: block; margin-bottom: 4px; }
+  .plain p{ margin: 0; color: var(--ink-soft); font-size: 0.97rem; }
+
+  /* ── Layer diagram (architecture) ───────────────────────────── */
+  .stack{ display: flex; flex-direction: column; gap: 14px; margin: 26px 0; }
+  .band{ border: 1px solid var(--line); border-radius: var(--radius); background: var(--paper-raised); overflow: hidden; }
+  .band-head{ display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-bottom: 1px dashed var(--line); background: var(--paper); }
+  .band-head .band-name{ font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-faint); }
+  .band-body{ display: flex; flex-wrap: wrap; gap: 10px; padding: 16px; }
+  .node{ flex: 1 1 150px; min-width: 140px; border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; background: var(--paper); }
+  .node .node-t{ font-weight: 600; font-size: 0.95rem; color: var(--ink); margin: 0 0 3px; }
+  .node .node-tech{ font-family: var(--font-mono); font-size: 0.72rem; color: var(--ink-faint); display: block; margin-bottom: 6px; }
+  .node .node-d{ font-size: 0.84rem; color: var(--ink-soft); margin: 0; }
+  .node.ai{ border-color: var(--warn); background: var(--warn-soft); }
+  .node.data{ border-color: var(--store-vector); }
+  .band.client{ border-top: 3px solid var(--retrieve); }
+  .band.api{ border-top: 3px solid var(--accent); }
+  .band.workers{ border-top: 3px solid var(--ingest); }
+  .band.data{ border-top: 3px solid var(--store-vector); }
+  .band.ai{ border-top: 3px solid var(--warn); }
+
+  /* ── Pipeline (numbered stage flow) ─────────────────────────── */
+  .flow{ display: flex; flex-wrap: wrap; gap: 0; margin: 26px 0 8px; }
+  .step{ position: relative; flex: 1 1 158px; min-width: 150px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--paper-raised); padding: 14px 14px 15px; margin: 0 16px 20px 0; }
+  .step::after{ content: "→"; position: absolute; right: -14px; top: 50%; transform: translateY(-50%); color: var(--flow-accent, var(--accent)); font-size: 1.1rem; font-weight: 700; z-index: 2; }
+  .step:last-child{ margin-right: 0; }
+  .step:last-child::after{ content: none; }
+  .flow.ingest .step{ --flow-accent: var(--ingest); }
+  .flow.retrieve .step{ --flow-accent: var(--retrieve); }
+  .step .step-n{ display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; background: var(--flow-accent, var(--accent)); color: #fff; font-family: var(--font-mono); font-size: 0.72rem; font-weight: 700; margin-bottom: 8px; }
+  .step .step-t{ font-weight: 600; font-size: 0.92rem; color: var(--ink); margin: 0 0 3px; line-height: 1.25; }
+  .step .step-tech{ font-family: var(--font-mono); font-size: 0.68rem; color: var(--ink-faint); }
+  @media (max-width: 620px){
+    .flow{ flex-direction: column; }
+    .step{ margin: 0 0 22px 0; }
+    .step::after{ content: "↓"; right: 50%; top: auto; bottom: -18px; transform: translateX(50%); }
+  }
+
+  /* ── Numbered walkthrough list ──────────────────────────────── */
+  ol.walk{ list-style: none; counter-reset: walk; padding: 0; margin: 22px 0; max-width: none; }
+  ol.walk > li{ counter-increment: walk; position: relative; padding: 0 0 20px 52px; margin: 0; }
+  ol.walk > li::before{
+    content: counter(walk); position: absolute; left: 0; top: 0;
+    width: 34px; height: 34px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+    font-family: var(--font-mono); font-weight: 700; font-size: 0.9rem;
+    background: var(--flow-soft, var(--accent-soft)); color: var(--flow-strong, var(--accent)); border: 1px solid var(--flow-strong, var(--accent));
+  }
+  ol.walk > li:not(:last-child)::after{ content: ""; position: absolute; left: 17px; top: 36px; bottom: 2px; width: 1px; background: var(--line); }
+  ol.walk.ingest{ --flow-soft: var(--ingest-soft); --flow-strong: var(--ingest); }
+  ol.walk.retrieve{ --flow-soft: var(--retrieve-soft); --flow-strong: var(--retrieve); }
+  ol.walk .w-t{ font-weight: 600; color: var(--ink); display: block; margin: 4px 0 4px; }
+  ol.walk .w-t .tag{ font-family: var(--font-mono); font-weight: 500; font-size: 0.68rem; color: var(--ink-faint); margin-left: 8px; }
+  ol.walk p{ margin: 0 0 8px; max-width: 74ch; }
+  ol.walk .tech-note{ font-size: 0.86rem; color: var(--ink-faint); }
+  ol.walk .tech-note b{ color: var(--ink-soft); font-weight: 600; }
+
+  /* ── Tables ─────────────────────────────────────────────────── */
+  .table-wrap{ overflow-x: auto; margin: 22px 0; border: 1px solid var(--line); border-radius: var(--radius); }
+  table{ border-collapse: collapse; width: 100%; font-size: 0.9rem; min-width: 560px; }
+  th, td{ text-align: left; padding: 11px 15px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  thead th{ background: var(--paper); font-family: var(--font-mono); font-size: 0.7rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-faint); font-weight: 600; }
+  tbody tr:last-child td{ border-bottom: none; }
+  tbody tr:hover{ background: var(--accent-soft); }
+  td .mono{ color: var(--ink); }
+
+  /* store pills */
+  .pill{ display: inline-block; font-family: var(--font-mono); font-size: 0.72rem; font-weight: 600; padding: 2px 9px; border-radius: 999px; white-space: nowrap; }
+  .pill.vector{ background: var(--store-vector-soft); color: var(--store-vector); }
+  .pill.clause{ background: var(--store-clause-soft); color: var(--store-clause); }
+  .pill.research{ background: var(--store-research-soft); color: var(--store-research); }
+  .pill.table{ background: var(--store-table-soft); color: var(--store-table); }
+  .pill.image{ background: var(--store-image-soft); color: var(--store-image); }
+  .pill.ai{ background: var(--warn-soft); color: var(--warn); }
+
+  .two-col{ display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin: 22px 0; }
+  @media (max-width: 720px){ .two-col{ grid-template-columns: 1fr; } }
+
+  .glossary dt{ font-weight: 600; color: var(--ink); margin-top: 14px; font-family: var(--font-body); }
+  .glossary dt .term-tech{ font-family: var(--font-mono); font-size: 0.72rem; color: var(--ink-faint); font-weight: 500; margin-left: 8px; }
+  .glossary dd{ margin: 4px 0 0; color: var(--ink-soft); font-size: 0.95rem; max-width: 74ch; }
+
+  hr.rule{ border: none; border-top: 1px solid var(--line); margin: 44px 0; }
+  footer.foot{ border-top: 1px solid var(--line); padding: 28px 0 60px; color: var(--ink-faint); font-size: 0.85rem; }
+  footer.foot p{ color: var(--ink-faint); max-width: none; }
+  .legend{ display: flex; flex-wrap: wrap; gap: 16px; margin: 18px 0 4px; font-size: 0.82rem; color: var(--ink-soft); }
+  .legend span{ display: inline-flex; align-items: center; gap: 6px; }
+  .swatch{ width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+</style>
+</head>
+<body>
+
+<header class="masthead">
+  <div class="shell masthead-inner">
+    <p class="eyebrow">MANTHAN · System Documentation · Level 1</p>
+    <h1>High-Level Architecture &amp; End-to-End Flow</h1>
+    <p class="lede">
+      MANTHAN is an enterprise <strong>document-intelligence system</strong>: you upload documents, it reads and
+      organises them automatically, and later you can ask plain-English questions and get answers with sources.
+      This document explains — in plain language — what the pieces are and how a document travels through the
+      system, both when it is <strong>uploaded</strong> and when a user <strong>asks a question</strong>.
+    </p>
+    <div class="meta-row">
+      <span class="meta-chip">Audience: <b>engineering + management</b></span>
+      <span class="meta-chip">Scope: <b>high-level only</b></span>
+      <span class="meta-chip">Source of truth: <b>the codebase</b></span>
+      <span class="meta-chip">Branch: <b>main</b> @ <b>e02435c</b></span>
+      <span class="meta-chip">Dated: <b>2026-07-15</b></span>
+    </div>
+  </div>
+</header>
+
+<div class="shell">
+<div class="layout">
+
+  <nav class="toc" aria-label="Table of contents">
+    <p class="toc-title">On this page</p>
+    <ol>
+      <li><a href="#what">1 · What MANTHAN is</a></li>
+      <li><a href="#architecture">2 · System architecture</a></li>
+      <li><a href="#stores">3 · Document types &amp; stores</a></li>
+      <li><a href="#upload">4 · Upload &amp; storage flow</a></li>
+      <li><a href="#query">5 · Question &amp; retrieval flow</a></li>
+      <li><a href="#config">6 · Runtime configuration</a></li>
+      <li><a href="#glossary">7 · Glossary</a></li>
+    </ol>
+  </nav>
+
+  <main>
+
+    <!-- 1 · WHAT IT IS ------------------------------------------------->
+    <section id="what">
+      <p class="kicker">Section 1</p>
+      <h2>What MANTHAN is, in one minute</h2>
+      <p>
+        MANTHAN is a <strong>RAG</strong> system. RAG stands for <em>Retrieval-Augmented Generation</em>: instead of
+        asking a language model to answer from memory (where it can invent facts), the system first <strong>retrieves</strong>
+        the most relevant passages from <em>your</em> documents, then asks the language model to <strong>generate</strong>
+        an answer grounded strictly in those passages, with citations back to the source.
+      </p>
+      <p>The system does two distinct jobs, which map to the two flows in this document:</p>
+      <div class="two-col">
+        <div class="card" style="border-top:3px solid var(--ingest);">
+          <h3 style="color:var(--ingest);">A · Ingest &amp; store</h3>
+          <p style="margin:0;">
+            When a document is uploaded, MANTHAN reads it (including scanned pages, tables and images),
+            works out what <em>kind</em> of document it is, splits it into meaningful pieces, converts each
+            piece into a searchable numeric form, and files it into the right specialised database.
+          </p>
+        </div>
+        <div class="card" style="border-top:3px solid var(--retrieve);">
+          <h3 style="color:var(--retrieve);">B · Ask &amp; answer</h3>
+          <p style="margin:0;">
+            When a user asks a question, MANTHAN searches those databases for the closest matching pieces,
+            re-orders them by true relevance, and asks the language model to write a concise, cited answer —
+            streamed back to the screen as it is produced.
+          </p>
+        </div>
+      </div>
+      <div class="callout">
+        <span class="callout-label">Why "multi-store"?</span>
+        <p>
+          Most RAG systems keep everything in one search index. MANTHAN routes content into <strong>four
+          specialised stores</strong> — ordinary text, legal clauses, research passages, and tables — plus a
+          repository for images, and a <strong>knowledge graph</strong> that links documents by the entities
+          they mention. The goal is that a legal question searches legal clauses, a numbers question searches
+          tables, and so on. Section&nbsp;3 covers this.
+        </p>
+      </div>
+      <p class="tech-note" style="font-size:0.86rem;color:var(--ink-faint);">
+        New to the vocabulary? Terms in <em>italics</em> like <em>embedding</em>, <em>vector search</em>,
+        <em>reranker</em> and <em>VLM</em> are defined in the <a href="#glossary">Glossary</a> (Section&nbsp;7).
+      </p>
+    </section>
+
+    <hr class="rule" />
+
+    <!-- 2 · ARCHITECTURE ---------------------------------------------->
+    <section id="architecture">
+      <p class="kicker">Section 2</p>
+      <h2>System architecture</h2>
+      <p>
+        MANTHAN is built from five groups of components. The <strong>browser app</strong> talks to a
+        <strong>backend API</strong>; heavy document processing runs in the background on a <strong>worker</strong>
+        fed by a job queue; everything is persisted in a set of <strong>data stores</strong>; and both flows call
+        out to shared <strong>AI models</strong> for the "understanding" and "writing" steps.
+      </p>
+
+      <div class="legend" aria-hidden="true">
+        <span><i class="swatch" style="background:var(--retrieve);"></i> Client</span>
+        <span><i class="swatch" style="background:var(--accent);"></i> API</span>
+        <span><i class="swatch" style="background:var(--ingest);"></i> Background workers</span>
+        <span><i class="swatch" style="background:var(--store-vector);"></i> Data &amp; storage</span>
+        <span><i class="swatch" style="background:var(--warn);"></i> AI models (external)</span>
+      </div>
+
+      <div class="stack">
+        <div class="band client">
+          <div class="band-head"><span class="band-name">Client — what the user sees</span></div>
+          <div class="band-body">
+            <div class="node">
+              <p class="node-t">Web app</p>
+              <span class="node-tech">Next.js 14 · React Query</span>
+              <p class="node-d">Pages for Upload, Pipelines, Documents and a chat-style Query screen. Answers stream in live.</p>
+            </div>
+            <div class="node">
+              <p class="node-t">API proxy</p>
+              <span class="node-tech">Next.js route handlers</span>
+              <p class="node-d">Forwards <span class="mono">/api/v1/*</span> calls to the backend, adding longer timeouts and streaming support.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="band api">
+          <div class="band-head"><span class="band-name">Backend API — the front door</span></div>
+          <div class="band-body">
+            <div class="node">
+              <p class="node-t">FastAPI service</p>
+              <span class="node-tech">app.main · port 8000</span>
+              <p class="node-d">Routers: <span class="mono">ingest</span>, <span class="mono">documents</span>, <span class="mono">query</span>, <span class="mono">chats</span>, <span class="mono">graph</span>, <span class="mono">health</span>.</p>
+            </div>
+            <div class="node">
+              <p class="node-t">Upload endpoint</p>
+              <span class="node-tech">POST /ingest/pipeline</span>
+              <p class="node-d">Accepts a batch of files, saves them, and drops a job on the queue. Returns immediately.</p>
+            </div>
+            <div class="node">
+              <p class="node-t">Query endpoint</p>
+              <span class="node-tech">POST /query/stream</span>
+              <p class="node-d">Runs retrieval + answer generation and streams the answer back over SSE.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="band workers">
+          <div class="band-head"><span class="band-name">Background workers — the heavy lifting</span></div>
+          <div class="band-body">
+            <div class="node">
+              <p class="node-t">Celery worker</p>
+              <span class="node-tech">queues: parse · embed · ingestion · graph</span>
+              <p class="node-d">Runs the whole ingestion pipeline off the request path so uploads never block the UI.</p>
+            </div>
+            <div class="node">
+              <p class="node-t">Message broker</p>
+              <span class="node-tech">Redis</span>
+              <p class="node-d">Holds the job queue and task results that connect the API to the worker.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="band data">
+          <div class="band-head"><span class="band-name">Data &amp; storage — where everything lives</span></div>
+          <div class="band-body">
+            <div class="node data">
+              <p class="node-t">PostgreSQL + pgvector</p>
+              <span class="node-tech">Supabase · schema manthan_rag_working</span>
+              <p class="node-d">Registry + job tables, and the searchable stores (vector, clause, research, table, image).</p>
+            </div>
+            <div class="node data">
+              <p class="node-t">Object storage</p>
+              <span class="node-tech">Supabase Storage · bucket rag-documents</span>
+              <p class="node-d">Holds the original files plus extracted image and table crops.</p>
+            </div>
+            <div class="node data">
+              <p class="node-t">Knowledge graph</p>
+              <span class="node-tech">Neo4j</span>
+              <p class="node-d">Documents and the entities they mention, linked together, with community summaries.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="band ai">
+          <div class="band-head"><span class="band-name">AI models — shared "brains" both flows call</span></div>
+          <div class="band-body">
+            <div class="node ai">
+              <p class="node-t">Gemma 4 (LLM / VLM)</p>
+              <span class="node-tech">CDAC · OpenAI-compatible API</span>
+              <p class="node-d">Classifies documents, enriches chunks, reads images, extracts graph entities, and writes final answers.</p>
+            </div>
+            <div class="node ai">
+              <p class="node-t">BGE embeddings</p>
+              <span class="node-tech">bge-large-en-v1.5 · 1024-dim · CPU</span>
+              <p class="node-d">Turns text into the numeric vectors used for similarity search. Loaded inside the worker &amp; API.</p>
+            </div>
+            <div class="node ai">
+              <p class="node-t">Cross-encoder reranker</p>
+              <span class="node-tech">ms-marco-MiniLM-L-6-v2</span>
+              <p class="node-d">Re-scores retrieved passages against the exact question for a precise final ordering.</p>
+            </div>
+            <div class="node ai">
+              <p class="node-t">EasyOCR</p>
+              <span class="node-tech">English · CPU</span>
+              <p class="node-d">Reads text out of image crops (used inside parsing and the image pipeline).</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="callout warn">
+        <span class="callout-label">One clarification worth pinning down</span>
+        <p>
+          Docling (the parser) and the two AI language-model behaviours are the only "smart" reading steps.
+          Everything else — routing files, splitting text, filing into stores, matching vectors — is ordinary
+          deterministic code. The models are <strong>called over the network</strong> (Gemma is hosted by CDAC);
+          the embedding, reranker and OCR models run <strong>locally in the worker process</strong>.
+        </p>
+      </div>
+    </section>
+
+    <hr class="rule" />
+
+    <!-- 3 · STORES ----------------------------------------------------->
+    <section id="stores">
+      <p class="kicker">Section 3</p>
+      <h2>Document types &amp; the stores they feed</h2>
+      <p>
+        Every uploaded document is classified into exactly one of <strong>five types</strong>. The type decides
+        which store its <em>text</em> is filed into. Two content kinds — <strong>tables</strong> and
+        <strong>images</strong> — are handled separately regardless of the document type, because a policy PDF and
+        a research PDF can both contain a table that belongs in the table store.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Document type</th><th>Text goes to</th><th>What that store holds</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="mono">policy</span></td>
+              <td><span class="pill vector">vector_store</span></td>
+              <td>General text passages — SOPs, manuals, HR policies, FAQs, compliance guides.</td>
+            </tr>
+            <tr>
+              <td><span class="mono">financial</span></td>
+              <td><span class="pill vector">vector_store</span> <span class="pill table">table_store</span></td>
+              <td>Narrative text to vector_store; the numbers live in table_store.</td>
+            </tr>
+            <tr>
+              <td><span class="mono">legal</span></td>
+              <td><span class="pill clause">clause_store</span></td>
+              <td>Clause-by-clause, each with type, risk level, parties and key dates.</td>
+            </tr>
+            <tr>
+              <td><span class="mono">research</span></td>
+              <td><span class="pill research">document_store</span></td>
+              <td>Passages with citation metadata (authors, DOI, journal, section).</td>
+            </tr>
+            <tr>
+              <td><span class="mono">entity</span></td>
+              <td><span class="pill vector">vector_store</span></td>
+              <td>Org charts / directories / knowledge bases — currently filed as ordinary text.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Cross-cutting content</th><th>Store</th><th>Notes</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Tables (from any document)</td>
+              <td><span class="pill table">table_store</span> + <span class="pill table">table_chunk_store</span></td>
+              <td>Whole-table summary plus per-row-window pieces for fine-grained matching.</td>
+            </tr>
+            <tr>
+              <td>Images / figures (from any document)</td>
+              <td><span class="pill image">image_store</span></td>
+              <td>A repository of every extracted image. Searchable content read out of an image is <em>copied</em> into the text/table/clause/research store it belongs to.</td>
+            </tr>
+            <tr>
+              <td>Entities &amp; relationships</td>
+              <td><span class="pill ai">Neo4j graph</span></td>
+              <td>Not a text store — links documents that mention the same people, orgs, terms, etc.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="plain">
+        <span class="plain-label">Why it matters</span>
+        <p>
+          Splitting stores this way lets a question be pointed at the right place. A "what is the termination
+          notice period?" question is steered toward legal clauses; "total revenue in FY2024?" toward tables.
+          If the system is unsure, it searches everything (recall-safe) rather than guess.
+        </p>
+      </div>
+    </section>
+
+    <hr class="rule" />
+
+    <!-- 4 · UPLOAD FLOW ------------------------------------------------>
+    <section id="upload">
+      <p class="kicker">Section 4 · Flow A</p>
+      <h2>Upload &amp; storage flow</h2>
+      <p>
+        This is what happens from the moment a user drops files on the Upload screen to the moment those files
+        are fully searchable. The API's only job is to accept and queue the work; a background worker does the rest
+        in a fixed sequence of stages, updating progress in the database as it goes so the UI can show a live ladder.
+      </p>
+
+      <div class="flow ingest" role="img" aria-label="Upload pipeline: Upload, Save & queue, Parse, Images, Classify, Chunk, Embed, Store, Graph">
+        <div class="step"><span class="step-n">1</span><p class="step-t">Upload</p><span class="step-tech">browser → API</span></div>
+        <div class="step"><span class="step-n">2</span><p class="step-t">Save &amp; queue</p><span class="step-tech">Storage + Celery</span></div>
+        <div class="step"><span class="step-n">3</span><p class="step-t">Parse</p><span class="step-tech">Docling + OCR</span></div>
+        <div class="step"><span class="step-n">4</span><p class="step-t">Images</p><span class="step-tech">filter + VLM</span></div>
+        <div class="step"><span class="step-n">5</span><p class="step-t">Classify</p><span class="step-tech">Gemma</span></div>
+        <div class="step"><span class="step-n">6</span><p class="step-t">Chunk</p><span class="step-tech">semantic split</span></div>
+        <div class="step"><span class="step-n">7</span><p class="step-t">Embed</p><span class="step-tech">BGE vectors</span></div>
+        <div class="step"><span class="step-n">8</span><p class="step-t">Store</p><span class="step-tech">route to stores</span></div>
+        <div class="step"><span class="step-n">9</span><p class="step-t">Graph</p><span class="step-tech">Neo4j</span></div>
+      </div>
+
+      <ol class="walk ingest">
+        <li>
+          <span class="w-t">User uploads files <span class="tag">Web app → POST /api/v1/ingest/pipeline</span></span>
+          <p>
+            On the Upload screen the user selects one or more files and tags them with taxonomy (domain,
+            sub-domain, category). Submitting sends them as a single batch "pipeline run" to the backend.
+          </p>
+          <p class="tech-note"><b>As built:</b> the browser posts multipart form-data via the Next.js proxy to the FastAPI <span class="mono">create_pipeline</span> handler. Accepted types: PDF, DOCX, PPTX, XLSX, HTML, Markdown.</p>
+        </li>
+        <li>
+          <span class="w-t">The API saves each file and queues a job <span class="tag">Supabase Storage + Redis</span></span>
+          <p>
+            For every valid file the API uploads the raw bytes to object storage, records the document and a
+            job row in the database (status <span class="mono">uploaded</span> / <span class="mono">queued</span>),
+            and places a task on the queue. It then returns straight away — the user is not kept waiting.
+          </p>
+          <p class="tech-note"><b>As built:</b> files land at <span class="mono">documents/&lt;uuid&gt;.&lt;ext&gt;</span> in bucket <span class="mono">rag-documents</span>; rows go into <span class="mono">document_registry</span> and <span class="mono">ingestion_jobs</span>; the task is sent to Celery. Unsupported/oversized files are recorded as <span class="mono">failed</span> so they still show up in the run.</p>
+        </li>
+        <li>
+          <span class="w-t">Worker parses the document <span class="tag">stage: parsing · Docling + EasyOCR</span></span>
+          <p>
+            The worker downloads the file and reads it with Docling. This extracts the text (running OCR on
+            scanned/image pages), the tables (as rows + columns, plus a picture crop of each), and the images.
+            The result is a single structured "parsed document" the later stages work from.
+          </p>
+          <p class="tech-note"><b>As built:</b> Docling produces text blocks, tables (headers/rows/markdown/bbox/PNG crop) and images (PNG/bbox). A fast PyMuPDF pre-scan gives the UI an immediate page/workload map. The parsed result is saved to a staging area for the next stage.</p>
+        </li>
+        <li>
+          <span class="w-t">Images are filtered, read and understood <span class="tag">stage: images · prefilter → OCR → VLM</span></span>
+          <p>
+            Each extracted image first passes a cheap filter that throws away junk (logos, icons, blank spacers,
+            duplicates). Images that look like plain text are OCR'd; images with real structure (charts, diagrams,
+            screenshots, tables-as-pictures) are sent to the vision model, which describes and transcribes them.
+          </p>
+          <p class="tech-note"><b>As built:</b> the pre-filter decides <span class="mono">SKIP</span> / <span class="mono">OCR_ONLY</span> / <span class="mono">VLM_PROCESSED</span>. Kept images are stored in <span class="pill image">image_store</span> (a plain repository); the vision model is Gemma called with the image attached. Its output later gets copied into the correct searchable store (step 8).</p>
+        </li>
+        <li>
+          <span class="w-t">The document is classified <span class="tag">stage: routing · Gemma</span></span>
+          <p>
+            The language model reads the opening of the document and labels it as one of the five types
+            (policy, financial, legal, research, entity). This label decides where the text will be filed.
+          </p>
+          <p class="tech-note"><b>As built:</b> <span class="mono">router_service.classify_document</span> calls Gemma for a JSON verdict (type, subtype, confidence, title, summary). If Gemma is unreachable or low-confidence, a fast keyword rule-based classifier is used instead.</p>
+        </li>
+        <li>
+          <span class="w-t">Text is split into meaningful chunks <span class="tag">stage: chunking · semantic + Gemma</span></span>
+          <p>
+            The text is cut into passages at natural topic boundaries rather than at a fixed length, so each
+            chunk is self-contained. Legal documents get special treatment: they are split clause-by-clause with
+            risk and party details attached.
+          </p>
+          <p class="tech-note"><b>As built:</b> semantic chunking detects topic shifts using embedding distance between sentences (percentile breakpoints, capped at 1024 tokens), then Gemma enriches each chunk with a section title, keywords and a semantic type. Legal docs run <span class="mono">gemma_clause_extractor</span> (with a regex fallback).</p>
+        </li>
+        <li>
+          <span class="w-t">Every chunk is embedded <span class="tag">stage: embedding · BGE 1024-dim</span></span>
+          <p>
+            Each chunk (and each table summary and row-window) is converted into a 1024-number vector that
+            captures its meaning. Vectors that mean similar things sit close together, which is what makes
+            semantic search possible later.
+          </p>
+          <p class="tech-note"><b>As built:</b> the BGE <span class="mono">bge-large-en-v1.5</span> model runs on CPU inside the worker; passages get a fixed instruction prefix before embedding. This is the slow, memory-heavy stage, so it runs on a rate-limited queue.</p>
+        </li>
+        <li>
+          <span class="w-t">Everything is stored in the right place <span class="tag">stage: storing · multi-store routing</span></span>
+          <p>
+            The chunks and their vectors are written into the store chosen by the document type; tables go to the
+            table store; and any searchable content that was read out of an image is copied into the text/table/
+            clause/research store it belongs to. After this stage the document is fully searchable.
+          </p>
+          <p class="tech-note"><b>As built:</b> <span class="mono">storage_service.store_chunks</span> routes text (<span class="pill clause">legal→clause_store</span>, <span class="pill research">research→document_store</span>, <span class="pill vector">else→vector_store</span>), writes tables to <span class="pill table">table_store</span> + <span class="pill table">table_chunk_store</span>, and <span class="mono">store_image_derived_chunks</span> cross-files image content into its destination store.</p>
+        </li>
+        <li>
+          <span class="w-t">The knowledge graph is updated <span class="tag">stage: graph · Neo4j (best-effort)</span></span>
+          <p>
+            Finally, the system pulls the entities (people, organisations, key terms) out of the document and
+            records them in the graph, linked to the document. This is what later lets a question reach across
+            <em>different</em> documents that mention the same thing. If the graph is unavailable, the document
+            is still complete — this stage never blocks ingestion.
+          </p>
+          <p class="tech-note"><b>As built:</b> <span class="mono">run_graph_stage</span> writes Document + Entity nodes and their relationships to Neo4j (entities extracted per-chunk by Gemma), then signals an asynchronous community-summarisation job (Louvain clustering). The job is marked <span class="mono">completed</span> and the UI ladder shows all stages done.</p>
+        </li>
+      </ol>
+
+      <div class="callout">
+        <span class="callout-label">How the UI shows progress</span>
+        <p>
+          The Upload-run screen polls <span class="mono">GET /api/v1/ingest/pipelines/&lt;run_id&gt;</span> about once a
+          second while a run is active, and draws the stage ladder
+          (<span class="mono">queued → parsing → images → routing → chunking → embedding → storing → graph → done</span>)
+          from the live values each stage writes to the job row.
+        </p>
+      </div>
+    </section>
+
+    <hr class="rule" />
+
+    <!-- 5 · QUERY FLOW ------------------------------------------------->
+    <section id="query">
+      <p class="kicker">Section 5 · Flow B</p>
+      <h2>Question &amp; retrieval flow</h2>
+      <p>
+        This is what happens when a user types a question on the Query screen. Unlike ingestion, this runs
+        <em>synchronously</em> inside the request and streams the answer back as it is written. In the current
+        configuration the retrieval step is <strong>agentic</strong>: the system reframes the question, searches,
+        checks whether the results are good enough, and can refine and search again before answering.
+      </p>
+
+      <div class="flow retrieve" role="img" aria-label="Query pipeline: Ask, Reframe, Retrieve, Expand via graph, Rerank, Judge, Synthesize, Answer">
+        <div class="step"><span class="step-n">1</span><p class="step-t">Ask</p><span class="step-tech">browser → API (SSE)</span></div>
+        <div class="step"><span class="step-n">2</span><p class="step-t">Reframe</p><span class="step-tech">RAVEN · Gemma</span></div>
+        <div class="step"><span class="step-n">3</span><p class="step-t">Retrieve</p><span class="step-tech">hybrid search</span></div>
+        <div class="step"><span class="step-n">4</span><p class="step-t">Expand</p><span class="step-tech">graph</span></div>
+        <div class="step"><span class="step-n">5</span><p class="step-t">Rerank</p><span class="step-tech">cross-encoder</span></div>
+        <div class="step"><span class="step-n">6</span><p class="step-t">Judge</p><span class="step-tech">SPYDER · Gemma</span></div>
+        <div class="step"><span class="step-n">7</span><p class="step-t">Synthesize</p><span class="step-tech">Gemma stream</span></div>
+        <div class="step"><span class="step-n">8</span><p class="step-t">Answer</p><span class="step-tech">+ citations</span></div>
+      </div>
+
+      <ol class="walk retrieve">
+        <li>
+          <span class="w-t">User asks a question <span class="tag">Query page → POST /api/v1/query/stream</span></span>
+          <p>
+            The chat screen sends the question to the backend and opens a streaming connection so the answer can
+            appear word-by-word. A plain greeting ("hi", "thanks") is detected and answered directly, without
+            searching any documents.
+          </p>
+          <p class="tech-note"><b>As built:</b> a Server-Sent-Events (SSE) request carries the query (with <span class="mono">top_k=3</span>). If streaming isn't available it falls back to the plain <span class="mono">POST /api/v1/query</span> endpoint.</p>
+        </li>
+        <li>
+          <span class="w-t">The question is reframed <span class="tag">RAVEN agent · Gemma</span></span>
+          <p>
+            Before searching, the "RAVEN" step rewrites the question into a cleaner search query and may break it
+            into a few sub-questions, plus a hint about which stores are most relevant. This improves what the
+            search can find. If the model is unavailable it simply uses the original question.
+          </p>
+          <p class="tech-note"><b>As built:</b> <span class="mono">raven_agent.reframe</span> returns a reframed query, up to three sub-queries and a store hint. It also first checks whether the question is a broad "across everything" question best answered from graph community summaries (see step&nbsp;4).</p>
+        </li>
+        <li>
+          <span class="w-t">Relevant passages are retrieved <span class="tag">hybrid search · BGE + keyword</span></span>
+          <p>
+            The system searches the stores two ways at once and blends the results: <em>semantic</em> search
+            (by meaning, using vectors) and <em>keyword</em> search (by exact words). It decides which stores to
+            search from the question's intent, and searches all of them when unsure.
+          </p>
+          <p class="tech-note"><b>As built:</b> <span class="mono">hybrid_search_service</span> runs pgvector similarity + PostgreSQL full-text search per store and fuses them with Reciprocal Rank Fusion. Store selection uses a rules → embedding-centroid router (Gemma optional). The image repository is not searched directly — its content was copied into the text stores at ingestion.</p>
+        </li>
+        <li>
+          <span class="w-t">Results are expanded through the graph <span class="tag">GraphRAG · Neo4j (best-effort)</span></span>
+          <p>
+            The system can pull in passages from <em>other</em> documents connected to the question's entities via
+            the knowledge graph — useful for questions whose answer is spread across several documents. Broad
+            "overall / compare / biggest" questions instead take a "global" path that answers from graph community
+            summaries directly.
+          </p>
+          <p class="tech-note"><b>As built:</b> <span class="mono">graphrag_local_chunks</span> and multi-hop <span class="mono">graph_expanded_chunks</span> add entity-linked passages; <span class="mono">route_graphrag</span> chooses local vs global vs none. Global mode runs a map-reduce over community summaries and returns that answer directly.</p>
+        </li>
+        <li>
+          <span class="w-t">Passages are re-ranked for precision <span class="tag">cross-encoder reranker</span></span>
+          <p>
+            Similarity search is fast but approximate. A more expensive "reranker" model now reads each candidate
+            passage together with the actual question and scores how well it truly answers it, producing a precise
+            final ordering. The top few are kept.
+          </p>
+          <p class="tech-note"><b>As built:</b> candidates are balanced across stores, then scored by the <span class="mono">ms-marco-MiniLM-L-6-v2</span> cross-encoder. If the reranker errors, a rank-fusion fallback is used. These scores also feed the confidence number shown to the user.</p>
+        </li>
+        <li>
+          <span class="w-t">The results are judged, and maybe refined <span class="tag">SPYDER agent · Gemma</span></span>
+          <p>
+            The "SPYDER" step asks the language model whether the retrieved passages are actually enough to answer
+            the question. If yes, it moves on. If not, it proposes a better query and the search loop runs again —
+            up to a small, fixed number of times.
+          </p>
+          <p class="tech-note"><b>As built:</b> <span class="mono">spyder_agent.judge</span> returns sufficiency + confidence + an optional refined query; the loop is bounded by <span class="mono">AGENTIC_MAX_LOOPS</span> (2). This "retrieve → judge → refine" cycle is what makes the query path <em>agentic</em>.</p>
+        </li>
+        <li>
+          <span class="w-t">The answer is written from the passages <span class="tag">synthesis · Gemma streaming</span></span>
+          <p>
+            The kept passages are assembled into a context block and handed to the language model with strict
+            instructions: answer using only this context and cite the sources as [1], [2]. The answer streams back
+            to the screen as it is generated. If the question turns out to be about numbers in a table, an exact
+            computed figure can be prepared and handed to the model to cite.
+          </p>
+          <p class="tech-note"><b>As built:</b> <span class="mono">synthesis_service.synthesize_stream</span> calls Gemma; the context is budget-capped (~12k chars, best passages first). An optional rule-based structured-table query can compute an exact SUM/AVG/COUNT/lookup and prefix it onto the prompt.</p>
+        </li>
+        <li>
+          <span class="w-t">Answer, citations &amp; confidence reach the user <span class="tag">done event → Query UI</span></span>
+          <p>
+            When generation finishes, the system sends the citations (with links back to the source PDF pages and
+            image previews) and a confidence score. The UI shows the streamed answer with clickable citation pills,
+            a sources panel, and a confidence badge the user can expand.
+          </p>
+          <p class="tech-note"><b>As built:</b> confidence is a blend of the reranker signal (60%) and Gemma's own self-rating (40%). Citations carry filename, page, store type, relevance %, and signed URLs to the original file/image.</p>
+        </li>
+      </ol>
+    </section>
+
+    <hr class="rule" />
+
+    <!-- 6 · CONFIG ----------------------------------------------------->
+    <section id="config">
+      <p class="kicker">Section 6</p>
+      <h2>Runtime configuration — which path is actually live</h2>
+      <p>
+        The codebase contains both a <strong>simple</strong> and an <strong>advanced</strong> version of each flow,
+        selected by feature flags. This matters for understanding "the actual flow": the diagrams above describe the
+        <strong>advanced</strong> path, because that is what the committed <span class="mono">backend/.env</span>
+        turns on. The table below is the honest picture of what is enabled versus the code's built-in defaults.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Feature flag</th><th>Code default</th><th>Live (backend/.env)</th><th>Effect when ON</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><span class="mono">INGESTION_STAGED_ENABLED</span></td><td>false</td><td><strong>true</strong></td><td>Ingestion runs as a two-task chain (parse → chunk/embed/store) instead of one task.</td></tr>
+            <tr><td><span class="mono">AGENTIC_RAG_ENABLED</span></td><td>false</td><td><strong>true</strong></td><td>Query uses the RAVEN → search → SPYDER refine loop instead of a single retrieval pass.</td></tr>
+            <tr><td><span class="mono">HYBRID_IN_CLASSIC_PATH</span></td><td>false</td><td><strong>true</strong></td><td>Semantic + keyword hybrid search (rather than semantic-only).</td></tr>
+            <tr><td><span class="mono">GRAPHRAG_ENABLED</span></td><td>false</td><td><strong>true</strong></td><td>Full knowledge-graph build + local/global graph search.</td></tr>
+            <tr><td><span class="mono">NEO4J_ENABLED</span></td><td>false</td><td><strong>true</strong></td><td>Connects to Neo4j; graph features become active.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout warn">
+        <span class="callout-label">Read this before comparing to the code</span>
+        <p>
+          If you read the pipeline code with defaults in mind, you would see the <em>simpler</em> path
+          (one ingestion task; a single-pass, semantic-only query with no agents or graph). Both paths are real and
+          maintained. The graph stage and all graph expansion are also <strong>best-effort</strong>: if Neo4j is
+          down, ingestion and querying still succeed, just without the graph contributions.
+        </p>
+      </div>
+      <p class="tech-note" style="font-size:0.86rem;color:var(--ink-faint);">
+        Configuration precedence (as coded in <span class="mono">app/config.py</span>): OS environment →
+        <span class="mono">backend/.env</span> → root <span class="mono">.env</span> → in-code defaults. Model
+        names in use per <span class="mono">backend/.env</span>: embeddings <span class="mono">bge-large-en-v1.5</span>,
+        reranker <span class="mono">ms-marco-MiniLM-L-6-v2</span>, LLM/VLM <span class="mono">Gemma4-26B-A4B-AWQ</span> (CDAC).
+      </p>
+    </section>
+
+    <hr class="rule" />
+
+    <!-- 7 · GLOSSARY --------------------------------------------------->
+    <section id="glossary">
+      <p class="kicker">Section 7</p>
+      <h2>Glossary — for readers new to RAG</h2>
+      <dl class="glossary">
+        <dt>RAG <span class="term-tech">Retrieval-Augmented Generation</span></dt>
+        <dd>The overall pattern: retrieve relevant passages from your own data first, then have a language model write an answer grounded in them, with citations. Reduces made-up answers.</dd>
+
+        <dt>LLM <span class="term-tech">Large Language Model — here, Gemma 4</span></dt>
+        <dd>The model that reads and writes natural language. In MANTHAN it classifies documents, enriches chunks, judges results, and writes the final answers.</dd>
+
+        <dt>VLM <span class="term-tech">Vision-Language Model</span></dt>
+        <dd>A language model that can also "see" an image. Here it is Gemma called with an image attached, used to read charts, diagrams and screenshots and turn them into text/data.</dd>
+
+        <dt>Embedding <span class="term-tech">BGE · 1024 numbers</span></dt>
+        <dd>A list of numbers representing the <em>meaning</em> of a piece of text. Texts with similar meaning have embeddings that are close together, which enables search by meaning rather than by exact words.</dd>
+
+        <dt>Vector search <span class="term-tech">pgvector · cosine distance</span></dt>
+        <dd>Finding the stored passages whose embeddings are closest to the question's embedding. Fast and good at meaning, but approximate — which is why a reranker follows.</dd>
+
+        <dt>Keyword search <span class="term-tech">PostgreSQL full-text</span></dt>
+        <dd>Classic word-matching search. MANTHAN blends it with vector search ("hybrid") so exact terms (names, codes) are not missed.</dd>
+
+        <dt>Reranker <span class="term-tech">cross-encoder</span></dt>
+        <dd>A second, more accurate model that reads each candidate passage <em>together with</em> the question and scores true relevance, giving a precise final ordering of a small set of candidates.</dd>
+
+        <dt>Chunk</dt>
+        <dd>A passage a document is split into for storage and retrieval. MANTHAN cuts at natural topic boundaries so each chunk stands on its own.</dd>
+
+        <dt>OCR <span class="term-tech">EasyOCR</span></dt>
+        <dd>Optical Character Recognition — reading text out of an image or scanned page so it becomes searchable.</dd>
+
+        <dt>Docling</dt>
+        <dd>The document-parsing library that turns a PDF/Office file into clean text, tables and image crops, running OCR where needed.</dd>
+
+        <dt>Knowledge graph <span class="term-tech">Neo4j · GraphRAG</span></dt>
+        <dd>A network of documents and the entities (people, orgs, terms) they mention, linked together. Lets a question reach related information across multiple documents, and supports "big picture" questions via community summaries.</dd>
+
+        <dt>Embedding / job queue <span class="term-tech">Celery + Redis</span></dt>
+        <dd>Uploaded documents are processed in the background by a worker fed from a queue, so the website stays responsive during slow parsing and embedding work.</dd>
+
+        <dt>RAVEN &amp; SPYDER <span class="term-tech">agentic steps</span></dt>
+        <dd>Named steps in the advanced query path. RAVEN reframes the question before searching; SPYDER checks afterward whether the results are good enough and can trigger a refined re-search.</dd>
+      </dl>
+    </section>
+
+  </main>
+</div>
+</div>
+
+<footer class="foot">
+  <div class="shell">
+    <p>
+      <strong>MANTHAN — High-Level Architecture &amp; End-to-End Flow.</strong> Level 1 documentation, describing
+      the system as implemented on branch <span class="mono">main</span> (commit <span class="mono">e02435c</span>).
+      Component-level deep dives (parsing, chunking, each store, the agents and the graph) are the planned Level 2.
+    </p>
+    <p>Every behaviour described here was verified against the source code; feature-flag states reflect the committed <span class="mono">backend/.env</span>.</p>
+  </div>
+</footer>
+
+</body>
+</html>
