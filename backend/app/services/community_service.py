@@ -31,6 +31,12 @@ logger = logging.getLogger(__name__)
 _DIRTY_KEY = "graphrag:community:dirty_docs"
 _TS_KEY = "graphrag:community:last_build_ts"
 _VERSION_KEY = "graphrag:community:version"
+# Single-flight lock: only one recompute runs at a time. Duplicate/redelivered
+# tasks that find the lock held skip immediately (they get acked and drain from
+# the queue) instead of each re-running the full-graph, per-community Gemma
+# summarization — which is what previously flooded the CDAC endpoint with a
+# continuous stream of chat/completions calls after every worker restart.
+_LOCK_KEY = "graphrag:community:recompute_lock"
 
 
 # ── Public task-callable entry point ─────────────────────────────────────────
@@ -76,11 +82,39 @@ def recompute_communities(level_summaries: bool = True) -> int:
         for entity_key, cid in assignments.items():
             community_members.setdefault(cid, []).append(entity_key)
 
+        # Decide which communities are worth an LLM summary. Only communities
+        # with >= MIN_SIZE members qualify, and at most MAX_SUMMARIES of them
+        # (largest first). Everything else gets a cheap member-list summary with
+        # NO Gemma call — this is what stops a fragmented partition (hundreds of
+        # singleton/pair communities) from firing one chat/completions per node.
+        min_size = settings.GRAPHRAG_COMMUNITY_MIN_SIZE
+        max_summaries = settings.GRAPHRAG_COMMUNITY_MAX_SUMMARIES
+        ranked = sorted(
+            community_ids,
+            key=lambda c: len(community_members.get(c, [])),
+            reverse=True,
+        )
+        gemma_targets = {
+            cid for cid in ranked
+            if len(community_members.get(cid, [])) >= min_size
+        }
+        if max_summaries > 0:
+            gemma_targets = set(
+                [c for c in ranked if c in gemma_targets][:max_summaries]
+            )
+        logger.info(
+            "recompute_communities: %d/%d communities qualify for LLM summary "
+            "(min_size=%d, cap=%d); the rest get cheap summaries",
+            len(gemma_targets), len(community_ids), min_size, max_summaries,
+        )
+
         summaries: dict = {}
         for cid in community_ids:
             members = community_members.get(cid, [])
             try:
-                summary_info = _summarize_community(cid, members, edges)
+                summary_info = _summarize_community(
+                    cid, members, edges, use_gemma=cid in gemma_targets,
+                )
                 if level_summaries and summary_info.get("summary"):
                     # Optionally embed the summary
                     try:
@@ -171,17 +205,25 @@ def _detect_communities(nodes: list[str], edges: list[tuple]) -> dict[str, int]:
 
 # ── Community summarization ───────────────────────────────────────────────────
 
+def _cheap_summary(community_id: int, member_keys: list[str]) -> dict:
+    """Non-LLM summary for trivial/low-priority communities. No Gemma call."""
+    return {
+        "title": f"Community {community_id}",
+        "summary": f"Contains {len(member_keys)} related entities: "
+        f"{', '.join(member_keys[:10])}",
+    }
+
+
 def _summarize_community(
     community_id: int,
     member_keys: list[str],
     edges: list[tuple],
+    use_gemma: bool = True,
 ) -> dict:
-    """Summarize a community via Gemma. Returns {title, summary}."""
-    if not settings.GEMMA4_BASE_URL:
-        return {
-            "title": f"Community {community_id}",
-            "summary": f"Contains entities: {', '.join(member_keys[:10])}",
-        }
+    """Summarize a community. Uses Gemma when use_gemma is True and Gemma is
+    configured; otherwise returns a cheap member-list summary (no LLM call)."""
+    if not use_gemma or not settings.GEMMA4_BASE_URL:
+        return _cheap_summary(community_id, member_keys)
 
     # Build a short context: member names + relationships between them
     member_set = set(member_keys)
@@ -258,6 +300,31 @@ def _mark_rebuilt() -> None:
         logger.debug("_mark_rebuilt failed (non-fatal): %s", exc)
 
 
+def _acquire_recompute_lock() -> bool:
+    """Try to acquire the single-flight recompute lock. Returns True if this
+    caller now holds it (and must release via _release_recompute_lock), False if
+    another recompute already holds it. If Redis is unreachable, returns True so
+    the recompute still runs (fail-open — correctness over dedup)."""
+    try:
+        import redis as _redis
+        r = _redis.from_url(settings.REDIS_URL, decode_responses=True)
+        return bool(
+            r.set(_LOCK_KEY, "1", nx=True, ex=settings.GRAPHRAG_COMMUNITY_LOCK_TTL_SEC)
+        )
+    except Exception as exc:
+        logger.debug("recompute lock acquire failed (running anyway): %s", exc)
+        return True
+
+
+def _release_recompute_lock() -> None:
+    try:
+        import redis as _redis
+        r = _redis.from_url(settings.REDIS_URL, decode_responses=True)
+        r.delete(_LOCK_KEY)
+    except Exception as exc:
+        logger.debug("recompute lock release failed (non-fatal): %s", exc)
+
+
 def _should_rebuild() -> bool:
     """Check Redis dirty flag + timing to decide if a rebuild is warranted."""
     try:
@@ -299,13 +366,25 @@ def _register_task():
             "recompute_communities_task triggered (document_id=%s)", document_id or "n/a"
         )
 
-        if not _should_rebuild():
+        # Single-flight: if another recompute is already running (or a duplicate
+        # / redelivered copy of this task is in flight), skip immediately instead
+        # of launching a second full-graph summarization. Without this, the 7
+        # copies that pile up from an ingestion burst — plus any redelivered on
+        # worker restart (task_acks_late) — each re-run the per-community Gemma
+        # summarization back-to-back, flooding the endpoint.
+        if not _acquire_recompute_lock():
             logger.info(
-                "recompute_communities_task: debounce skipped (dirty flag not met)"
+                "recompute_communities_task: another recompute in progress — skipping"
             )
-            return {"skipped": True}
+            return {"skipped": "locked"}
 
         try:
+            if not _should_rebuild():
+                logger.info(
+                    "recompute_communities_task: debounce skipped (dirty flag not met)"
+                )
+                return {"skipped": True}
+
             n = recompute_communities(level_summaries=True)
             return {"communities": n, "document_id": document_id}
         except Exception as exc:
@@ -313,6 +392,8 @@ def _register_task():
             if self.request.retries < self.max_retries:
                 raise self.retry(exc=exc)
             return {"error": str(exc)}
+        finally:
+            _release_recompute_lock()
 
     return recompute_communities_task
 

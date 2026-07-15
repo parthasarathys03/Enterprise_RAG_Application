@@ -273,7 +273,23 @@ class Settings(BaseSettings):
     # Minimum seconds between community recompute runs (debounce).
     GRAPHRAG_COMMUNITY_MIN_INTERVAL_SEC: int = 1800
     # Also rebuild if dirty doc count reaches this threshold before the interval.
-    GRAPHRAG_COMMUNITY_DIRTY_DOCS: int = 5
+    # Kept comfortably above a typical ingestion burst so a batch upload doesn't
+    # force a full-graph resummarize on every document (the interval still bounds
+    # staleness). Lower it only if you need communities to refresh mid-burst.
+    GRAPHRAG_COMMUNITY_DIRTY_DOCS: int = 25
+    # Single-flight lock TTL (seconds). Only one recompute runs at a time; any
+    # duplicate or redelivered task within this window skips immediately instead
+    # of re-running the (expensive, per-community Gemma) summarization. Must be
+    # long enough to cover one full rebuild; auto-expires if the holder crashes.
+    GRAPHRAG_COMMUNITY_LOCK_TTL_SEC: int = 900
+    # Only communities with at least this many member entities get an LLM
+    # summary; smaller ones (singletons/pairs — common with fragmented
+    # partitions) get a cheap member-list summary with NO Gemma call. This is
+    # the main lever that keeps a recompute from firing one call per community.
+    GRAPHRAG_COMMUNITY_MIN_SIZE: int = 3
+    # Hard ceiling on Gemma summaries per recompute run. The largest communities
+    # are summarized first; the rest fall back to the cheap member-list summary.
+    GRAPHRAG_COMMUNITY_MAX_SUMMARIES: int = 40
     # Hops to traverse in local neighborhood search (2 = entity + up to 2-hop neighbours
     # for true multi-hop cross-document reasoning).
     GRAPHRAG_LOCAL_HOPS: int = 2
